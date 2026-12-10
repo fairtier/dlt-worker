@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import yaml
 
-from dlt_worker import config, telemetry
+from dlt_worker import config, dbt_runner, telemetry
 from dlt_worker.api_client import TransformationConfig, TransformationRunReport
 from dlt_worker.dbt_project import SECRET_NAME, prepare_project
 from dlt_worker.dbt_results import count_nodes, read_run_results
@@ -74,26 +74,22 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
             span.set_attribute("dlt_worker.git.ref", cfg.repo_ref or "main")
             span.set_attribute("dlt_worker.git.commit_sha", commit_sha)
 
-        prepare_project(clone_dir)
-        profiles_dir = _write_profiles(clone_dir, tmpdir)
-        env = _dbt_env(_dbt_home(tmpdir))
-
-        # dbt (and DuckDB's iceberg extension) resolve relative paths against
-        # the process cwd, which in the container is a non-writable /app —
-        # the extension's staging mkdir fails there. Run from the temp dir.
         secrets = _run_secrets(token)
-        _run_deps(clone_dir, profiles_dir, tmpdir, env, secrets)
-
-        build_args = ["build"]
-        if cfg.dbt_selector:
-            build_args += ["--select", cfg.dbt_selector]
         # Its own span because a transformation's time is essentially all
         # here, and "clone was slow" vs "the build was slow" is the first
         # question asked of a long run.
         with _step_span("dlt_worker.dbt.build"):
-            res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
+            if config.DBT_RUNNER_ADDR:
+                res = dbt_runner.build_remotely(
+                    config.DBT_RUNNER_ADDR,
+                    clone_dir,
+                    cfg.dbt_selector,
+                    lambda line: logger.info("%s", _sanitize(line, *secrets)),
+                )
+            else:
+                res = build_project(clone_dir, tmpdir, cfg.dbt_selector, secrets)
 
-        nodes = read_run_results(clone_dir)
+        nodes = res.nodes
         models_total, models_failed, tests_total, tests_failed = count_nodes(nodes)
 
         success = res.returncode == 0
@@ -113,7 +109,8 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
                     f"and {tests_failed} tests failed"
                 )
             else:
-                error_message = f"dbt build failed (exit {res.returncode}): {res.tail}"
+                tail = _sanitize(res.tail, *secrets)
+                error_message = f"dbt build failed (exit {res.returncode}): {tail}"
             logger.error("Transformation %s failed: %s", cfg.name, error_message)
 
         return TransformationRunReport(
@@ -148,6 +145,40 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
 
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class BuildResult(NamedTuple):
+    returncode: int
+    # The end of dbt's output, already sanitized.
+    tail: str
+    # Per-node results, as read_run_results returns them.
+    nodes: list[dict[str, Any]]
+
+
+def build_project(
+    clone_dir: str, tmpdir: str, selector: str, secrets: tuple[str, ...] | None = None
+) -> BuildResult:
+    """Prepare the checkout and run ``dbt deps`` and ``dbt build`` on it.
+
+    Runs in the dbt container when there is one (see dbt_runner), so it must
+    need nothing but what ``config.load_dbt`` loads.
+    """
+    if secrets is None:
+        secrets = _run_secrets("")
+    prepare_project(clone_dir)
+    profiles_dir = _write_profiles(clone_dir, tmpdir)
+    env = _dbt_env(_dbt_home(tmpdir))
+
+    # dbt (and DuckDB's iceberg extension) resolve relative paths against
+    # the process cwd, which in the container is a non-writable /app —
+    # the extension's staging mkdir fails there. Run from the temp dir.
+    _run_deps(clone_dir, profiles_dir, tmpdir, env, secrets)
+
+    build_args = ["build"]
+    if selector:
+        build_args += ["--select", selector]
+    res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
+    return BuildResult(res.returncode, res.tail, read_run_results(clone_dir))
 
 
 def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:
@@ -426,6 +457,7 @@ def _run_dbt(
         ],
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
