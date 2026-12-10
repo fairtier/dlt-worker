@@ -182,6 +182,12 @@ def _streamed_run(
         return original_run(job)
 
     ds = job.arrow_dataset
+    schema = ds.schema
+    for column in job._load_table.get("columns", {}).values():
+        if column.get("root_key") and column["name"] in schema.names:
+            # Left empty, _dlt_root_id marks nested rows that a later merge
+            # can't find. See nested_merge_guard, which looks for them.
+            schema = schema.remove(schema.get_field_index(column["name"]))
     n_files = len(getattr(job, "file_paths", None) or [])
     logger.info(
         "Iceberg streamed load: start %s -> %s (%d file(s)) [rss=%dMB]",
@@ -197,7 +203,7 @@ def _streamed_run(
         # new FileIO around them. That re-vending is the whole point of
         # re-opening mid-load; the schema union is a no-op by then.
         return job._job_client.load_open_table(
-            "iceberg", job.load_table_name, schema=ds.schema
+            "iceberg", job.load_table_name, schema=schema
         )
 
     open_started = time.monotonic()
@@ -246,7 +252,7 @@ def _streamed_run(
     # _dlt_id columns, but the Arrow-native read path (v0.2.1) doesn't add
     # them, so every later load of that table is rejected. Relaxing the
     # columns to optional is metadata-only and always forward-compatible.
-    data_names = set(ds.schema.names)
+    data_names = set(schema.names)
     missing_required = [
         f.name for f in table.schema().fields if f.required and f.name not in data_names
     ]
@@ -292,7 +298,7 @@ def _streamed_run(
         nonlocal table, opened_at
         if not buf:
             return
-        chunk = pa.Table.from_batches(buf, schema=ds.schema)
+        chunk = pa.Table.from_batches(buf, schema=schema)
         buf = []
         buf_rows = 0
         rows = chunk.num_rows
@@ -401,6 +407,7 @@ def _streamed_run(
     # Minimal-tier run at chunk 100 with 487MB of pool). With it off the pool
     # stays flat at ~one batch. Non-parquet datasets ignore the option.
     scanner_kwargs: dict[str, Any] = {
+        "columns": schema.names,
         "batch_size": chunk_rows,
         "batch_readahead": 0,
         "fragment_readahead": 0,
