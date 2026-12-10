@@ -153,6 +153,10 @@ DBT_STAGE_CREATE_TABLES: bool = False
 # dbt binary's DuckDB (see the Dockerfile's dbt stage). A run's HOME links
 # to it, because that is where DuckDB looks when the profile LOADs them.
 DBT_DUCKDB_HOME: str = "/opt/dbt-duckdb"
+
+# host:port of the container that runs dbt (dbt_runner.py). Empty runs dbt in
+# the worker's own container, where a project can read what the worker can.
+DBT_RUNNER_ADDR: str = ""
 # The same three bounds for the `duckdb` source type's extraction engine
 # (see duckdb_source.py). Separate knobs from the dbt trio because an
 # extraction is a different workload: it streams batches out and should
@@ -208,9 +212,36 @@ TRANSFORM_GIT_USERNAME: str = ""
 TRANSFORM_GIT_TOKEN: str = ""
 
 
+def load_dbt() -> None:
+    """Read what a dbt build needs: all that the dbt container is given."""
+    global LAKEKEEPER_URL, LAKEKEEPER_WAREHOUSE
+    global OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_TOKEN_URL
+    global DBT_DUCKDB_MEMORY_LIMIT, DBT_DUCKDB_TEMP_DIR, DBT_DUCKDB_MAX_TEMP_SIZE
+    global DBT_DUCKDB_THREADS, DBT_S3_UPLOADER_MAX_FILESIZE, DBT_STAGE_CREATE_TABLES
+    global DBT_DUCKDB_HOME
+
+    LAKEKEEPER_URL = _require("LAKEKEEPER_URL")
+    # OIDC (optional — only needed when Lakekeeper OIDC is enabled)
+    OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
+    OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+    OIDC_TOKEN_URL = os.environ.get("OIDC_TOKEN_URL", "")
+    LAKEKEEPER_WAREHOUSE = os.environ.get("LAKEKEEPER_WAREHOUSE", "default")
+    DBT_DUCKDB_MEMORY_LIMIT = os.environ.get("DBT_DUCKDB_MEMORY_LIMIT", "512MB")
+    DBT_DUCKDB_TEMP_DIR = os.environ.get("DBT_DUCKDB_TEMP_DIR", "")
+    DBT_DUCKDB_MAX_TEMP_SIZE = os.environ.get("DBT_DUCKDB_MAX_TEMP_SIZE", "4GB")
+    DBT_DUCKDB_THREADS = os.environ.get("DBT_DUCKDB_THREADS", "2")
+    DBT_S3_UPLOADER_MAX_FILESIZE = os.environ.get("DBT_S3_UPLOADER_MAX_FILESIZE", "1GB")
+    DBT_STAGE_CREATE_TABLES = os.environ.get(
+        "DBT_STAGE_CREATE_TABLES", "0"
+    ).lower() in ("1", "true", "yes")
+    DBT_DUCKDB_HOME = os.environ.get("DBT_DUCKDB_HOME", "/opt/dbt-duckdb")
+
+
 def load() -> None:
     """Read env vars and set module-level config. Also injects dlt env vars."""
-    global CUSTOMER_SLUG, FAIRTIER_API_URL, LAKEKEEPER_URL
+    load_dbt()
+
+    global CUSTOMER_SLUG, FAIRTIER_API_URL
     global POLL_INTERVAL_SECONDS, DLT_STATE_DIR, HEALTHZ_PORT
     global PIPELINE_MAX_RETRIES, PIPELINE_RETRY_BASE_DELAY, SNAPSHOT_URL
     global PIPELINES_DIR, AGE_KEY_FILE, ICEBERG_LOAD_CHUNK_ROWS
@@ -221,9 +252,7 @@ def load() -> None:
     global TRANSFORMATION_RUN_TIMEOUT_SECONDS
     global SOURCE_TEST_POLL_SECONDS, SOURCE_TEST_TIMEOUT_SECONDS
     global SOURCE_TEST_SUBPROCESS
-    global DBT_DUCKDB_MEMORY_LIMIT, DBT_DUCKDB_TEMP_DIR, DBT_DUCKDB_MAX_TEMP_SIZE
-    global DBT_DUCKDB_THREADS, DBT_S3_UPLOADER_MAX_FILESIZE, DBT_STAGE_CREATE_TABLES
-    global DBT_DUCKDB_HOME
+    global DBT_RUNNER_ADDR
     global PIPELINE_DUCKDB_MEMORY_LIMIT, PIPELINE_DUCKDB_TEMP_DIR
     global PIPELINE_DUCKDB_MAX_TEMP_SIZE, DUCKDB_EXTENSION_DIR
     global WORKSPACE_DB_URL
@@ -234,13 +263,10 @@ def load() -> None:
         AWS_ENDPOINT_URL, \
         AWS_REGION, \
         S3_BUCKET
-    global OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_TOKEN_URL
-    global LAKEKEEPER_WAREHOUSE
     global TRANSFORM_REPO_URL, TRANSFORM_GIT_USERNAME, TRANSFORM_GIT_TOKEN
 
     CUSTOMER_SLUG = _require("CUSTOMER_SLUG")
     FAIRTIER_API_URL = _require("FAIRTIER_API_URL")
-    LAKEKEEPER_URL = _require("LAKEKEEPER_URL")
     POLL_INTERVAL_SECONDS = _int("POLL_INTERVAL_SECONDS", 60)
     DLT_STATE_DIR = os.environ.get("DLT_STATE_DIR", "/dlt-state")
     HEALTHZ_PORT = _int("HEALTHZ_PORT", 8080)
@@ -270,15 +296,7 @@ def load() -> None:
     TRANSFORMATION_RUN_TIMEOUT_SECONDS = _int(
         "TRANSFORMATION_RUN_TIMEOUT_SECONDS", 7_200
     )
-    DBT_DUCKDB_MEMORY_LIMIT = os.environ.get("DBT_DUCKDB_MEMORY_LIMIT", "512MB")
-    DBT_DUCKDB_TEMP_DIR = os.environ.get("DBT_DUCKDB_TEMP_DIR", "")
-    DBT_DUCKDB_MAX_TEMP_SIZE = os.environ.get("DBT_DUCKDB_MAX_TEMP_SIZE", "4GB")
-    DBT_DUCKDB_THREADS = os.environ.get("DBT_DUCKDB_THREADS", "2")
-    DBT_S3_UPLOADER_MAX_FILESIZE = os.environ.get("DBT_S3_UPLOADER_MAX_FILESIZE", "1GB")
-    DBT_STAGE_CREATE_TABLES = os.environ.get(
-        "DBT_STAGE_CREATE_TABLES", "0"
-    ).lower() in ("1", "true", "yes")
-    DBT_DUCKDB_HOME = os.environ.get("DBT_DUCKDB_HOME", "/opt/dbt-duckdb")
+    DBT_RUNNER_ADDR = os.environ.get("DBT_RUNNER_ADDR", "")
     PIPELINE_DUCKDB_MEMORY_LIMIT = os.environ.get(
         "PIPELINE_DUCKDB_MEMORY_LIMIT", "512MB"
     )
@@ -295,13 +313,6 @@ def load() -> None:
     AWS_ENDPOINT_URL = _require("AWS_ENDPOINT_URL")
     AWS_REGION = _require("AWS_REGION")
     S3_BUCKET = _require("S3_BUCKET")
-
-    # OIDC (optional — only needed when Lakekeeper OIDC is enabled)
-    OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
-    OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
-    OIDC_TOKEN_URL = os.environ.get("OIDC_TOKEN_URL", "")
-
-    LAKEKEEPER_WAREHOUSE = os.environ.get("LAKEKEEPER_WAREHOUSE", "default")
 
     # Transformations (optional — hosted-repo fallback for dbt transformations)
     TRANSFORM_REPO_URL = os.environ.get("TRANSFORM_REPO_URL", "")

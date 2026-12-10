@@ -99,6 +99,7 @@ All configuration is via environment variables.
 | `DBT_DUCKDB_THREADS`        | `2`          | DuckDB's own thread count for a dbt run. Left alone DuckDB takes the host's core count, and each thread holds its own scan and writer state — enough, on a many-core host, to run a tightly bounded build out of memory. Not the profile's `threads:`, which is dbt's model concurrency. Empty leaves DuckDB's default |
 | `DBT_S3_UPLOADER_MAX_FILESIZE` | `1GB`     | Sizes httpfs's S3 multipart part buffer (this ÷ 10000), one per file being written. DuckDB's default (`800GB`) makes it 76.5 MiB per Iceberg data file; `1GB` clamps it to 5 MiB. Applied with `SET GLOBAL` from an `on-run-start` hook, because a profile `SET` of it does not reach dbt's statements. Empty leaves DuckDB's default |
 | `DBT_STAGE_CREATE_TABLES`   | `0`          | `1` builds `lake` tables with a CTAS in place (`stage_create_tables`) instead of an empty `CREATE` followed by `INSERT` |
+| `DBT_RUNNER_ADDR`           | _(empty)_    | `host:port` of the container that runs dbt (see [Keeping dbt away from the secrets](#keeping-dbt-away-from-the-secrets)). Empty runs dbt in the worker's own container |
 | `DBT_DUCKDB_HOME`           | `/opt/dbt-duckdb` | Directory whose `.duckdb/extensions` holds the extensions baked for dbt's DuckDB; a run's `HOME` links to it |
 | `PIPELINE_DUCKDB_MEMORY_LIMIT` | `512MB`   | DuckDB `memory_limit` for a `duckdb`-source extraction — same reasoning as the dbt bound, and safe to keep tight because the extraction streams batches out rather than materializing. Empty leaves DuckDB's default |
 | `PIPELINE_DUCKDB_TEMP_DIR`  | _(empty)_    | Where a `duckdb`-source extraction spills past that ceiling; empty = a per-pipeline directory under the system temp dir, wiped on the next run |
@@ -228,6 +229,33 @@ Besides ingestion pipelines, the worker runs [dbt](https://www.getdbt.com/) tran
 **Tables dbt deleted from before DuckDB 1.5.6.** An incremental model with `delete+insert` or `merge` writes Iceberg delete files. The DuckDB 1.5.4 driver in worker images up to 0.20.1 labelled the manifests listing them as `data`, and strict readers refuse the whole table: [iceberg-go](https://github.com/apache/iceberg-go) fails with `manifest file's 'content' metadata indicates "data"`. DuckDB and PyIceberg read it. Newer images label them correctly, but neither a later incremental run nor compaction repairs an existing table; rebuild it by running the model once with `full_refresh: true` in its config, then remove the setting.
 
 Transformations run on a cron schedule, on manual trigger, or chained after a successful pipeline run.
+
+### Keeping dbt away from the secrets
+
+A dbt project is code somebody else may have written: its SQL, macros and
+packages can read every file and environment variable the dbt process can reach.
+In the worker's container those include the age key, the source credentials, the
+storage keys and the database password. With `DBT_RUNNER_ADDR` set, dbt runs in a
+second container instead:
+
+```bash
+DBT_RUNNER_ADDR=127.0.0.1:8090 python -m dlt_worker.dbt_runner
+```
+
+Use the same image and the same address in both containers. Give the second one
+another user, no volumes, no shared process namespace, and only `LAKEKEEPER_URL`,
+`LAKEKEEPER_WAREHOUSE`, the `OIDC_*` client and the `DBT_*` settings. The worker
+still clones the repository, with a git token dbt never sees, and sends the
+checkout over the connection. Idle, the runner takes about 15 MB; a build's memory
+counts against its container and no longer against the worker's.
+
+What changes for a project: it can't use files outside its repository, and a link
+that points out of the repository fails the run.
+
+What this does not protect: the OAuth client in `profiles.yml`. dbt needs it to
+reach the catalog, so a project can read it and do whatever that client may do.
+Give dbt a client that can only use the catalog. And two containers of one pod
+share the network.
 
 ## Workflows
 

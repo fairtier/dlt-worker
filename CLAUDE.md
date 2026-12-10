@@ -51,6 +51,7 @@ src/dlt_worker/       # Application source
   run_isolation.py    # Subprocess-per-run for pipelines AND dbt: releases post-run memory, contains OOM kills, keeps dlt out of the poll loop, and kills a run's whole process group at its deadline
   memory.py           # release_memory(): gc + Arrow pool + glibc malloc_trim. Three holders, three separate asks — freeing one does not free the others
   transformation_runner.py  # dbt transformation execution: clone, profile, allowlisted env, the dbt-oss binary as a subprocess (child process only)
+  dbt_runner.py       # Runs dbt in a container of its own: the server and one-run process there, and the worker's side that sends the checkout. Server half stays import-light: it never exits
   dbt_project.py      # Makes the run's clone v2-ready: lake catalog merge, v2 flags when missing, on-run-start SET GLOBAL + setting guards
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in
