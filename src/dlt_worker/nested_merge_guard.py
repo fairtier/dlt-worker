@@ -16,8 +16,15 @@ So the tables are checked before dlt reads the source, when refusing leaves
 nothing behind. The catalog is asked and not dlt's schema, which doesn't know the
 tables of another pipeline or of a lost state.
 
-Not caught: a table that merge created has the column, so going to append or
-replace and back to merge passes here, and does duplicate nested rows.
+A table that merge created has the column, and append and replace can fill it
+later. Nothing in such a row shows where it came from: a random ID looks like any
+other. So append and replace leave ``_dlt_root_id`` empty (``iceberg_stream``), and
+a row without one is a row merge can't find. The mark is in the row and not in a
+table property because it is then written with the row or not at all, goes when
+the row goes, and survives a rebuild of the table.
+
+Not caught: rows that worker 0.20.1 or older appended to a table merge created.
+Their ``_dlt_root_id`` is filled.
 """
 
 from __future__ import annotations
@@ -51,11 +58,23 @@ def check(pipeline: Any, source: Any) -> None:
     unmergeable = []
     for identifier in tables:
         if identifier[-1].startswith(prefixes):
-            columns = catalog.load_table(identifier).schema().column_names
-            if parent_id in columns and root_id not in columns:
+            table = catalog.load_table(identifier)
+            columns = table.schema().column_names
+            if parent_id in columns and (
+                root_id not in columns or _has_empty(table, root_id)
+            ):
                 unmergeable.append(".".join(identifier))
     if unmergeable:
         raise NestedMergeError(_message(sorted(unmergeable)))
+
+
+def _has_empty(table: Any, column: str) -> bool:
+    """Whether a live row has no value in ``column``. Files whose statistics
+    count no empty values are not read."""
+    scan = table.scan(
+        row_filter=f"{column} IS NULL", selected_fields=(column,), limit=1
+    )
+    return any(batch.num_rows for batch in scan.to_arrow_batch_reader())
 
 
 def _resources(source: Any) -> list[Any]:

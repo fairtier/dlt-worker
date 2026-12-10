@@ -244,6 +244,81 @@ def test_a_waiting_append_is_loaded_and_the_merge_then_refused(lake: Lake) -> No
     _ok(lake.run("append", range(10, 12), "added"))
 
 
+@pytest.mark.parametrize("second", ["append", "replace"])
+def test_a_switch_back_to_merge_is_refused(lake: Lake, second: First) -> None:
+    """Merge created the tables, so they have the column merge needs."""
+    _ok(lake.run("merge", range(10), "old"))
+    _ok(lake.run(second, range(10, 12), "added"))
+    before = lake.snapshots()
+
+    report = lake.run("merge", range(9, 13), "new")
+
+    assert report.status == "failed"
+    assert "ds.orders__items, ds.orders__items__notes" in report.error_message
+    assert lake.snapshots() == before
+    _ok(lake.run("append", range(20, 22), "more"))
+    _ok(lake.run("replace", range(3), "reloaded"))
+    lake.check(dict.fromkeys(range(3), "reloaded"))
+
+
+def test_a_rebuilt_table_is_still_refused(lake: Lake) -> None:
+    """iceberg_merge_guard tells people to rebuild a table with CREATE TABLE AS,
+    which keeps the rows and loses table properties and NOT NULL."""
+    _ok(lake.run("merge", range(10), "old"))
+    _ok(lake.run("append", range(10, 12), "added"))
+    for name in TABLES:
+        rows = lake.catalog.load_table(f"ds.{name}").scan().to_arrow()
+        lake.catalog.drop_table(f"ds.{name}")
+        lake.catalog.create_table(f"ds.{name}_new", rows.schema).append(rows)
+        lake.catalog.rename_table(f"ds.{name}_new", f"ds.{name}")
+
+    report = lake.run("merge", range(9, 13), "new")
+    assert "ds.orders__items" in report.error_message
+
+
+def test_a_load_that_died_midway_is_refused(
+    lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One row is committed, and every later write fails."""
+    from pyiceberg.table import Transaction
+
+    _ok(lake.run("merge", range(10), "old"))
+    append, done = Transaction.append, []
+
+    def dies(self: Transaction, *args: Any, **kwargs: Any) -> None:
+        if self.table_metadata.location.endswith("orders__items"):
+            if done:
+                raise RuntimeError("killed")
+            done.append(True)
+        append(self, *args, **kwargs)
+
+    with monkeypatch.context() as dying:
+        dying.setattr(Transaction, "append", dies)
+        dying.setattr(iceberg_stream, "_original_run", None)
+        iceberg_stream.apply(chunk_rows=1, commit_every=1)
+        assert lake.run("append", range(10, 12), "added").status == "failed"
+    assert len(lake.rows()["orders__items"]) == 21
+
+    report = lake.run("merge", range(9, 13), "new")
+    assert "ds.orders__items" in report.error_message
+
+
+def test_a_table_replace_left_empty_can_be_merged(lake: Lake) -> None:
+    _ok(lake.run("merge", range(10), "old"))
+    _ok(lake.run("append", range(10, 12), "added"))
+    no_lists = dlt.resource(
+        [{"id": 99, "version": "x", "items": []}], name="orders", primary_key="id"
+    )
+    _ok(lake.run("replace", range(0), "", source=no_lists))
+    assert lake.rows()["orders__items"] == []
+
+    _ok(lake.run("merge", range(10), "old"))
+    _ok(lake.run("merge", range(5, 12), "new"))
+
+    rows = lake.rows()
+    assert [len(rows[name]) for name in TABLES] == [13, 24, 24]
+
+
 def test_merging_nested_data_from_the_start_works(lake: Lake) -> None:
     _ok(lake.run("merge", range(10), "old"))
     _ok(lake.run("merge", range(5, 12), "new"))

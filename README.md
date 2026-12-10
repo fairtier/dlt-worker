@@ -180,10 +180,15 @@ To use merge, create a new pipeline that uses it from the first run and writes t
 a new dataset. That reads the whole source again, and rows the source no longer has
 stay only in the old tables. Data without lists inside rows can be switched freely.
 
+A pipeline that went from merge to append or replace cannot go back to merge
+either, unless a `replace` left its nested tables empty. To tell such rows apart,
+append and replace leave `_dlt_root_id` empty in nested tables. Join on
+`_dlt_parent_id` instead; it is always filled.
+
 Two cases this does not cover:
 
-- A pipeline that went from merge to append or replace and back to merge is not
-  refused, and the second switch **does duplicate list entries**. Don't do it; create
+- A pipeline that had already gone from merge to append or replace on worker 0.20.1
+  or older is not refused, and merging again **does duplicate list entries**. Create
   a new pipeline instead.
 - A pipeline that already failed this way on worker 0.20.1 or older has a merge
   waiting, which fails every later run, append and replace included. It needs a new
