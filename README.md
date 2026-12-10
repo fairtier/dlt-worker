@@ -261,12 +261,34 @@ two containers of one pod share the network.
 #### A token for dbt
 
 `DBT_CATALOG_TOKEN_FILE` gives dbt an identity of its own: a Kubernetes service
-account token that only Lakekeeper accepts. Mount a projected token in the dbt
-container, with the audience from Lakekeeper's
-`LAKEKEEPER__KUBERNETES_AUTHENTICATION_AUDIENCE`, and leave out the `OIDC_*`
-variables. Lakekeeper knows the account as `kubernetes~<UID of the service
-account>`; that user needs `describe`, `select`, `create` and `modify` on the
-warehouse.
+account token that only Lakekeeper accepts. It needs a worker newer than 0.20.2.
+[workspace-gitops](https://github.com/fairtier/workspace-gitops/blob/master/ARCHITECTURE.md#dbts-access-to-the-catalog)
+has all of this behind one switch. By hand:
+
+1. Lakekeeper: set `LAKEKEEPER__ENABLE_KUBERNETES_AUTHENTICATION=true` and
+   `LAKEKEEPER__KUBERNETES_AUTHENTICATION_AUDIENCE` to an audience of your choice
+   that the Kubernetes API itself doesn't accept. Its service account needs the
+   cluster role `system:auth-delegator` to check tokens.
+2. Pod: give it a service account without any rights and
+   `automountServiceAccountToken: false`. Mount a projected `serviceAccountToken`
+   with that audience and `expirationSeconds: 43200` in the dbt container only,
+   point `DBT_CATALOG_TOKEN_FILE` at it, and leave out the `OIDC_*` variables there.
+3. Grant: Lakekeeper knows the account as `kubernetes~<UID>`, so a recreated account
+   needs a new grant. Run a transformation once first: the refused attempt makes the
+   account known to Lakekeeper. Then, as an administrator of the catalog, with the warehouse's id from
+   `GET /management/v1/warehouse`:
+
+   ```bash
+   user="kubernetes~$(kubectl get serviceaccount <name> -o jsonpath='{.metadata.uid}')"
+   curl -f -H @auth-header -H 'Content-Type: application/json' \
+     "$LAKEKEEPER_URL/management/v1/permissions/warehouse/<id>/assignments" \
+     -d "{\"writes\": [$(printf "{\"type\":\"%s\",\"user\":\"$user\"}," describe select create modify | sed 's/,$//')]}"
+   ```
+
+   `auth-header` is a file with the line `Authorization: Bearer <administrator's token>`.
+   A 409 means that one of the four exists already and none was written.
+4. Check: run any transformation. The log says "This run has access to the catalog
+   until ...". Without the grant the run fails before dbt starts and says so.
 
 There is no fallback. If the token is missing, or the warehouse isn't granted to
 it, the run fails before dbt starts and says which. A project can still read the
@@ -277,6 +299,15 @@ run. Kubernetes replaces it after 80% of its life: with 12 hours, a run has at
 least 2 h 20 min, against the default limit of 2 hours
 (`TRANSFORMATION_RUN_TIMEOUT_SECONDS`). A run that the catalog refuses
 because it took longer fails and reports when its access ended.
+
+### When the catalog restarts during a run
+
+DuckDB repeats a failed request for about half a second. If that isn't enough, the
+run fails, and its report says that the catalog could not be reached. The worker
+doesn't run the model again by itself: a commit can be saved and only its answer
+lost, and then a second try at an incremental model without a `unique_key` adds the
+same rows twice. Check such a table before running the transformation again; other
+models can simply be run again.
 
 ## Workflows
 

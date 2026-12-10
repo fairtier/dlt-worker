@@ -15,6 +15,7 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -194,10 +195,47 @@ def build_project(
     res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
     nodes = read_run_results(clone_dir)
     reason = ""
-    if token and res.returncode:
+    if res.returncode:
         output = "\n".join([res.tail, *(n["message"] for n in nodes)])
-        reason = catalog_token.outlived(token, output)
+        if token:
+            reason = catalog_token.outlived(token, output)
+        reason = reason or _catalog_trouble(output)
     return BuildResult(res.returncode, res.tail, nodes, reason)
+
+
+# What DuckDB says when a server can't be reached, followed by the request's URL.
+_SERVER_AWAY = re.compile(
+    r"(?:Request returned HTTP 50[234]|Could not connect to server"
+    r"|Server returned nothing|Failure when receiving data)[^\n]*?"
+    r"HTTP [A-Z]+ to '([^']*)"
+)
+
+
+def _catalog_trouble(output: str) -> str:
+    """Why a failed run failed, if the catalog was away for a moment.
+
+    The model isn't run again here. DuckDB itself repeats a request for about
+    half a second. If a commit still fails, it may have been saved with only its
+    answer lost, and a model that appends would add its rows twice.
+    """
+    if any(
+        url.startswith(f"{config.LAKEKEEPER_URL}/")
+        for url in _SERVER_AWAY.findall(output)
+    ):
+        what = (
+            "The catalog could not be reached, for example because it was restarting."
+        )
+    elif "CatalogCommitConflicts" in output:
+        what = (
+            "The table changed while a model was being saved: something else wrote"
+            " to it, or the catalog saved the model and its answer was lost."
+        )
+    else:
+        return ""
+    return (
+        f"{what} Run the transformation again. If the failed model appends rows"
+        " without a unique_key, check first whether they are already there."
+    )
 
 
 def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:
