@@ -163,8 +163,33 @@ files stay in the table, and the next merge would bring back every row in them.
 Appends and `replace` are not affected. One run with `replace` also repairs the
 table, because it loads the source again from the start. That includes rows you
 deleted here but not in the source, and it loses rows the source no longer has.
+Don't do it if the source has lists inside rows: the next merge would duplicate
+the list entries (see below).
 Why and how it is checked:
 [`iceberg_merge_guard.py`](./src/dlt_worker/iceberg_merge_guard.py).
+
+## Switching a pipeline with nested data to merge
+
+A list inside a row becomes a table of its own (`orders__items`). If append or
+replace filled that table, a later merge cannot find its rows, so it would leave
+the old list entries next to the new ones. The worker therefore refuses the switch
+(`NestedMergeError`) before it reads the source. Nothing is written and no load is
+left waiting, so setting the pipeline back to append or replace works at once.
+
+To use merge, create a new pipeline that uses it from the first run and writes to
+a new dataset. That reads the whole source again, and rows the source no longer has
+stay only in the old tables. Data without lists inside rows can be switched freely.
+
+Two cases this does not cover:
+
+- A pipeline that went from merge to append or replace and back to merge is not
+  refused, and the second switch **does duplicate list entries**. Don't do it; create
+  a new pipeline instead.
+- A pipeline that already failed this way on worker 0.20.1 or older has a merge
+  waiting, which fails every later run, append and replace included. It needs a new
+  pipeline too.
+
+Why: [`nested_merge_guard.py`](./src/dlt_worker/nested_merge_guard.py).
 
 ## Source tests ("Test connection")
 

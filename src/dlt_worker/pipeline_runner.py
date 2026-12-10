@@ -12,7 +12,7 @@ from typing import Any, cast
 import dlt
 from dlt.common.schema.typing import TMergeDispositionDict, TWriteDispositionConfig
 
-from dlt_worker import config, pgurl, scrub, telemetry
+from dlt_worker import config, nested_merge_guard, pgurl, scrub, telemetry
 from dlt_worker.api_client import PipelineConfig, PipelineRunReport
 from dlt_worker.snapshot import trigger_snapshot
 
@@ -118,6 +118,14 @@ def _run_once(
     pipeline: Any, source: Any, write_disp: TWriteDispositionConfig
 ) -> tuple[int, bool]:
     """One dlt ``run()``: returns (rows loaded, whether it extracted)."""
+    disposition = (
+        write_disp["disposition"] if isinstance(write_disp, dict) else write_disp
+    )
+    if disposition == "merge":
+        # Before every run(): one that resumed an append can have just created
+        # the tables.
+        nested_merge_guard.check(pipeline, source)
+
     prior = pipeline.last_trace
     prior_trace_id = prior.transaction_id if prior else None
     pipeline.run(source, write_disposition=write_disp, table_format="iceberg")
