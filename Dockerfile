@@ -44,11 +44,11 @@ con = duckdb.connect(config={'extension_directory': '/opt/duckdb-extensions'}); 
 # run time — the box has no business reaching extensions.duckdb.org.
 FROM python:3.14-slim AS dbt
 ARG TARGETARCH
-ARG DBT_VERSION=2.0.5
-ARG DBC_VERSION=0.3.0
-ARG DUCKDB_DRIVER_VERSION=1.5.4
-ARG DRIVER_SHA256_AMD64=d7f30ef2ef4b813edb94ce82906329cc689672624a4161617ea33431040ce174
-ARG DRIVER_SHA256_ARM64=e8cb8c234ade5e6ccd722d727725cb38582ebe4554630dbec66f874155db246a
+ARG DBT_VERSION=2.0.15
+ARG DBC_VERSION=0.3.1
+ARG DUCKDB_DRIVER_VERSION=1.5.6
+ARG DRIVER_SHA256_AMD64=3f4962cdd266eab2b479a5b5a4a6d063d279b2954ae814ed00385d553b747633
+ARG DRIVER_SHA256_ARM64=23686593dba4ec22c6e581bb1c843b3964e84c4bc4d0063d8b4daddd2e20e30a
 # curl (not duckdb.install_extension()) fetches the three extensions below:
 # DuckDB's own minimal HTTP client is unreliable against
 # extensions.duckdb.org from some networks (a bare connection-read failure
