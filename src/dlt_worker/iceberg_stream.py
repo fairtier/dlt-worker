@@ -22,7 +22,8 @@ transaction is what makes PyIceberg take its copy-on-write delete path,
 loading the existing table into RAM to filter it — the OOM that a whole-table
 metadata drop plus streamed appends avoids entirely. Table creation and the
 merge/upsert path (which needs the full table for its join) are delegated
-to the original implementation unchanged.
+to the original implementation, the merge behind a check that it won't bring
+deleted rows back (see ``iceberg_merge_guard``).
 
 Before appending, any *required* table column the incoming data doesn't
 provide is relaxed to optional (metadata-only, always forward-compatible):
@@ -113,6 +114,9 @@ def apply(
 
     from dlt.destinations.impl.filesystem.filesystem import IcebergLoadFilesystemJob
 
+    # Here because it imports dlt, which the poll loop's process must not.
+    from dlt_worker import iceberg_merge_guard
+
     original_run = IcebergLoadFilesystemJob.run
     _original_run = original_run
 
@@ -136,6 +140,7 @@ def apply(
                 raise
 
     IcebergLoadFilesystemJob.run = run  # type: ignore[method-assign]
+    iceberg_merge_guard.install()
     logger.info(
         "Iceberg loads patched to streamed appends (chunk of %d rows, commit every"
         " %d, credential refresh every %ds)",
