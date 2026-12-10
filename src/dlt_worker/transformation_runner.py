@@ -192,8 +192,12 @@ def build_project(
     if selector:
         build_args += ["--select", selector]
     res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
-    reason = catalog_token.outlived(token) if token and res.returncode else ""
-    return BuildResult(res.returncode, res.tail, read_run_results(clone_dir), reason)
+    nodes = read_run_results(clone_dir)
+    reason = ""
+    if token and res.returncode:
+        output = "\n".join([res.tail, *(n["message"] for n in nodes)])
+        reason = catalog_token.outlived(token, output)
+    return BuildResult(res.returncode, res.tail, nodes, reason)
 
 
 def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:

@@ -93,9 +93,13 @@ def check_access(token: CatalogToken, lakekeeper_url: str, warehouse: str) -> No
         )
 
 
-def outlived(token: CatalogToken) -> str:
-    """Why a failed run failed, if its token ran out in the meantime."""
-    if not token.expired():
+def outlived(token: CatalogToken, output: str) -> str:
+    """Why a failed run failed, if the catalog refused it for an expired token.
+
+    Both have to be true: a model can also fail for its own reasons after the
+    token ran out.
+    """
+    if not token.expired() or "Unauthorized" not in output:
         return ""
     return (
         f"The run took longer than its access to the catalog, which ended at"

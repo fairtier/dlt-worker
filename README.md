@@ -275,8 +275,8 @@ token and use it until it expires.
 DuckDB keeps the token a run started with, so the token has to outlast the longest
 run. Kubernetes replaces it after 80% of its life: with 12 hours, a run has at
 least 2 h 20 min, against the default limit of 2 hours
-(`TRANSFORMATION_RUN_TIMEOUT_SECONDS`). A run that does take longer fails and
-reports that its access ended.
+(`TRANSFORMATION_RUN_TIMEOUT_SECONDS`). A run that the catalog refuses
+because it took longer fails and reports when its access ended.
 
 ## Workflows
 

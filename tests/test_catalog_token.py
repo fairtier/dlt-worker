@@ -152,17 +152,23 @@ def test_a_token_that_cannot_be_used_is_named(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("returncode", "outlived"), [(1, True), (0, False)], ids=["failed", "succeeded"]
+    ("returncode", "output", "outlived"),
+    [
+        (1, "HTTP Unauthorized_401", True),
+        (1, "Conversion Error: out of range", False),
+        (0, "", False),
+    ],
+    ids=["refused", "failed for its own reason", "succeeded"],
 )
 def test_a_run_that_outlives_its_token_says_so(
-    project: tuple[str, str], returncode: int, outlived: bool
+    project: tuple[str, str], returncode: int, output: str, outlived: bool
 ) -> None:
     repo, tmp = project
     (Path(tmp) / "token").write_text(_jwt(1.5))
 
     def dbt(*args: Any) -> _DbtResult:
         time.sleep(2)
-        return _DbtResult(returncode, "Unauthorized_401")
+        return _DbtResult(returncode, output)
 
     with patch("dlt_worker.transformation_runner._run_dbt", side_effect=dbt):
         result = build_project(repo, tmp, "")
