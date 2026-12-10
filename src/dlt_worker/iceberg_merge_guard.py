@@ -22,6 +22,9 @@ all those it finds.
 
 Only merges need it. An append rewrites nothing and ``replace`` drops whole
 files.
+
+It also works around a PyIceberg bug that failed every merge after the source
+gained a column (``_read_with_current_schema``).
 """
 
 from __future__ import annotations
@@ -56,13 +59,13 @@ def install() -> None:
         # dlt evolves the schema before its first upsert, so ask before that.
         check = _checker(table)
         check()
-        _check_before_each_upsert(table, check)
+        _prepare_each_upsert(table, check)
         original(table, *args, **kwargs)
 
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table  # ty: ignore[invalid-assignment]
 
 
-def _check_before_each_upsert(table: Table, check: Callable[[], None]) -> None:
+def _prepare_each_upsert(table: Table, check: Callable[[], None]) -> None:
     """dlt commits one upsert per 1,000 rows, and somebody can delete between
     two of them. Each is checked against the metadata it will be built on. A delete
     that lands later still fails PyIceberg's commit, and dlt starts over."""
@@ -70,9 +73,33 @@ def _check_before_each_upsert(table: Table, check: Callable[[], None]) -> None:
 
     def checked_upsert(*args: Any, **kwargs: Any) -> Any:
         check()
+        _read_with_current_schema(table)
         return upsert(*args, **kwargs)
 
     setattr(table, "upsert", checked_upsert)  # noqa: B010
+
+
+def _read_with_current_schema(table: Table) -> None:
+    """Let a merge work after the source gained a column.
+
+    PyIceberg looks up the matching rows with the schema the last snapshot was
+    written with, not the one dlt just added the column to, and then fails because
+    the two differ (apache/iceberg-python#2467). Every later run fails as well,
+    because nothing is ever written with the new schema. This relabels the
+    snapshot in memory only; a commit sends its own updates and nothing else. The
+    rows already there read as NULL in the new column, as they should.
+    """
+    metadata = table.metadata
+    current = table.current_snapshot()
+    if current is None or current.schema_id == metadata.current_schema_id:
+        return
+    snapshots = [
+        snapshot.model_copy(update={"schema_id": metadata.current_schema_id})
+        if snapshot.snapshot_id == current.snapshot_id
+        else snapshot
+        for snapshot in metadata.snapshots
+    ]
+    table.metadata = metadata.model_copy(update={"snapshots": snapshots})
 
 
 def _checker(table: Table) -> Callable[[], None]:

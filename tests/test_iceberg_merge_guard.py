@@ -437,3 +437,44 @@ def test_delete_files_are_read_once_per_merge(
     pipeline.load(range(100, 3100), "new")
 
     assert checks == 1
+
+
+def test_a_merge_works_when_the_source_gained_a_column(pipeline: Pipeline) -> None:
+    """It failed on every run from then on, retries included."""
+    rows = [
+        {"id": 5, "g": 1, "s": "new", "c": "x"},
+        {"id": 10, "g": 0, "s": "new", "c": "y"},
+    ]
+    pipeline.dlt.run(
+        rows,
+        table_name="t",
+        primary_key="id",
+        write_disposition="merge",
+        table_format="iceberg",
+    )
+
+    found = {
+        row["id"]: (row["s"], row["c"])
+        for row in pipeline.table.scan().to_arrow().to_pylist()
+    }
+    assert found == {
+        **dict.fromkeys(range(10), ("old", None)),
+        5: ("new", "x"),
+        10: ("new", "y"),
+    }
+
+
+def test_a_merge_works_when_a_column_changed_its_type(pipeline: Pipeline) -> None:
+    """dlt keeps the old column and adds a second one, `g__v_text`."""
+    pipeline.dlt.run(
+        [{"id": 5, "g": "five", "s": "new"}],
+        table_name="t",
+        primary_key="id",
+        write_disposition="merge",
+        table_format="iceberg",
+    )
+
+    rows = {row["id"]: row for row in pipeline.table.scan().to_arrow().to_pylist()}
+    assert len(rows) == 10
+    assert (rows[5]["g"], rows[5]["g__v_text"]) == (None, "five")
+    assert (rows[4]["g"], rows[4]["g__v_text"]) == (0, None)
