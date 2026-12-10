@@ -138,6 +138,34 @@ The control plane provides pipeline configurations that specify one of these sou
 - **`duckdb`** -- Reads through a [DuckDB extension](https://duckdb.org/docs/stable/core_extensions/overview) and streams Arrow batches into the normal dlt load path. Config: `extension` (the image bakes `mysql`, `mssql`, `pdf`, `webbed`, `gdrive` (a `gdrive://` virtual filesystem for the readers), and the `httpfs` helper — anything else is autoinstalled at run time when egress allows) or `extensions` (a list, for when one extension's reader has to run over another's filesystem: `["gdrive", "pdf"]` reads a PDF in Google Drive, because DuckDB autoloads no community extension's functions — ordered, the first is the ATTACH `TYPE` and a secret's default type). Exactly one of the two, never both. `attach` (optional ATTACH template with `{placeholder}`s, attached read-only as `src`), `tables` (required; each with `name`, optional `query` defaulting to `SELECT * FROM src."<name>"`, optional `cursor_column`/`initial_value` for incremental loading, optional `primary_key` for merge). Credentials: `attach_params` (fills the ATTACH `{placeholder}`s) and/or `secret` (rendered as a DuckDB `CREATE SECRET`, `type` defaulting to the extension name). Extraction runs in a bounded in-memory DuckDB (`PIPELINE_DUCKDB_*` knobs) that spills to disk rather than growing.
 - **`google_sheets`** -- Reads spreadsheet ranges via the [Google Sheets API v4](https://developers.google.com/sheets/api) (read-only scope). Config: `spreadsheet_url_or_id` (required), `range_names` (optional -- tab names, `Tab!A1:D` ranges, or named ranges; defaults to every tab). Credentials: exactly one of `oauth` (a `{client_id, client_secret, refresh_token}` delegated-user grant from the "Sign in with Google" flow — the FairTier API injects the central client pair before serving) or `service_account_key` (a GCP service-account key JSON; share the spreadsheet read-only with the key's `client_email`). The first row of each range is used as the header row; one table is loaded per range.
 
+## Merging into a table somebody deleted rows from
+
+A pipeline with `write_disposition: merge` fails with `UnsafeMergeError`, before
+it writes any rows, when the merge could bring deleted rows back. That takes two
+things: the table's partitioning was changed (`ALTER TABLE ... SET PARTITIONED
+BY`), and rows were then deleted or updated with DuckDB 1.5.x, which is what the
+SQL editor uses. DuckDB files those deletes where PyIceberg, which does the
+merge, does not look for them. The same happens if the delete files are of a kind
+the worker cannot check.
+
+Rebuild the table, while nothing else writes to it:
+
+```sql
+CREATE TABLE ds.t_new AS SELECT * FROM ds.t;  -- or t_new PARTITIONED BY (...) AS
+DROP TABLE ds.t;
+ALTER TABLE ds.t_new RENAME TO t;
+```
+
+Then run the pipeline again. The refused data is still waiting and is loaded
+first. Deleting the rows and inserting them again does not help: the old data
+files stay in the table, and the next merge would bring back every row in them.
+
+Appends and `replace` are not affected. One run with `replace` also repairs the
+table, because it loads the source again from the start. That includes rows you
+deleted here but not in the source, and it loses rows the source no longer has.
+Why and how it is checked:
+[`iceberg_merge_guard.py`](./src/dlt_worker/iceberg_merge_guard.py).
+
 ## Source tests ("Test connection")
 
 The Console can ask "can this thing read my source?" before a pipeline is ever
