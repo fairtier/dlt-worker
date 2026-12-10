@@ -195,6 +195,8 @@ Besides ingestion pipelines, the worker runs [dbt](https://www.getdbt.com/) tran
 3. Generates `profiles.yml` (DuckDB bounds + the catalog's OAuth2 client) and runs `dbt deps` if the project declares packages, then `dbt build` — the [dbt-oss](https://github.com/dbt-labs/dbt) 2.x binary, as a subprocess whose environment is an allowlist (no worker credential is reachable from a model's `env_var()`), with telemetry off and the DuckDB driver and extensions baked into the image (nothing is fetched at run time)
 4. Reads the per-node outcome from `target/run_results.json` and reports it
 
+**Tables dbt deleted from before DuckDB 1.5.6.** An incremental model with `delete+insert` or `merge` writes Iceberg delete files. The DuckDB 1.5.4 driver in worker images up to 0.20.1 labelled the manifests listing them as `data`, and strict readers refuse the whole table: [iceberg-go](https://github.com/apache/iceberg-go) fails with `manifest file's 'content' metadata indicates "data"`. DuckDB and PyIceberg read it. Newer images label them correctly, but neither a later incremental run nor compaction repairs an existing table; rebuild it by running the model once with `full_refresh: true` in its config, then remove the setting.
+
 Transformations run on a cron schedule, on manual trigger, or chained after a successful pipeline run.
 
 ## Workflows
