@@ -25,8 +25,9 @@ from urllib.parse import quote
 
 import yaml
 
-from dlt_worker import config, dbt_runner, telemetry
+from dlt_worker import catalog_token, config, dbt_runner, telemetry
 from dlt_worker.api_client import TransformationConfig, TransformationRunReport
+from dlt_worker.catalog_token import CatalogToken
 from dlt_worker.dbt_project import SECRET_NAME, prepare_project
 from dlt_worker.dbt_results import count_nodes, read_run_results
 
@@ -111,6 +112,8 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
             else:
                 tail = _sanitize(res.tail, *secrets)
                 error_message = f"dbt build failed (exit {res.returncode}): {tail}"
+            if res.reason:
+                error_message = f"{res.reason} {error_message}"
             logger.error("Transformation %s failed: %s", cfg.name, error_message)
 
         return TransformationRunReport(
@@ -153,6 +156,8 @@ class BuildResult(NamedTuple):
     tail: str
     # Per-node results, as read_run_results returns them.
     nodes: list[dict[str, Any]]
+    # Why it failed, where dbt's own output doesn't make that clear.
+    reason: str = ""
 
 
 def build_project(
@@ -165,8 +170,17 @@ def build_project(
     """
     if secrets is None:
         secrets = _run_secrets("")
+    token = None
+    if config.DBT_CATALOG_TOKEN_FILE:
+        token = catalog_token.read(config.DBT_CATALOG_TOKEN_FILE)
+        secrets = (*secrets, token.value)
+        catalog_token.check_access(
+            token, config.LAKEKEEPER_URL, config.LAKEKEEPER_WAREHOUSE
+        )
+        if token.expires_at:
+            logger.info("This run has access to the catalog until %s", token.end())
     prepare_project(clone_dir)
-    profiles_dir = _write_profiles(clone_dir, tmpdir)
+    profiles_dir = _write_profiles(clone_dir, tmpdir, token)
     env = _dbt_env(_dbt_home(tmpdir))
 
     # dbt (and DuckDB's iceberg extension) resolve relative paths against
@@ -178,7 +192,8 @@ def build_project(
     if selector:
         build_args += ["--select", selector]
     res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
-    return BuildResult(res.returncode, res.tail, read_run_results(clone_dir))
+    reason = catalog_token.outlived(token) if token and res.returncode else ""
+    return BuildResult(res.returncode, res.tail, read_run_results(clone_dir), reason)
 
 
 def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:
@@ -318,13 +333,28 @@ def _duckdb_settings(tmpdir: str) -> dict[str, Any]:
     return settings
 
 
-def _write_profiles(project_dir: str, tmpdir: str) -> str:
+def _catalog_secret(token: CatalogToken | None) -> dict[str, str]:
+    """What DuckDB authenticates to the catalog with: one or the other."""
+    secret = {"type": "iceberg", "name": SECRET_NAME}
+    if token:
+        return {**secret, "token": token.value}
+    return {
+        **secret,
+        "client_id": config.OIDC_CLIENT_ID,
+        "client_secret": config.OIDC_CLIENT_SECRET,
+        "oauth2_server_uri": config.OIDC_TOKEN_URL,
+    }
+
+
+def _write_profiles(
+    project_dir: str, tmpdir: str, token: CatalogToken | None = None
+) -> str:
     """Generate profiles.yml in the temp dir and return its directory.
 
     Always generated at run time — never taken from the repo — so catalog
     credentials stay out of git. The profile targets the box's DuckDB and
-    carries the catalog's OAuth2 client; the catalog itself is attached
-    from catalogs.yml (dbt_project.py). Data-file access uses credentials
+    carries dbt's catalog token or the OAuth2 client; the catalog itself is
+    attached from catalogs.yml (dbt_project.py). Data-file access uses credentials
     vended by the catalog, so no S3 secret is written.
 
     The profile is also where DuckDB is told how much memory it may use.
@@ -344,15 +374,7 @@ def _write_profiles(project_dir: str, tmpdir: str) -> str:
                     "threads": 2,
                     "extensions": ["iceberg", "httpfs"],
                     "settings": _duckdb_settings(tmpdir),
-                    "secrets": [
-                        {
-                            "type": "iceberg",
-                            "name": SECRET_NAME,
-                            "client_id": config.OIDC_CLIENT_ID,
-                            "client_secret": config.OIDC_CLIENT_SECRET,
-                            "oauth2_server_uri": config.OIDC_TOKEN_URL,
-                        },
-                    ],
+                    "secrets": [_catalog_secret(token)],
                 },
             },
         },
