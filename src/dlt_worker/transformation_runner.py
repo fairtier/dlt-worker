@@ -201,6 +201,7 @@ def build_project(
         output = "\n".join([res.tail, *(n["message"] for n in nodes)])
         if token:
             reason = catalog_token.outlived(token, output)
+            reason = reason or catalog_token.forbidden(output)
         reason = reason or _catalog_trouble(output)
     return BuildResult(res.returncode, res.tail, nodes, reason)
 

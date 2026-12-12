@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -105,4 +106,26 @@ def outlived(token: CatalogToken, output: str) -> str:
         f"The run took longer than its access to the catalog, which ended at"
         f" {token.end()}. Models that were finished by then are kept; a new run"
         " gets new access."
+    )
+
+
+_FORBIDDEN = re.compile(
+    r"(Table|View|Namespace) action `(\w+)` forbidden on [\w ]+? '([^']*)'"
+)
+
+
+def forbidden(output: str) -> str:
+    """Why a failed run failed, if the catalog refused dbt a change.
+
+    dbt may change and drop what it made, but not what something else made,
+    such as a pipeline or dbt itself while it still used the worker's client.
+    """
+    found = _FORBIDDEN.search(output)
+    if not found:
+        return ""
+    kind, _, name = found.groups()
+    return (
+        f"dbt may not change {kind.lower()} {name}: it changes only what it made"
+        " itself. If transformations write there, give dbt's account modify on"
+        " that namespace; never on one that a pipeline writes to."
     )
