@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 import yaml
 
-from dlt_worker import catalog_token, config, dbt_runner, telemetry
+from dlt_worker import catalog_token, config, dbt_job, dbt_runner, telemetry
 from dlt_worker.api_client import TransformationConfig, TransformationRunReport
 from dlt_worker.catalog_token import CatalogToken
 from dlt_worker.dbt_project import SECRET_NAME, prepare_project
@@ -81,7 +81,16 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
         # here, and "clone was slow" vs "the build was slow" is the first
         # question asked of a long run.
         with _step_span("dlt_worker.dbt.build"):
-            if config.DBT_RUNNER_ADDR:
+            if config.DBT_RUN_MODE == "pod":
+                if not cfg.dbt_job_name:
+                    raise RuntimeError("the run has no Job name")
+                res = dbt_job.build_in_pod(
+                    cfg.dbt_job_name,
+                    clone_dir,
+                    cfg.dbt_selector,
+                    lambda line: logger.info("%s", _sanitize(line, *secrets)),
+                )
+            elif config.DBT_RUNNER_ADDR:
                 res = dbt_runner.build_remotely(
                     config.DBT_RUNNER_ADDR,
                     clone_dir,

@@ -161,6 +161,28 @@ DBT_CATALOG_TOKEN_FILE: str = ""
 # host:port of the container that runs dbt (dbt_runner.py). Empty runs dbt in
 # the worker's own container, where a project can read what the worker can.
 DBT_RUNNER_ADDR: str = ""
+
+# "pod": each dbt run gets a Job of its own in DBT_RUN_NAMESPACE (dbt_job.py),
+# with its own NetworkPolicies, token and memory limit. Anything else leaves
+# it to DBT_RUNNER_ADDR. The rest of DBT_RUN_* describes that pod.
+DBT_RUN_MODE: str = ""
+DBT_RUN_NAMESPACE: str = "fairtier-transform"
+DBT_RUN_IMAGE: str = ""
+DBT_RUN_SERVICE_ACCOUNT: str = "dbt-run"
+# The run pod's catalog token is issued for this audience only.
+DBT_RUN_TOKEN_AUDIENCE: str = ""
+# The catalog as seen from the run pod's namespace.
+DBT_RUN_LAKEKEEPER_URL: str = ""
+DBT_RUN_MEMORY_REQUEST: str = "32Mi"
+DBT_RUN_MEMORY_LIMIT: str = ""
+DBT_RUN_CPU_REQUEST: str = "10m"
+DBT_RUN_CPU_LIMIT: str = "1"
+DBT_RUN_TMP_SIZE: str = "6Gi"
+# host:port[,host:port] the run pod must NOT reach (dbt_runner.check_network),
+# or "off" where the cluster enforces no NetworkPolicy and that is accepted.
+DBT_RUN_NETWORK_CHECK: str = ""
+# How long a run pod may take to start before the run fails.
+DBT_RUN_START_SECONDS: int = 300
 # The same three bounds for the `duckdb` source type's extraction engine
 # (see duckdb_source.py). Separate knobs from the dbt trio because an
 # extraction is a different workload: it streams batches out and should
@@ -242,6 +264,28 @@ def load_dbt() -> None:
     DBT_CATALOG_TOKEN_FILE = os.environ.get("DBT_CATALOG_TOKEN_FILE", "")
 
 
+def _check_run_pod() -> None:
+    """Refuse to start with a run pod that would be missing a piece."""
+    from dlt_worker.dbt_runner import network_targets
+
+    for name in (
+        "DBT_RUN_IMAGE",
+        "DBT_RUN_TOKEN_AUDIENCE",
+        "DBT_RUN_LAKEKEEPER_URL",
+        "DBT_RUN_MEMORY_LIMIT",
+        "DBT_RUN_NETWORK_CHECK",
+    ):
+        if not globals()[name]:
+            raise ValueError(f"DBT_RUN_MODE=pod needs {name}")
+    if DBT_RUN_NETWORK_CHECK != "off":
+        network_targets(DBT_RUN_NETWORK_CHECK)
+    if TRANSFORMATION_RUN_TIMEOUT_SECONDS <= 0:
+        raise ValueError(
+            "DBT_RUN_MODE=pod needs TRANSFORMATION_RUN_TIMEOUT_SECONDS > 0:"
+            " the run's catalog token has to end"
+        )
+
+
 def load() -> None:
     """Read env vars and set module-level config. Also injects dlt env vars."""
     load_dbt()
@@ -257,7 +301,11 @@ def load() -> None:
     global TRANSFORMATION_RUN_TIMEOUT_SECONDS
     global SOURCE_TEST_POLL_SECONDS, SOURCE_TEST_TIMEOUT_SECONDS
     global SOURCE_TEST_SUBPROCESS
-    global DBT_RUNNER_ADDR
+    global DBT_RUNNER_ADDR, DBT_RUN_MODE, DBT_RUN_NAMESPACE, DBT_RUN_IMAGE
+    global DBT_RUN_SERVICE_ACCOUNT, DBT_RUN_TOKEN_AUDIENCE, DBT_RUN_LAKEKEEPER_URL
+    global DBT_RUN_MEMORY_REQUEST, DBT_RUN_MEMORY_LIMIT, DBT_RUN_CPU_REQUEST
+    global DBT_RUN_CPU_LIMIT, DBT_RUN_TMP_SIZE, DBT_RUN_NETWORK_CHECK
+    global DBT_RUN_START_SECONDS
     global PIPELINE_DUCKDB_MEMORY_LIMIT, PIPELINE_DUCKDB_TEMP_DIR
     global PIPELINE_DUCKDB_MAX_TEMP_SIZE, DUCKDB_EXTENSION_DIR
     global WORKSPACE_DB_URL
@@ -302,6 +350,21 @@ def load() -> None:
         "TRANSFORMATION_RUN_TIMEOUT_SECONDS", 7_200
     )
     DBT_RUNNER_ADDR = os.environ.get("DBT_RUNNER_ADDR", "")
+    DBT_RUN_MODE = os.environ.get("DBT_RUN_MODE", "")
+    DBT_RUN_NAMESPACE = os.environ.get("DBT_RUN_NAMESPACE", "fairtier-transform")
+    DBT_RUN_IMAGE = os.environ.get("DBT_RUN_IMAGE", "")
+    DBT_RUN_SERVICE_ACCOUNT = os.environ.get("DBT_RUN_SERVICE_ACCOUNT", "dbt-run")
+    DBT_RUN_TOKEN_AUDIENCE = os.environ.get("DBT_RUN_TOKEN_AUDIENCE", "")
+    DBT_RUN_LAKEKEEPER_URL = os.environ.get("DBT_RUN_LAKEKEEPER_URL", "")
+    DBT_RUN_MEMORY_REQUEST = os.environ.get("DBT_RUN_MEMORY_REQUEST", "32Mi")
+    DBT_RUN_MEMORY_LIMIT = os.environ.get("DBT_RUN_MEMORY_LIMIT", "")
+    DBT_RUN_CPU_REQUEST = os.environ.get("DBT_RUN_CPU_REQUEST", "10m")
+    DBT_RUN_CPU_LIMIT = os.environ.get("DBT_RUN_CPU_LIMIT", "1")
+    DBT_RUN_TMP_SIZE = os.environ.get("DBT_RUN_TMP_SIZE", "6Gi")
+    DBT_RUN_NETWORK_CHECK = os.environ.get("DBT_RUN_NETWORK_CHECK", "")
+    DBT_RUN_START_SECONDS = _int("DBT_RUN_START_SECONDS", 300)
+    if DBT_RUN_MODE == "pod":
+        _check_run_pod()
     PIPELINE_DUCKDB_MEMORY_LIMIT = os.environ.get(
         "PIPELINE_DUCKDB_MEMORY_LIMIT", "512MB"
     )
