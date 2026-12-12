@@ -112,20 +112,40 @@ def outlived(token: CatalogToken, output: str) -> str:
 _FORBIDDEN = re.compile(
     r"(Table|View|Namespace) action `(\w+)` forbidden on [\w ]+? '([^']*)'"
 )
+_NO_CREATE_NAMESPACE = re.compile(r"Warehouse action `can_create_namespace` forbidden")
+_SCHEMA_NOT_CREATED = re.compile(r"Failed to create schema '([^']*)'")
 
 
 def forbidden(output: str) -> str:
     """Why a failed run failed, if the catalog refused dbt a change.
 
-    dbt may change and drop what it made, but not what something else made,
-    such as a pipeline or dbt itself while it still used the worker's client.
+    dbt writes only to the schemas its transformation lists (the Schemas
+    setting): the workspace creates those and lets dbt create and change
+    tables in them. It can't create a schema itself, nor write to one it
+    wasn't given, and it changes only the tables it made.
     """
+    if _NO_CREATE_NAMESPACE.search(output):
+        schema = _SCHEMA_NOT_CREATED.search(output)
+        name = f"schema {schema.group(1)}" if schema else "a schema"
+        add = f"Add {schema.group(1)}" if schema else "Add it"
+        return (
+            f"dbt may not create {name}: it writes only to the schemas listed"
+            f" in the transformation's Schemas setting. {add} there and the"
+            " workspace creates it. One missing schema stops the whole run."
+        )
     found = _FORBIDDEN.search(output)
     if not found:
         return ""
     kind, _, name = found.groups()
+    if kind == "Namespace":
+        return (
+            f"dbt may not write to schema {name}: it isn't in the"
+            " transformation's Schemas setting, or it existed before without"
+            " being made for transformations (a pipeline's dataset, for one)."
+            " Add it to Schemas, or have the model write to a schema that is."
+        )
     return (
-        f"dbt may not change {kind.lower()} {name}: it changes only what it made"
-        " itself. If transformations write there, give dbt's account modify on"
-        " that namespace; never on one that a pipeline writes to."
+        f"dbt may not change {kind.lower()} {name}: it changes only the tables"
+        " it made itself, in the transformation's schemas. Have the model write"
+        " to another name, or drop that one first."
     )

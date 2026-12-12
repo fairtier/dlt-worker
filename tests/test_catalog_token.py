@@ -183,8 +183,31 @@ def test_a_refused_change_is_explained() -> None:
     )
     reason = catalog_token.forbidden(output)
     assert "table legacy.t_foreign" in reason
-    assert "modify" in reason
-    assert "namespace raw" in catalog_token.forbidden(
-        "Namespace action `can_delete` forbidden on namespace with name 'raw' in"
+    assert "made itself" in reason
+    reason = catalog_token.forbidden(
+        "returned a non-200 status code (Forbidden_403), with reason: Forbidden,"
+        ' body: {\\"error\\":{\\"message\\":\\"Namespace action `can_create_table`'
+        " forbidden on namespace with name 'raw' in warehouse `7dd5`"
     )
+    assert "schema raw" in reason
+    assert "Schemas setting" in reason
     assert catalog_token.forbidden("Catalog Error: Schema not found") == ""
+
+
+def test_a_missing_schema_is_named() -> None:
+    # dbt's own line, then the catalog's answer (as dbt 2 prints them).
+    output = (
+        "[error] [DbDriverFailed (dbt1308)]: Failed to create schema 'marts' in"
+        " database 'lake' in remote for model.p.orders: TransactionContext Error:"
+        " ... (Forbidden_403), with reason: Forbidden, body:"
+        ' {"error":{"message":"Warehouse action `can_create_namespace` forbidden'
+        ' on warehouse `7dd5`","type":"WarehouseActionForbidden","code":403}}'
+    )
+    reason = catalog_token.forbidden(output)
+    assert "schema marts" in reason
+    assert "Add marts" in reason
+    assert "Schemas setting" in reason
+    unnamed = catalog_token.forbidden(
+        "Warehouse action `can_create_namespace` forbidden on warehouse `7dd5`"
+    )
+    assert "a schema" in unnamed

@@ -297,27 +297,31 @@ has all of this behind one switch. By hand:
 3. Grant: Lakekeeper knows the account as `kubernetes~<UID>`. Run a transformation
    once first: the refused attempt makes the account known to Lakekeeper. Then, as an
    administrator of the catalog, with the warehouse's id from
-   `GET /management/v1/warehouse`, give it `describe`, `select` and `create` on the
-   warehouse:
+   `GET /management/v1/warehouse`, give it `describe` and `select` on the
+   warehouse, and make it a member (`assignee`) of the role `transformations`:
 
    ```bash
    user="kubernetes~$(kubectl get serviceaccount <name> -o jsonpath='{.metadata.uid}')"
    curl -f -H @auth-header -H 'Content-Type: application/json' \
      "$LAKEKEEPER_URL/management/v1/permissions/warehouse/<id>/assignments" \
-     -d "{\"writes\": [$(printf "{\"type\":\"%s\",\"user\":\"$user\"}," describe select create | sed 's/,$//')]}"
+     -d "{\"writes\": [{\"type\":\"describe\",\"user\":\"$user\"},{\"type\":\"select\",\"user\":\"$user\"}]}"
+   curl -f -H @auth-header -H 'Content-Type: application/json' \
+     "$LAKEKEEPER_URL/management/v1/permissions/role/<role id>/assignments" \
+     -d "{\"writes\": [{\"type\":\"assignee\",\"user\":\"$user\"}]}"
    ```
 
    `auth-header` is a file with the line `Authorization: Bearer <administrator's token>`.
-   A 409 means that one of them exists already and none was written.
+   A 409 means that one of them exists already and none was written. The role's
+   id is in `GET /management/v1/role`.
 
-   Not `modify` on the warehouse. In Lakekeeper that also deletes the warehouse,
-   changes its storage and its storage credential, and reaches every namespace and
-   table in it, the pipelines' tables included. dbt owns what it creates, and an
-   owner may change and drop it. A namespace dbt writes to that something else
-   created, for example while dbt still used the worker's client, needs `modify` on
-   that namespace: the same request to
-   `/management/v1/permissions/namespace/<namespace id>/assignments` with
-   `modify`. The id is in `GET /catalog/v1/<warehouse id>/namespaces?returnUuids=true`.
+   dbt writes only to the schemas the transformations list: workspace-api creates
+   them and gives the role `create` and `modify` on each (its
+   `docs/transformation-schemas.md`). Not `create` on the warehouse: dbt could then
+   make any namespace, one a pipeline loads into later included. Not `modify` on
+   the warehouse either: in Lakekeeper that also deletes the warehouse, changes its
+   storage and its storage credential, and reaches every namespace and table in
+   it, the pipelines' tables included. A run that writes elsewhere fails, and its
+   reason names the schema and the setting.
    Never give it a namespace that a pipeline writes to.
 
    A recreated account has a new UID and so is a new user to Lakekeeper: it needs
