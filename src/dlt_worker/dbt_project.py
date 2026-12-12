@@ -58,8 +58,14 @@ def _guard(name: str, expected: str) -> str:
     )
 
 
+# Before anything of the project's: once off, DuckDB refuses to turn it on again
+# while the database runs. A community extension is native code anybody may
+# publish, and a project could INSTALL and LOAD one.
+_NO_COMMUNITY_EXTENSIONS = "SET GLOBAL allow_community_extensions = false"
+
+
 def _run_start_hooks() -> list[str]:
-    hooks: list[str] = []
+    hooks: list[str] = [_NO_COMMUNITY_EXTENSIONS]
     size = config.DBT_S3_UPLOADER_MAX_FILESIZE
     if size:
         if not _SIZE.match(size):

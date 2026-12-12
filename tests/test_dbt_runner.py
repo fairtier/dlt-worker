@@ -231,6 +231,50 @@ def test_nothing_a_run_starts_outlives_it(
         runner.process.wait()
 
 
+def test_a_request_left_waiting_during_a_run_is_turned_away(runner: Runner) -> None:
+    """A run could queue a request of its own, to be run with the next token."""
+    (runner.bin / "slow").touch()
+    reports: list[TransformationRunReport] = []
+    first = threading.Thread(target=lambda: reports.append(runner.transform()))
+    first.start()
+    runner.seen("pid")
+    with socket.create_connection(dbt_runner._address(runner.addr)) as queued:
+        queued.sendall(b'{"selector": "queued"}\n')
+        subprocess.run(
+            ["tar", "c", "--transform", "s/^source/repo/", "source"],
+            cwd=runner.repo.parent,
+            stdout=queued.fileno(),
+            check=True,
+        )
+        queued.shutdown(socket.SHUT_WR)
+        first.join()
+        assert reports[0].status == "success", reports[0].error_message
+        assert queued.makefile("rb").readline() == b'{"busy": true}\n'
+    (runner.bin / "slow").unlink()
+    assert runner.transform("next").status == "success"
+    assert "queued" not in runner.seen("args")
+
+
+def test_the_runner_is_not_dumpable(runner: Runner) -> None:
+    """Another process of its user can't read its memory or attach to it."""
+    dbt_runner._connect(runner.addr).close()
+    status = Path(f"/proc/{runner.process.pid}/status")
+    if not status.exists():
+        pytest.skip("no /proc")
+    # A non-dumpable process's /proc files belong to root.
+    assert Path(f"/proc/{runner.process.pid}/environ").stat().st_uid == 0
+
+
+def test_the_temp_dir_is_emptied_even_of_a_locked_directory(tmp_path: Path) -> None:
+    locked = tmp_path / "a" / "b"
+    locked.mkdir(parents=True)
+    (locked / "f").write_text("x")
+    locked.chmod(0)
+    (tmp_path / "a").chmod(0)
+    dbt_runner._empty(str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
 def test_a_run_that_dies_is_reported_and_the_next_one_works(runner: Runner) -> None:
     (runner.bin / "oom").touch()
     report = runner.transform()

@@ -256,7 +256,11 @@ container's command. After every run it then kills every other process in the
 container and empties the temp dir, so nothing a run starts, not even a process
 that left the run's process group, is there to read what the next run gets.
 Started any other way, it can only stop the run's process group and says so when
-it starts.
+it starts. Its processes are not dumpable, so a run can't read their memory or
+attach to them, and a connection that waited during a run is turned away, so a
+run can't leave a request of its own for the next token. Before a project's own
+hooks, a run turns DuckDB's community extensions off, which can't be undone while
+the database runs: a project can't load native code from there.
 
 What changes for a project: it can't use files outside its repository, and a link
 that points out of the repository fails the run.
