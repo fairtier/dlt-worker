@@ -67,6 +67,23 @@ def test_message_is_truncated(tmp_path: Path) -> None:
     assert node["execution_time"] == 1.235
 
 
+def test_a_secret_is_cleaned_before_the_message_is_cut(tmp_path: Path) -> None:
+    """Cut first, and the part of a secret before the cut would be reported."""
+    (tmp_path / "target").mkdir()
+    message = "x" * (MAX_MESSAGE_CHARS - 4) + "SECRET-VALUE"
+    (tmp_path / "target" / "run_results.json").write_text(
+        json.dumps(
+            {"results": [{"unique_id": "model.p.SECRET-VALUE", "message": message}]}
+        )
+    )
+    [node] = read_run_results(
+        str(tmp_path), lambda text: text.replace("SECRET-VALUE", "***")
+    )
+    assert "SECRET" not in node["message"]
+    assert node["message"].endswith("***")
+    assert node["name"] == "***"
+
+
 def test_versioned_model_name_keeps_its_version(tmp_path: Path) -> None:
     (tmp_path / "target").mkdir()
     (tmp_path / "target" / "run_results.json").write_text(

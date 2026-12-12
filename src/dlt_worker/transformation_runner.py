@@ -91,7 +91,9 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
             else:
                 res = build_project(clone_dir, tmpdir, cfg.dbt_selector, secrets)
 
-        nodes = res.nodes
+        # From the dbt container they arrive cleaned of what it holds. What only
+        # the worker holds is taken out here.
+        nodes = [_sanitize_node(node, secrets) for node in res.nodes]
         models_total, models_failed, tests_total, tests_failed = count_nodes(nodes)
 
         success = res.returncode == 0
@@ -193,7 +195,7 @@ def build_project(
     if selector:
         build_args += ["--select", selector]
     res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
-    nodes = read_run_results(clone_dir)
+    nodes = read_run_results(clone_dir, lambda text: _sanitize(text, *secrets))
     reason = ""
     if res.returncode:
         output = "\n".join([res.tail, *(n["message"] for n in nodes)])
@@ -289,6 +291,14 @@ def _sanitize(text: str, *secrets: str) -> str:
         if secret:
             text = text.replace(secret, "***").replace(quote(secret, safe=""), "***")
     return text
+
+
+def _sanitize_node(node: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, Any]:
+    """A node's result with each secret in its texts replaced by ***."""
+    return {
+        key: _sanitize(value, *secrets) if isinstance(value, str) else value
+        for key, value in node.items()
+    }
 
 
 def _run_secrets(token: str) -> tuple[str, ...]:

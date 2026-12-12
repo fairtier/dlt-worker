@@ -17,6 +17,12 @@ opens anything that comes back.
 The server does nothing but accept and start a process per run. That keeps it
 at about 15 MB while no run is active, and a finished run leaves nothing
 behind. Imports that cost memory therefore belong in ``_serve_run``.
+
+Nothing a run starts may outlive it: a process left running would read the
+token of every later run. A run can leave its process group (``setsid``), so in
+the container, where the server is PID 1, it kills every other process after
+each run and empties the temp dir. Started any other way it can only stop the
+run's own process group, and says so.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +61,12 @@ def _address(addr: str) -> tuple[str, int]:
 def serve(addr: str) -> None:
     """Accept runs one at a time, until SIGTERM. A run in progress finishes."""
     busy = stopping = False
+    if os.getpid() != 1:
+        print(
+            "dbt runner: not PID 1, so a process that a run moves out of its"
+            " process group can outlive the run",
+            file=sys.stderr,
+        )
 
     def stop(signum: int, frame: object) -> None:
         nonlocal stopping
@@ -74,9 +87,43 @@ def serve(addr: str) -> None:
                     start_new_session=True,
                 )
             run.wait()
-            with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGKILL)
+            _end_run(run.pid)
             busy = False
+
+
+def _end_run(pid: int) -> None:
+    """Stop whatever the run with this pid left behind."""
+    if os.getpid() != 1:
+        with suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+        return
+    # kill(-1) reaches every process but PID 1. Orphans become PID 1's children,
+    # so it reaps them, and repeats until there is nobody left to signal: a
+    # process forked while the signal went round would otherwise be missed.
+    while True:
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            break
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+    _empty(tempfile.gettempdir())
+
+
+def _empty(directory: str) -> None:
+    """Remove what is in directory, so a run finds nothing of the one before."""
+    import shutil
+
+    with suppress(OSError), os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                with suppress(OSError):
+                    os.unlink(entry.path)
 
 
 def _serve_run() -> None:
@@ -84,7 +131,6 @@ def _serve_run() -> None:
     import json
     import logging
     import tarfile
-    import tempfile
     import threading
 
     from dlt_worker import config
