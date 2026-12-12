@@ -53,6 +53,8 @@ src/dlt_worker/       # Application source
   transformation_runner.py  # dbt transformation execution: clone, profile, allowlisted env, the dbt-oss binary as a subprocess (child process only)
   dbt_runner.py       # Runs dbt in a container of its own: the server and one-run process there, and the worker's side that sends the checkout. Server half stays import-light: it never exits
   catalog_token.py    # dbt's own short-lived catalog token: reads it, checks access before a run, explains a run that outlived it. Never falls back to the OAuth client
+  dbt_runner.py       # The dbt container's runner, and with --once the runner of a run pod (nonce + network check)
+  dbt_job.py          # DBT_RUN_MODE=pod: one Kubernetes Job per dbt run, over plain REST (no kubernetes package)
   dbt_project.py      # Makes the run's clone v2-ready: lake catalog merge, v2 flags when missing, on-run-start SET GLOBAL + setting guards
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in

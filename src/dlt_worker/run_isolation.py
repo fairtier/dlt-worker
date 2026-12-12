@@ -40,6 +40,7 @@ separate binary, so there is no in-process form to fall back to.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import multiprocessing
 import os
@@ -364,11 +365,41 @@ def run_transformation_isolated(
             run_id=cfg.pending_run_id,
         )
 
-    return _supervise(
-        _transformation_child_main,
-        cfg,
-        kind="transformation",
-        label=cfg.name,
-        timeout=config.TRANSFORMATION_RUN_TIMEOUT_SECONDS,
-        failed=failed,
-    )
+    if config.DBT_RUN_MODE != "pod":
+        return _supervise(
+            _transformation_child_main,
+            cfg,
+            kind="transformation",
+            label=cfg.name,
+            timeout=config.TRANSFORMATION_RUN_TIMEOUT_SECONDS,
+            failed=failed,
+        )
+
+    # The child creates the run's Job; the parent deletes it, however the
+    # child ends: the pod's catalog token works until the pod is gone.
+    from dlt_worker import dbt_job
+
+    # Runs are one after another, so any run Job now is a leftover: one whose
+    # delete failed, or whose create landed after it. That holds while one
+    # worker runs (the StatefulSet has one replica); a second would delete
+    # the first one's runs.
+    try:
+        dbt_job.delete_leftovers()
+    except Exception:
+        logger.exception("Could not delete leftover dbt run Jobs")
+    cfg = dataclasses.replace(cfg, dbt_job_name=dbt_job.new_job_name())
+    try:
+        return _supervise(
+            _transformation_child_main,
+            cfg,
+            kind="transformation",
+            label=cfg.name,
+            timeout=config.TRANSFORMATION_RUN_TIMEOUT_SECONDS,
+            failed=failed,
+        )
+    finally:
+        try:
+            dbt_job.delete_job(cfg.dbt_job_name)
+        except Exception:
+            # The Job's deadline and the next start's cleanup are the backstop.
+            logger.exception("Could not delete the run's Job %s", cfg.dbt_job_name)

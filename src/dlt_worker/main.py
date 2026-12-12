@@ -229,6 +229,20 @@ def _should_run(cfg: PipelineConfig | TransformationConfig, now: datetime) -> bo
     return now >= next_run
 
 
+def _delete_leftover_run_jobs() -> None:
+    """Run Jobs of a worker that stopped mid-run: their pods hold a catalog
+    token until they are gone."""
+    if config.DBT_RUN_MODE != "pod":
+        return
+    from dlt_worker import dbt_job
+
+    try:
+        if count := dbt_job.delete_leftovers():
+            logger.info("Deleted %d dbt run Job(s) left by an earlier worker", count)
+    except Exception:
+        logger.exception("Could not delete leftover dbt run Jobs")
+
+
 def run() -> None:
     """Main loop: poll for work, run pipelines, report results."""
     global _recorder
@@ -276,6 +290,7 @@ def run() -> None:
     # run, failed) goes out and raises the workflow notification.
     _finalize_orphaned_runs(client)
     _finalize_orphaned_workflow_runs(client)
+    _delete_leftover_run_jobs()
 
     start_health_server(client, config.HEALTHZ_PORT, config.PIPELINES_DIR)
 

@@ -28,6 +28,14 @@ token of every later run. A run can leave its process group (``setsid``), so in
 the container, where the server is PID 1, it kills every other process after
 each run and empties the temp dir. Started any other way it can only stop the
 run's own process group, and says so.
+
+With ``--once`` it is the runner of a pod made for one run (dbt_job.py). There
+it first checks that the pod's NetworkPolicies are in force: it connects to
+``DBT_RUN_NETWORK_CHECK`` until that is refused, because for the first moments
+of a new pod they may not be yet. Then it listens, and only the connection
+that first sends the run's value (``DBT_RUN_NONCE``, from the worker that made
+the Job) gets the run. Everything else is closed unread. After that one run it
+exits, and the pod with everything the run left goes away.
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -53,6 +61,17 @@ _SILENCE_SECONDS = 60
 # The runner container may be restarting, e.g. after it ran out of memory.
 _CONNECT_SECONDS = 60
 _MAX_LINE = 16 * 1024 * 1024
+
+# --once: how long a connection has to send the run's value, how long the
+# runner waits for the worker at all, and how long for the network rules.
+_NONCE_SECONDS = 10
+_ACCEPT_SECONDS = 600
+_CHECK_SECONDS = 30
+_MAX_NONCE_LINE = 256
+_KUBELET_PORT = 10250
+# Where Kubernetes takes a container's termination message from: the
+# worker reads it as the reason a run pod ended.
+_TERMINATION_LOG = "/dev/termination-log"
 
 
 def _address(addr: str) -> tuple[str, int]:
@@ -96,14 +115,7 @@ def serve(addr: str) -> None:
             conn, _ = server.accept()
             busy = True
             with conn:
-                with suppress(OSError):
-                    conn.sendall(b'{"ready": true}\n')
-                run = subprocess.Popen(
-                    [sys.executable, "-m", "dlt_worker.dbt_runner", "run"],
-                    stdin=conn.fileno(),
-                    stdout=conn.fileno(),
-                    start_new_session=True,
-                )
+                run = _start_run(conn)
             run.wait()
             _end_run(run.pid)
             _turn_away_waiting(server)
@@ -170,6 +182,152 @@ def _empty(directory: str) -> None:
             else:
                 with suppress(OSError):
                     os.unlink(entry.path)
+
+
+def _start_run(conn: socket.socket) -> subprocess.Popen[bytes]:
+    """Greet conn and start the process that serves the run on it."""
+    with suppress(OSError):
+        conn.sendall(b'{"ready": true}\n')
+    return subprocess.Popen(
+        [sys.executable, "-m", "dlt_worker.dbt_runner", "run"],
+        stdin=conn.fileno(),
+        stdout=conn.fileno(),
+        start_new_session=True,
+    )
+
+
+# --- in a run pod (--once) ---
+
+
+def network_targets(value: str) -> list[tuple[str, int]]:
+    """Parse ``host:port[,host:port...]``; an IPv6 host goes in brackets."""
+    targets = []
+    for item in value.split(","):
+        host, sep, port = item.strip().rpartition(":")
+        host = host.removeprefix("[").removesuffix("]")
+        if not sep or not host or not port.isdigit():
+            raise ValueError(f"not host:port: {item.strip()!r}")
+        targets.append((host, int(port)))
+    return targets
+
+
+def check_network(
+    targets: list[tuple[str, int]], seconds: float = _CHECK_SECONDS
+) -> str | None:
+    """None once a connection to every target has been refused, else why not.
+
+    The targets are services the pod's NetworkPolicies must keep it away from.
+    For the first few milliseconds of a pod the rules may not be in place
+    yet; once a target is refused it stays refused (measured on k3s, 50
+    pods). A target that still answers after ``seconds`` means the rules
+    are not enforced at all, e.g. a CNI without NetworkPolicy.
+    """
+    import time
+
+    deadline = time.monotonic() + seconds
+    waiting = list(targets)
+    while waiting:
+        host, port = waiting[0]
+        try:
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return f"the network check can't find {host}:{port} ({exc})"
+        blocked = True
+        for family, kind, proto, _, address in addresses:
+            with socket.socket(family, kind, proto) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(address)
+                except OSError:
+                    continue
+                blocked = False
+                break
+        if blocked:
+            waiting.pop(0)
+            continue
+        if time.monotonic() > deadline:
+            return (
+                f"the network rules are not in force: the run pod reaches"
+                f" {host}:{port}. The cluster must enforce NetworkPolicy"
+                " (dbtRun.requireNetworkPolicy in workspace-gitops)."
+            )
+        time.sleep(0.05)
+    return None
+
+
+def _terminate(message: str) -> NoReturn:
+    """End the pod with message as the reason the worker reports."""
+    print(f"dbt runner: {message}", file=sys.stderr)
+    with (
+        suppress(OSError),
+        open(os.environ.get("DBT_RUN_TERMINATION_LOG", _TERMINATION_LOG), "w") as log,
+    ):
+        log.write(message[:2000])
+    sys.exit(1)
+
+
+def _accept_worker(server: socket.socket, nonce: bytes) -> socket.socket | None:
+    """The first connection that sends the run's value, None if none came."""
+    import hmac
+    import time
+
+    expected = b'{"nonce": "' + nonce + b'"}'
+    deadline = time.monotonic() + _ACCEPT_SECONDS
+    while (left := deadline - time.monotonic()) > 0:
+        server.settimeout(left)
+        try:
+            conn, _ = server.accept()
+        except TimeoutError:
+            return None
+        line = b""
+        # For the whole line, not per read: a peer that trickles bytes
+        # mustn't keep the worker waiting.
+        until = time.monotonic() + _NONCE_SECONDS
+        with suppress(OSError):
+            while not line.endswith(b"\n") and len(line) < _MAX_NONCE_LINE:
+                conn.settimeout(max(until - time.monotonic(), 0.001))
+                chunk = conn.recv(_MAX_NONCE_LINE - len(line))
+                if not chunk:
+                    break
+                line += chunk
+        if hmac.compare_digest(line.strip(), expected):
+            conn.settimeout(None)
+            return conn
+        conn.close()
+    return None
+
+
+def serve_once(addr: str) -> None:
+    """Check the network, then serve one run for the worker, then return."""
+    _undumpable()
+    # Out of the environment before anything else starts: a run's processes
+    # can't read it from here.
+    nonce = os.environ.pop("DBT_RUN_NONCE", "").encode()
+    if len(nonce) < 32:
+        _terminate("DBT_RUN_NONCE is missing or too short")
+    check = os.environ.get("DBT_RUN_NETWORK_CHECK", "")
+    if check != "off":
+        try:
+            targets = network_targets(check)
+        except ValueError as exc:
+            _terminate(f"DBT_RUN_NETWORK_CHECK must be host:port or 'off': {exc}")
+        # And the kubelet on the pod's own node: always up while a pod runs,
+        # so a check can't pass because a target happened to be down.
+        if node := os.environ.get("DBT_RUN_NODE_IP", ""):
+            targets.append((node, _KUBELET_PORT))
+        seconds = float(os.environ.get("DBT_RUN_NETWORK_CHECK_SECONDS", _CHECK_SECONDS))
+        reason = check_network(targets, seconds)
+        if reason:
+            _terminate(reason)
+    with socket.create_server(_address(addr)) as server:
+        conn = _accept_worker(server, nonce)
+        if conn is None:
+            _terminate(f"no worker came for the run within {_ACCEPT_SECONDS}s")
+        # Nobody else gets in while the run goes on.
+        server.close()
+        with conn:
+            run = _start_run(conn)
+        run.wait()
 
 
 def _serve_run() -> None:
@@ -248,15 +406,27 @@ def _drain() -> None:
 
 
 def build_remotely(
-    addr: str, clone_dir: str, selector: str, log: Callable[[str], None]
+    addr: str,
+    clone_dir: str,
+    selector: str,
+    log: Callable[[str], None],
+    *,
+    nonce: str = "",
+    ended: Callable[[], str] | None = None,
+    connect_seconds: float = _CONNECT_SECONDS,
 ) -> BuildResult:
-    """Have the runner at addr build the checkout in clone_dir."""
+    """Have the runner at addr build the checkout in clone_dir.
+
+    A runner started with --once takes the run only after nonce. ``ended``
+    says why the runner is gone for good (its pod ended), so that waiting
+    for it stops early with that reason; empty while it may still come.
+    """
     import json
     import tarfile
 
     from dlt_worker.transformation_runner import BuildResult
 
-    with _connect_ready(addr) as (conn, stream):
+    with _connect_ready(addr, nonce, ended, connect_seconds) as (conn, stream):
         try:
             stream.write(json.dumps({"selector": selector}).encode() + b"\n")
             with tarfile.open(fileobj=stream, mode="w|") as tar:
@@ -314,24 +484,35 @@ def _bounded(result: BuildResult) -> BuildResult:
 
 
 @contextmanager
-def _connect_ready(addr: str) -> Generator[tuple[socket.socket, Any]]:
+def _connect_ready(
+    addr: str,
+    nonce: str = "",
+    ended: Callable[[], str] | None = None,
+    seconds: float = _CONNECT_SECONDS,
+) -> Generator[tuple[socket.socket, Any]]:
     """A connection the runner has greeted. A runner that turns it away (busy,
-    or restarting) is asked again until _CONNECT_SECONDS have passed."""
+    or restarting) is asked again until ``seconds`` have passed."""
+    import json
     import time
 
-    deadline = time.monotonic() + _CONNECT_SECONDS
+    deadline = time.monotonic() + seconds
     while True:
-        conn = _connect(addr)
+        conn = _connect(addr, ended, deadline)
         stream = conn.makefile("rwb")
         conn.settimeout(_SILENCE_SECONDS)
         try:
+            if nonce:
+                stream.write(json.dumps({"nonce": nonce}).encode() + b"\n")
+                stream.flush()
             greeting = _read_line(stream)
-        except RuntimeError:
+        except (RuntimeError, OSError):
             greeting = b""
         if greeting.strip() == b'{"ready": true}':
             break
         stream.close()
         conn.close()
+        if ended and (reason := ended()):
+            raise RuntimeError(reason)
         if time.monotonic() > deadline:
             raise RuntimeError("the dbt container doesn't take the run")
         time.sleep(1)
@@ -353,14 +534,18 @@ def _read_line(stream: Any) -> bytes:
     return line
 
 
-def _connect(addr: str) -> socket.socket:
+def _connect(
+    addr: str, ended: Callable[[], str] | None = None, deadline: float = 0.0
+) -> socket.socket:
     import time
 
-    deadline = time.monotonic() + _CONNECT_SECONDS
+    deadline = deadline or time.monotonic() + _CONNECT_SECONDS
     while True:
         try:
             return socket.create_connection(_address(addr), timeout=_SILENCE_SECONDS)
         except OSError as exc:
+            if ended and (reason := ended()):
+                raise RuntimeError(reason) from exc
             if time.monotonic() > deadline:
                 raise RuntimeError(f"the dbt container is not running: {exc}") from exc
             time.sleep(1)
@@ -369,5 +554,7 @@ def _connect(addr: str) -> socket.socket:
 if __name__ == "__main__":
     if sys.argv[1:] == ["run"]:
         _serve_run()
+    elif sys.argv[1:] == ["--once"]:
+        serve_once(os.environ.get("DBT_RUNNER_ADDR", "0.0.0.0:8090"))
     else:
         serve(os.environ["DBT_RUNNER_ADDR"])

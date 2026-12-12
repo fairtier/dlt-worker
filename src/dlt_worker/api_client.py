@@ -113,6 +113,9 @@ class TransformationConfig:
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None
+    # Not from the API: the Job a run gets with DBT_RUN_MODE=pod, named by the
+    # worker's parent process, which deletes it however the run ends.
+    dbt_job_name: str = ""
 
 
 @dataclass
