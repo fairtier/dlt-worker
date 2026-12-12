@@ -206,6 +206,7 @@ def test_write_profiles_bounds_duckdb(
         "max_temp_directory_size": "4GB",
         "enable_external_file_cache": False,
         "autoinstall_known_extensions": False,
+        "allow_community_extensions": False,
     }
 
 
@@ -230,6 +231,7 @@ def test_write_profiles_empty_bounds_leave_duckdb_defaults(
         "temp_directory": "/spill",
         "enable_external_file_cache": False,
         "autoinstall_known_extensions": False,
+        "allow_community_extensions": False,
     }
 
 

@@ -159,11 +159,13 @@ def _empty(directory: str) -> None:
                 # A run may have taken its own rights away from a directory.
                 # Top down, so each is opened only after it was given back.
                 with suppress(OSError):
-                    os.chmod(entry.path, 0o700)
+                    os.chmod(entry.path, 0o700, follow_symlinks=False)
                 for root, dirs, _ in os.walk(entry.path):
                     for name in dirs:
                         with suppress(OSError):
-                            os.chmod(os.path.join(root, name), 0o700)
+                            os.chmod(
+                                os.path.join(root, name), 0o700, follow_symlinks=False
+                            )
                 shutil.rmtree(entry.path, ignore_errors=True)
             else:
                 with suppress(OSError):

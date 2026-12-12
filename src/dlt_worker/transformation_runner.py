@@ -383,6 +383,9 @@ def _duckdb_settings(tmpdir: str) -> dict[str, Any]:
     settings["enable_external_file_cache"] = False
     # The extensions are baked; a missing one must fail, not be downloaded.
     settings["autoinstall_known_extensions"] = False
+    # Native code anybody may publish. Off before anything of the project
+    # runs; DuckDB refuses to turn it on again (dbt_project.py checks it).
+    settings["allow_community_extensions"] = False
     return settings
 
 

@@ -127,10 +127,11 @@ def test_run_start_hooks_come_first_and_keep_the_repos(tmp_path: Path) -> None:
     prepare_project(str(p))
     hooks = _load(p / "dbt_project.yml")["on-run-start"]
     assert hooks[0] == "SET GLOBAL allow_community_extensions = false"
-    assert hooks[1] == "SET GLOBAL s3_uploader_max_filesize = '1GB'"
-    assert "current_setting('s3_uploader_max_filesize') <> '1GB'" in hooks[2]
-    assert "error(" in hooks[2]
-    assert "current_setting('threads') <> 2" in hooks[3]
+    assert "current_setting('allow_community_extensions') <> false" in hooks[1]
+    assert hooks[2] == "SET GLOBAL s3_uploader_max_filesize = '1GB'"
+    assert "current_setting('s3_uploader_max_filesize') <> '1GB'" in hooks[3]
+    assert "error(" in hooks[3]
+    assert "current_setting('threads') <> 2" in hooks[4]
     assert hooks[-1] == "create schema if not exists lake.x"
 
 
@@ -141,9 +142,9 @@ def test_empty_settings_add_no_hooks(
     monkeypatch.setattr(config, "DBT_DUCKDB_THREADS", "")
     p = _project(tmp_path, STARTER)
     prepare_project(str(p))
-    assert _load(p / "dbt_project.yml")["on-run-start"] == [
-        "SET GLOBAL allow_community_extensions = false"
-    ]
+    hooks = _load(p / "dbt_project.yml")["on-run-start"]
+    assert hooks[0] == "SET GLOBAL allow_community_extensions = false"
+    assert len(hooks) == 2
 
 
 def test_a_project_cant_turn_community_extensions_on_again() -> None:
