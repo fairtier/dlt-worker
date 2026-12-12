@@ -380,7 +380,9 @@ def run_transformation_isolated(
     from dlt_worker import dbt_job
 
     # Runs are one after another, so any run Job now is a leftover: one whose
-    # delete failed, or whose create landed after it.
+    # delete failed, or whose create landed after it. That holds while one
+    # worker runs (the StatefulSet has one replica); a second would delete
+    # the first one's runs.
     try:
         dbt_job.delete_leftovers()
     except Exception:
