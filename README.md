@@ -244,19 +244,36 @@ DBT_RUNNER_ADDR=127.0.0.1:8090 python -m dlt_worker.dbt_runner
 ```
 
 Use the same image and the same address in both containers. Give the second one
-another user, no volumes, no shared process namespace, and only `LAKEKEEPER_URL`,
+another user, no volumes but an empty writable `/tmp`, a read-only root file
+system, no shared process namespace, and only `LAKEKEEPER_URL`,
 `LAKEKEEPER_WAREHOUSE`, the `OIDC_*` client and the `DBT_*` settings. The worker
 still clones the repository, with a git token dbt never sees, and sends the
 checkout over the connection. Idle, the runner takes about 15 MB; a build's memory
 counts against its container and no longer against the worker's.
+
+The runner has to be the container's first process (PID 1), as it is when it is the
+container's command. After every run it then kills every other process in the
+container and empties the temp dir, so nothing a run starts, not even a process
+that left the run's process group, is there to read what the next run gets.
+Started any other way, it can only stop the run's process group and says so when
+it starts. Its processes are not dumpable, so a run can't read their memory or
+attach to them, and a connection that waited during a run is turned away, so a
+run can't leave a request of its own for the next token. Before a project's own
+hooks, a run turns DuckDB's community extensions off, which can't be undone while
+the database runs: a project can't load native code from there.
 
 What changes for a project: it can't use files outside its repository, and a link
 that points out of the repository fails the run.
 
 What this does not protect: the OAuth client in `profiles.yml`. dbt needs it to
 reach the catalog, so a project can read it and do whatever that client may do.
-Give dbt a client that can only use the catalog, or a token as described next. And
-two containers of one pod share the network.
+Give dbt a client that can only use the catalog, or a token as described next.
+
+Nor does it limit dbt's network. Two containers of one pod share one network
+namespace, so a NetworkPolicy can't tell them apart: dbt reaches whatever the
+worker reaches, the catalog, every service of the cluster that admits the pod, and
+the internet, and it can send there whatever it can read, its catalog access
+included. Only a pod of its own per run would let dbt's network be limited.
 
 #### A token for dbt
 
@@ -266,33 +283,53 @@ account token that only Lakekeeper accepts. It needs a worker newer than 0.20.2.
 has all of this behind one switch. By hand:
 
 1. Lakekeeper: set `LAKEKEEPER__ENABLE_KUBERNETES_AUTHENTICATION=true` and
-   `LAKEKEEPER__KUBERNETES_AUTHENTICATION_AUDIENCE` to an audience of your choice
-   that the Kubernetes API itself doesn't accept. Its service account needs the
-   cluster role `system:auth-delegator` to check tokens.
+   `LAKEKEEPER__KUBERNETES_AUTHENTICATION_AUDIENCE` to an audience of the catalog's
+   own, such as `lakekeeper.<namespace>.svc`. Not Lakekeeper's default,
+   `https://kubernetes.default.svc`: on many clusters the Kubernetes API accepts
+   that audience too, so the token would work there as well. Lakekeeper's service
+   account needs the cluster role `system:auth-delegator` to check tokens.
 2. Pod: give it a service account without any rights and
    `automountServiceAccountToken: false`. Mount a projected `serviceAccountToken`
    with that audience and `expirationSeconds: 43200` in the dbt container only,
    point `DBT_CATALOG_TOKEN_FILE` at it, and leave out the `OIDC_*` variables there.
-3. Grant: Lakekeeper knows the account as `kubernetes~<UID>`, so a recreated account
-   needs a new grant. Run a transformation once first: the refused attempt makes the
-   account known to Lakekeeper. Then, as an administrator of the catalog, with the warehouse's id from
-   `GET /management/v1/warehouse`:
+3. Grant: Lakekeeper knows the account as `kubernetes~<UID>`. Run a transformation
+   once first: the refused attempt makes the account known to Lakekeeper. Then, as an
+   administrator of the catalog, with the warehouse's id from
+   `GET /management/v1/warehouse`, give it `describe`, `select` and `create` on the
+   warehouse:
 
    ```bash
    user="kubernetes~$(kubectl get serviceaccount <name> -o jsonpath='{.metadata.uid}')"
    curl -f -H @auth-header -H 'Content-Type: application/json' \
      "$LAKEKEEPER_URL/management/v1/permissions/warehouse/<id>/assignments" \
-     -d "{\"writes\": [$(printf "{\"type\":\"%s\",\"user\":\"$user\"}," describe select create modify | sed 's/,$//')]}"
+     -d "{\"writes\": [$(printf "{\"type\":\"%s\",\"user\":\"$user\"}," describe select create | sed 's/,$//')]}"
    ```
 
    `auth-header` is a file with the line `Authorization: Bearer <administrator's token>`.
-   A 409 means that one of the four exists already and none was written.
+   A 409 means that one of them exists already and none was written.
+
+   Not `modify` on the warehouse. In Lakekeeper that also deletes the warehouse,
+   changes its storage and its storage credential, and reaches every namespace and
+   table in it, the pipelines' tables included. dbt owns what it creates, and an
+   owner may change and drop it. A namespace dbt writes to that something else
+   created, for example while dbt still used the worker's client, needs `modify` on
+   that namespace: the same request to
+   `/management/v1/permissions/namespace/<namespace id>/assignments` with
+   `modify`. The id is in `GET /catalog/v1/<warehouse id>/namespaces?returnUuids=true`.
+   Never give it a namespace that a pipeline writes to.
+
+   A recreated account has a new UID and so is a new user to Lakekeeper: it needs
+   the grants again, and the `ownership` of what the earlier one created. Then delete
+   the earlier user (`DELETE /management/v1/user/<id>`), which takes its grants with it.
 4. Check: run any transformation. The log says "This run has access to the catalog
    until ...". Without the grant the run fails before dbt starts and says so.
 
 There is no fallback. If the token is missing, or the warehouse isn't granted to
 it, the run fails before dbt starts and says which. A project can still read the
-token and use it until it expires.
+token and use it, from anywhere that reaches the catalog, until it expires or its
+pod is deleted: the token is bound to the pod. To revoke it at once, delete the pod.
+To revoke the account for good, delete the service account; every token of it then
+stops working.
 
 DuckDB keeps the token a run started with, so the token has to outlast the longest
 run. Kubernetes replaces it after 80% of its life: with 12 hours, a run has at

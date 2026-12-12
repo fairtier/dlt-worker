@@ -173,3 +173,18 @@ def test_a_run_that_outlives_its_token_says_so(
     with patch("dlt_worker.transformation_runner._run_dbt", side_effect=dbt):
         result = build_project(repo, tmp, "")
     assert ("took longer than its access to the catalog" in result.reason) is outlived
+
+
+def test_a_refused_change_is_explained() -> None:
+    output = (
+        "Failed to commit Iceberg transaction: ... (Forbidden_403), with reason:"
+        ' Forbidden, body: {"error":{"message":"Table action `can_drop` forbidden'
+        " on table 'legacy.t_foreign' in warehouse `0fcc`\""
+    )
+    reason = catalog_token.forbidden(output)
+    assert "table legacy.t_foreign" in reason
+    assert "modify" in reason
+    assert "namespace raw" in catalog_token.forbidden(
+        "Namespace action `can_delete` forbidden on namespace with name 'raw' in"
+    )
+    assert catalog_token.forbidden("Catalog Error: Schema not found") == ""

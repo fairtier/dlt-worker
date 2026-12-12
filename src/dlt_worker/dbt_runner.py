@@ -9,14 +9,25 @@ runner, which has no volume in common with the worker, runs as another user,
 and gets only what a build needs: the catalog's address and a way in, its own
 token (catalog_token.py) or the OAuth client.
 
-One connection is one run. The worker sends a JSON line and a tar of the
-checkout, the runner answers with JSON lines: log lines, a beat every few
-seconds, and the outcome. The worker trusts none of it: it never unpacks or
-opens anything that comes back.
+One connection is one run. The runner greets it with ``{"ready": true}``, the
+worker then sends a JSON line and a tar of the checkout, and the runner answers
+with JSON lines: log lines, a beat every few seconds, and the outcome. The
+worker trusts none of it: it never unpacks or opens anything that comes back,
+and it cuts what it keeps to size.
+
+A connection that waited while a run went on may come from that run, so after
+each run every waiting connection gets ``{"busy": true}`` and is closed unread.
+The worker connects again; nobody else is left by then.
 
 The server does nothing but accept and start a process per run. That keeps it
 at about 15 MB while no run is active, and a finished run leaves nothing
 behind. Imports that cost memory therefore belong in ``_serve_run``.
+
+Nothing a run starts may outlive it: a process left running would read the
+token of every later run. A run can leave its process group (``setsid``), so in
+the container, where the server is PID 1, it kills every other process after
+each run and empties the temp dir. Started any other way it can only stop the
+run's own process group, and says so.
 """
 
 from __future__ import annotations
@@ -26,11 +37,12 @@ import signal
 import socket
 import subprocess
 import sys
-from contextlib import suppress
+import tempfile
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from dlt_worker.transformation_runner import BuildResult
 
@@ -51,9 +63,26 @@ def _address(addr: str) -> tuple[str, int]:
 # --- in the dbt container ---
 
 
+def _undumpable() -> None:
+    """No process of the same user may read this one's memory or /proc files,
+    or attach to it. Linux only, and best effort elsewhere."""
+    with suppress(OSError, AttributeError):
+        import ctypes
+
+        pr_set_dumpable = 4
+        ctypes.CDLL(None, use_errno=True).prctl(pr_set_dumpable, 0, 0, 0, 0)
+
+
 def serve(addr: str) -> None:
     """Accept runs one at a time, until SIGTERM. A run in progress finishes."""
     busy = stopping = False
+    _undumpable()
+    if os.getpid() != 1:
+        print(
+            "dbt runner: not PID 1, so a process that a run moves out of its"
+            " process group can outlive the run",
+            file=sys.stderr,
+        )
 
     def stop(signum: int, frame: object) -> None:
         nonlocal stopping
@@ -67,6 +96,8 @@ def serve(addr: str) -> None:
             conn, _ = server.accept()
             busy = True
             with conn:
+                with suppress(OSError):
+                    conn.sendall(b'{"ready": true}\n')
                 run = subprocess.Popen(
                     [sys.executable, "-m", "dlt_worker.dbt_runner", "run"],
                     stdin=conn.fileno(),
@@ -74,9 +105,71 @@ def serve(addr: str) -> None:
                     start_new_session=True,
                 )
             run.wait()
-            with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGKILL)
+            _end_run(run.pid)
+            _turn_away_waiting(server)
             busy = False
+
+
+def _turn_away_waiting(server: socket.socket) -> None:
+    """Close every connection that waited during the run, without reading it."""
+    server.setblocking(False)
+    try:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            with conn, suppress(OSError):
+                conn.setblocking(True)
+                conn.settimeout(1)
+                conn.sendall(b'{"busy": true}\n')
+    finally:
+        server.setblocking(True)
+
+
+def _end_run(pid: int) -> None:
+    """Stop whatever the run with this pid left behind."""
+    if os.getpid() != 1:
+        with suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+        return
+    # kill(-1) reaches every process but PID 1. Orphans become PID 1's children,
+    # so it reaps them, and repeats until there is nobody left to signal: a
+    # process forked while the signal went round would otherwise be missed.
+    while True:
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            break
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+    _empty(tempfile.gettempdir())
+
+
+def _empty(directory: str) -> None:
+    """Remove what is in directory, so a run finds nothing of the one before."""
+    import shutil
+
+    with suppress(OSError), os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                # A run may have taken its own rights away from a directory.
+                # Top down, so each is opened only after it was given back.
+                with suppress(OSError):
+                    os.chmod(entry.path, 0o700, follow_symlinks=False)
+                for root, dirs, _ in os.walk(entry.path):
+                    for name in dirs:
+                        with suppress(OSError):
+                            os.chmod(
+                                os.path.join(root, name), 0o700, follow_symlinks=False
+                            )
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                with suppress(OSError):
+                    os.unlink(entry.path)
 
 
 def _serve_run() -> None:
@@ -84,7 +177,6 @@ def _serve_run() -> None:
     import json
     import logging
     import tarfile
-    import tempfile
     import threading
 
     from dlt_worker import config
@@ -114,6 +206,7 @@ def _serve_run() -> None:
                 os.kill(os.getpid(), signal.SIGTERM)
                 return
 
+    _undumpable()
     signal.signal(signal.SIGTERM, stop)
     logging.basicConfig(level=logging.INFO, handlers=[SendLog()], force=True)
     done = threading.Event()
@@ -163,8 +256,7 @@ def build_remotely(
 
     from dlt_worker.transformation_runner import BuildResult
 
-    with _connect(addr) as conn, conn.makefile("rwb") as stream:
-        conn.settimeout(_SILENCE_SECONDS)
+    with _connect_ready(addr) as (conn, stream):
         try:
             stream.write(json.dumps({"selector": selector}).encode() + b"\n")
             with tarfile.open(fileobj=stream, mode="w|") as tar:
@@ -176,14 +268,75 @@ def build_remotely(
         while line := _read_line(stream):
             message = json.loads(line)
             if "log" in message:
-                log(str(message["log"]))
+                log(str(message["log"])[:_MAX_LOG_CHARS])
             elif "error" in message:
-                raise RuntimeError(str(message["error"]))
+                raise RuntimeError(str(message["error"])[:_MAX_ERROR_CHARS])
             elif "result" in message:
-                return BuildResult(**message["result"])
+                return _bounded(BuildResult(**message["result"]))
     raise RuntimeError(
         "dbt was stopped before it finished, most likely because it ran out of memory"
     )
+
+
+# What the worker keeps of the runner's answer, whatever the runner sends.
+_MAX_LOG_CHARS = 4000
+_MAX_ERROR_CHARS = 2000
+_MAX_NAME_CHARS = 500
+
+
+def _bounded(result: BuildResult) -> BuildResult:
+    from dlt_worker.dbt_results import MAX_MESSAGE_CHARS
+    from dlt_worker.transformation_runner import (
+        _MAX_NODE_RESULTS,
+        _OUTPUT_TAIL_CHARS,
+    )
+
+    def text(value: Any, limit: int) -> str:
+        return str(value)[:limit]
+
+    nodes = [
+        {
+            "resource_type": text(node.get("resource_type", ""), _MAX_NAME_CHARS),
+            "name": text(node.get("name", ""), _MAX_NAME_CHARS),
+            "status": text(node.get("status", ""), _MAX_NAME_CHARS),
+            "execution_time": float(node.get("execution_time") or 0.0),
+            "message": text(node.get("message", ""), MAX_MESSAGE_CHARS),
+        }
+        for node in list(result.nodes)[:_MAX_NODE_RESULTS]
+        if isinstance(node, dict)
+    ]
+    return result._replace(
+        returncode=int(result.returncode),
+        tail=text(result.tail, _OUTPUT_TAIL_CHARS),
+        nodes=nodes,
+        reason=text(result.reason, _MAX_ERROR_CHARS),
+    )
+
+
+@contextmanager
+def _connect_ready(addr: str) -> Generator[tuple[socket.socket, Any]]:
+    """A connection the runner has greeted. A runner that turns it away (busy,
+    or restarting) is asked again until _CONNECT_SECONDS have passed."""
+    import time
+
+    deadline = time.monotonic() + _CONNECT_SECONDS
+    while True:
+        conn = _connect(addr)
+        stream = conn.makefile("rwb")
+        conn.settimeout(_SILENCE_SECONDS)
+        try:
+            greeting = _read_line(stream)
+        except RuntimeError:
+            greeting = b""
+        if greeting.strip() == b'{"ready": true}':
+            break
+        stream.close()
+        conn.close()
+        if time.monotonic() > deadline:
+            raise RuntimeError("the dbt container doesn't take the run")
+        time.sleep(1)
+    with conn, stream:
+        yield conn, stream
 
 
 def _read_line(stream: Any) -> bytes:

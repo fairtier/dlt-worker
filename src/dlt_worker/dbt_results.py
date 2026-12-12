@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from typing import Any
 
 # Bound on one node's message in the run report (keeps the payload small).
@@ -29,11 +30,15 @@ def _node_name(unique_id: str) -> str:
     return ".".join(parts[2:])
 
 
-def read_run_results(project_dir: str) -> list[dict[str, Any]]:
+def read_run_results(
+    project_dir: str, clean: Callable[[str], str] = str
+) -> list[dict[str, Any]]:
     """Per-node results of the last dbt command run in project_dir.
 
     Empty when dbt wrote no results (it failed before building anything):
-    the caller reports that failure from dbt's output instead.
+    the caller reports that failure from dbt's output instead. ``clean`` is
+    applied to every text before it is shortened, so that it can take out a
+    secret that the shortening would cut in two.
     """
     path = os.path.join(project_dir, "target", "run_results.json")
     try:
@@ -44,13 +49,13 @@ def read_run_results(project_dir: str) -> list[dict[str, Any]]:
 
     nodes = []
     for r in data.get("results") or []:
-        unique_id = str(r.get("unique_id") or "")
-        message = str(r.get("message") or "")
+        unique_id = clean(str(r.get("unique_id") or ""))
+        message = clean(str(r.get("message") or ""))
         nodes.append(
             {
                 "resource_type": unique_id.split(".", 1)[0],
                 "name": _node_name(unique_id),
-                "status": str(r.get("status") or ""),
+                "status": clean(str(r.get("status") or "")),
                 "execution_time": round(float(r.get("execution_time") or 0.0), 3),
                 "message": message[:MAX_MESSAGE_CHARS],
             }

@@ -91,7 +91,9 @@ def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
             else:
                 res = build_project(clone_dir, tmpdir, cfg.dbt_selector, secrets)
 
-        nodes = res.nodes
+        # From the dbt container they arrive cleaned of what it holds. What only
+        # the worker holds is taken out here.
+        nodes = [_sanitize_node(node, secrets) for node in res.nodes]
         models_total, models_failed, tests_total, tests_failed = count_nodes(nodes)
 
         success = res.returncode == 0
@@ -193,12 +195,13 @@ def build_project(
     if selector:
         build_args += ["--select", selector]
     res = _run_dbt(build_args, clone_dir, profiles_dir, tmpdir, env, secrets)
-    nodes = read_run_results(clone_dir)
+    nodes = read_run_results(clone_dir, lambda text: _sanitize(text, *secrets))
     reason = ""
     if res.returncode:
         output = "\n".join([res.tail, *(n["message"] for n in nodes)])
         if token:
             reason = catalog_token.outlived(token, output)
+            reason = reason or catalog_token.forbidden(output)
         reason = reason or _catalog_trouble(output)
     return BuildResult(res.returncode, res.tail, nodes, reason)
 
@@ -291,6 +294,14 @@ def _sanitize(text: str, *secrets: str) -> str:
     return text
 
 
+def _sanitize_node(node: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, Any]:
+    """A node's result with each secret in its texts replaced by ***."""
+    return {
+        key: _sanitize(value, *secrets) if isinstance(value, str) else value
+        for key, value in node.items()
+    }
+
+
 def _run_secrets(token: str) -> tuple[str, ...]:
     """Every secret a run's dbt output can quote: the git token, and the
     catalog and storage credentials the worker holds."""
@@ -372,6 +383,9 @@ def _duckdb_settings(tmpdir: str) -> dict[str, Any]:
     settings["enable_external_file_cache"] = False
     # The extensions are baked; a missing one must fail, not be downloaded.
     settings["autoinstall_known_extensions"] = False
+    # Native code anybody may publish. Off before anything of the project
+    # runs; DuckDB refuses to turn it on again (dbt_project.py checks it).
+    settings["allow_community_extensions"] = False
     return settings
 
 
