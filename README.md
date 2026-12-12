@@ -100,6 +100,7 @@ All configuration is via environment variables.
 | `DBT_S3_UPLOADER_MAX_FILESIZE` | `1GB`     | Sizes httpfs's S3 multipart part buffer (this ÷ 10000), one per file being written. DuckDB's default (`800GB`) makes it 76.5 MiB per Iceberg data file; `1GB` clamps it to 5 MiB. Applied with `SET GLOBAL` from an `on-run-start` hook, because a profile `SET` of it does not reach dbt's statements. Empty leaves DuckDB's default |
 | `DBT_STAGE_CREATE_TABLES`   | `0`          | `1` builds `lake` tables with a CTAS in place (`stage_create_tables`) instead of an empty `CREATE` followed by `INSERT` |
 | `DBT_RUNNER_ADDR`           | _(empty)_    | `host:port` of the container that runs dbt (see [Keeping dbt away from the secrets](#keeping-dbt-away-from-the-secrets)). Empty runs dbt in the worker's own container |
+| `DBT_CATALOG_TOKEN_FILE`    | _(empty)_    | File with dbt's own catalog token (see [A token for dbt](#a-token-for-dbt)). When set, dbt uses only this token, never the `OIDC_*` client |
 | `DBT_DUCKDB_HOME`           | `/opt/dbt-duckdb` | Directory whose `.duckdb/extensions` holds the extensions baked for dbt's DuckDB; a run's `HOME` links to it |
 | `PIPELINE_DUCKDB_MEMORY_LIMIT` | `512MB`   | DuckDB `memory_limit` for a `duckdb`-source extraction — same reasoning as the dbt bound, and safe to keep tight because the extraction streams batches out rather than materializing. Empty leaves DuckDB's default |
 | `PIPELINE_DUCKDB_TEMP_DIR`  | _(empty)_    | Where a `duckdb`-source extraction spills past that ceiling; empty = a per-pipeline directory under the system temp dir, wiped on the next run |
@@ -254,8 +255,59 @@ that points out of the repository fails the run.
 
 What this does not protect: the OAuth client in `profiles.yml`. dbt needs it to
 reach the catalog, so a project can read it and do whatever that client may do.
-Give dbt a client that can only use the catalog. And two containers of one pod
-share the network.
+Give dbt a client that can only use the catalog, or a token as described next. And
+two containers of one pod share the network.
+
+#### A token for dbt
+
+`DBT_CATALOG_TOKEN_FILE` gives dbt an identity of its own: a Kubernetes service
+account token that only Lakekeeper accepts. It needs a worker newer than 0.20.2.
+[workspace-gitops](https://github.com/fairtier/workspace-gitops/blob/master/ARCHITECTURE.md#dbts-access-to-the-catalog)
+has all of this behind one switch. By hand:
+
+1. Lakekeeper: set `LAKEKEEPER__ENABLE_KUBERNETES_AUTHENTICATION=true` and
+   `LAKEKEEPER__KUBERNETES_AUTHENTICATION_AUDIENCE` to an audience of your choice
+   that the Kubernetes API itself doesn't accept. Its service account needs the
+   cluster role `system:auth-delegator` to check tokens.
+2. Pod: give it a service account without any rights and
+   `automountServiceAccountToken: false`. Mount a projected `serviceAccountToken`
+   with that audience and `expirationSeconds: 43200` in the dbt container only,
+   point `DBT_CATALOG_TOKEN_FILE` at it, and leave out the `OIDC_*` variables there.
+3. Grant: Lakekeeper knows the account as `kubernetes~<UID>`, so a recreated account
+   needs a new grant. Run a transformation once first: the refused attempt makes the
+   account known to Lakekeeper. Then, as an administrator of the catalog, with the warehouse's id from
+   `GET /management/v1/warehouse`:
+
+   ```bash
+   user="kubernetes~$(kubectl get serviceaccount <name> -o jsonpath='{.metadata.uid}')"
+   curl -f -H @auth-header -H 'Content-Type: application/json' \
+     "$LAKEKEEPER_URL/management/v1/permissions/warehouse/<id>/assignments" \
+     -d "{\"writes\": [$(printf "{\"type\":\"%s\",\"user\":\"$user\"}," describe select create modify | sed 's/,$//')]}"
+   ```
+
+   `auth-header` is a file with the line `Authorization: Bearer <administrator's token>`.
+   A 409 means that one of the four exists already and none was written.
+4. Check: run any transformation. The log says "This run has access to the catalog
+   until ...". Without the grant the run fails before dbt starts and says so.
+
+There is no fallback. If the token is missing, or the warehouse isn't granted to
+it, the run fails before dbt starts and says which. A project can still read the
+token and use it until it expires.
+
+DuckDB keeps the token a run started with, so the token has to outlast the longest
+run. Kubernetes replaces it after 80% of its life: with 12 hours, a run has at
+least 2 h 20 min, against the default limit of 2 hours
+(`TRANSFORMATION_RUN_TIMEOUT_SECONDS`). A run that the catalog refuses
+because it took longer fails and reports when its access ended.
+
+### When the catalog restarts during a run
+
+DuckDB repeats a failed request for about half a second. If that isn't enough, the
+run fails, and its report says that the catalog could not be reached. The worker
+doesn't run the model again by itself: a commit can be saved and only its answer
+lost, and then a second try at an incremental model without a `unique_key` adds the
+same rows twice. Check such a table before running the transformation again; other
+models can simply be run again.
 
 ## Workflows
 

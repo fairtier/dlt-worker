@@ -154,6 +154,10 @@ DBT_STAGE_CREATE_TABLES: bool = False
 # to it, because that is where DuckDB looks when the profile LOADs them.
 DBT_DUCKDB_HOME: str = "/opt/dbt-duckdb"
 
+# A file with dbt's own token for the catalog (catalog_token.py). When set, dbt
+# uses only that, never the OIDC_* client.
+DBT_CATALOG_TOKEN_FILE: str = ""
+
 # host:port of the container that runs dbt (dbt_runner.py). Empty runs dbt in
 # the worker's own container, where a project can read what the worker can.
 DBT_RUNNER_ADDR: str = ""
@@ -218,7 +222,7 @@ def load_dbt() -> None:
     global OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_TOKEN_URL
     global DBT_DUCKDB_MEMORY_LIMIT, DBT_DUCKDB_TEMP_DIR, DBT_DUCKDB_MAX_TEMP_SIZE
     global DBT_DUCKDB_THREADS, DBT_S3_UPLOADER_MAX_FILESIZE, DBT_STAGE_CREATE_TABLES
-    global DBT_DUCKDB_HOME
+    global DBT_DUCKDB_HOME, DBT_CATALOG_TOKEN_FILE
 
     LAKEKEEPER_URL = _require("LAKEKEEPER_URL")
     # OIDC (optional — only needed when Lakekeeper OIDC is enabled)
@@ -235,6 +239,7 @@ def load_dbt() -> None:
         "DBT_STAGE_CREATE_TABLES", "0"
     ).lower() in ("1", "true", "yes")
     DBT_DUCKDB_HOME = os.environ.get("DBT_DUCKDB_HOME", "/opt/dbt-duckdb")
+    DBT_CATALOG_TOKEN_FILE = os.environ.get("DBT_CATALOG_TOKEN_FILE", "")
 
 
 def load() -> None:

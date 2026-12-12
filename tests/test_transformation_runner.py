@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from dlt_worker import config
+from dlt_worker import config, transformation_runner
 from dlt_worker.api_client import TransformationConfig
 from dlt_worker.transformation_runner import (
     _OUTPUT_TAIL_CHARS,
@@ -568,3 +568,60 @@ def test_run_transformation_clone_failure_is_sanitized(
     assert report.status == "failed"
     assert "sekret" not in report.error_message
     assert "***" in report.error_message
+
+
+_LOST = (
+    "TransactionContext Error: Failed to commit: Failed to commit Iceberg"
+    " transaction: {} 'http://lk:8181/catalog/v1/x/transactions/commit'"
+)
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        (
+            _LOST.format("Request returned HTTP 503 for HTTP POST to"),
+            "The catalog could not be reached",
+        ),
+        (
+            _LOST.format(
+                "Server returned nothing (no headers, no data) error for HTTP POST to"
+            ),
+            "The catalog could not be reached",
+        ),
+        (
+            _LOST.format("Could not connect to server error for HTTP POST to"),
+            "The catalog could not be reached",
+        ),
+        (
+            _LOST.format("Request to")
+            + " returned a non-200 status code (Conflict_409).\n"
+            "   message: CatalogCommitConflicts",
+            "The table changed while a model was being saved",
+        ),
+        (
+            "Could not connect to server error for HTTP GET to 'https://example.com/a'",
+            "",
+        ),
+        ("Conversion Error: out of range", ""),
+    ],
+)
+def test_a_restarting_catalog_is_explained(
+    message: str, reason: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dbt runs once: after an unanswered commit a second try could append twice."""
+    monkeypatch.setattr(config, "LAKEKEEPER_URL", "http://lk:8181")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "dbt_project.yml").write_text("name: p\n")
+    with (
+        patch("dlt_worker.transformation_runner._run_deps"),
+        patch(
+            "dlt_worker.transformation_runner._run_dbt",
+            return_value=transformation_runner._DbtResult(1, message),
+        ) as dbt,
+    ):
+        result = transformation_runner.build_project(str(repo), str(tmp_path), "")
+    dbt.assert_called_once()
+    assert result.reason.startswith(reason)
+    assert bool(result.reason) is bool(reason)

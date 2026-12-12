@@ -6,7 +6,8 @@ The worker holds the key that decrypts the source credentials, the storage
 keys and the workspace database's password. So with ``DBT_RUNNER_ADDR`` set the
 worker doesn't start dbt itself. It clones the project and sends it to this
 runner, which has no volume in common with the worker, runs as another user,
-and gets only what a build needs: the catalog's address and OAuth client.
+and gets only what a build needs: the catalog's address and a way in, its own
+token (catalog_token.py) or the OAuth client.
 
 One connection is one run. The worker sends a JSON line and a tar of the
 checkout, the runner answers with JSON lines: log lines, a beat every few

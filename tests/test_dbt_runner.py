@@ -60,6 +60,7 @@ class Runner:
                 "LAKEKEEPER_URL": "http://lakekeeper",
                 "OIDC_CLIENT_ID": "c-id",
                 "OIDC_CLIENT_SECRET": "c-sec",
+                "DBT_CATALOG_TOKEN_FILE": os.environ.get("DBT_CATALOG_TOKEN_FILE", ""),
             },
         )
 
@@ -133,6 +134,22 @@ def test_dbt_gets_no_variable_of_the_runner(runner: Runner) -> None:
     names = runner.seen("env").split()
     assert "PATH" in names
     assert not {n for n in names if n.startswith(("OIDC", "LAKEKEEPER", "AWS"))}
+
+
+def test_a_missing_token_is_reported_and_nothing_else_is_tried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DBT_CATALOG_TOKEN_FILE", str(tmp_path / "none"))
+    runner = Runner(tmp_path)
+    monkeypatch.setattr(config, "DBT_RUNNER_ADDR", runner.addr)
+    try:
+        report = runner.transform()
+    finally:
+        runner.process.kill()
+        runner.process.wait()
+    assert report.status == "failed"
+    assert report.error_message.startswith("dbt has no access to the catalog")
+    assert not (runner.bin / "args").exists()
 
 
 def test_a_link_out_of_the_repository_is_refused(runner: Runner) -> None:
