@@ -101,7 +101,7 @@ All configuration is via environment variables.
 | `DBT_STAGE_CREATE_TABLES`   | `0`          | `1` builds `lake` tables with a CTAS in place (`stage_create_tables`) instead of an empty `CREATE` followed by `INSERT` |
 | `DBT_RUNNER_ADDR`           | _(empty)_    | `host:port` of the container that runs dbt (see [Keeping dbt away from the secrets](#keeping-dbt-away-from-the-secrets)). Empty runs dbt in the worker's own container |
 | `DBT_CATALOG_TOKEN_FILE`    | _(empty)_    | File with dbt's own catalog token (see [A token for dbt](#a-token-for-dbt)). When set, dbt uses only this token, never the `OIDC_*` client |
-| `DBT_RUN_MODE`              | _(empty)_    | `pod`: every dbt run gets a Job of its own (see [A pod per run](#a-pod-per-run)); takes precedence over `DBT_RUNNER_ADDR`. The other `DBT_RUN_*` variables are described there |
+| `DBT_RUN_MODE`              | _(empty)_    | `pod`: every dbt run gets a Job of its own (see [A pod per run](#a-pod-per-run)); takes precedence over `DBT_RUNNER_ADDR`; `container` or empty: as before; anything else stops the worker. The other `DBT_RUN_*` variables are described there |
 | `DBT_DUCKDB_HOME`           | `/opt/dbt-duckdb` | Directory whose `.duckdb/extensions` holds the extensions baked for dbt's DuckDB; a run's `HOME` links to it |
 | `PIPELINE_DUCKDB_MEMORY_LIMIT` | `512MB`   | DuckDB `memory_limit` for a `duckdb`-source extraction — same reasoning as the dbt bound, and safe to keep tight because the extraction streams batches out rather than materializing. Empty leaves DuckDB's default |
 | `PIPELINE_DUCKDB_TEMP_DIR`  | _(empty)_    | Where a `duckdb`-source extraction spills past that ceiling; empty = a per-pipeline directory under the system temp dir, wiped on the next run |
@@ -352,13 +352,16 @@ sets all of this up behind `dbtRun.mode`.
 One run goes like this:
 
 1. The run child clones the project and creates Job `dbt-run-<random>` with
-   `backoffLimit: 0`, `ttlSecondsAfterFinished: 0` and a deadline of the run timeout
-   plus 5 minutes. The pod passes Pod Security `restricted`, mounts nothing but an
+   `backoffLimit: 0`, a deadline of the run timeout plus 5 minutes, and
+   `ttlSecondsAfterFinished: 30` (not 0: the worker reads why a pod ended from its
+   status, and with 0 Kubernetes may delete it first). The pod passes Pod Security `restricted`, mounts nothing but an
    empty `/tmp` and a token for `DBT_RUN_TOKEN_AUDIENCE` that lasts the run timeout
    plus 15 minutes, and gets a random value, `DBT_RUN_NONCE`.
 2. The runner first connects to `DBT_RUN_NETWORK_CHECK` (`host:port`, comma
-   separated), a service its NetworkPolicies must keep it away from, until that is
-   refused. For the first moments of a pod the rules may not be in place yet (on k3s
+   separated), a service its NetworkPolicies must keep it away from, and to the
+   kubelet on its own node (port 10250, from `status.hostIP`), until both are
+   refused. The kubelet is up whenever the pod runs, so the check can't pass
+   because the other target happens to be down. For the first moments of a pod the rules may not be in place yet (on k3s
    up to 70 ms, measured). If the target still answers after 30 seconds, the run fails
    with "the network rules are not in force". `off` skips the check, for a cluster
    without NetworkPolicy where that is accepted; it has to be said explicitly.
@@ -368,8 +371,9 @@ One run goes like this:
 4. The worker waits for the pod's address, connects and sends the value, then the
    checkout. After the one run the runner exits.
 5. The worker's parent process deletes the Job however the run ended, including a
-   run stopped at its deadline. A worker that starts deletes every Job labelled
-   `app=dbt-run` an earlier one left. Kubernetes refuses the token about 10 seconds
+   run stopped at its deadline, and tries again if the API fails. Before every run,
+   and when it starts, the worker deletes every Job labelled `app=dbt-run`: runs are
+   one after another, so any such Job is a leftover. Kubernetes refuses the token about 10 seconds
    after the pod is gone, and accepts it until then, also from a finished pod.
 
 A run that fails because of its pod says why, from the pod's status: out of memory
@@ -393,6 +397,7 @@ REST calls with `urllib`.
 | `DBT_RUN_MEMORY_REQUEST`  | `32Mi`                | Small on purpose: under memory pressure a run pod is the first to go |
 | `DBT_RUN_CPU_REQUEST` / `DBT_RUN_CPU_LIMIT` | `10m` / `1` | |
 | `DBT_RUN_TMP_SIZE`        | `6Gi`                 | `/tmp` of the run pod: checkout, packages, DuckDB's spill |
+| `DBT_RUN_STORAGE_REQUEST` / `DBT_RUN_STORAGE_LIMIT` | `64Mi` / `7Gi` | The run pod's ephemeral storage: `/tmp`, logs and the writable layer |
 | `DBT_RUN_NETWORK_CHECK`   | _(required)_          | `host:port[,host:port]` the run pod must not reach, or `off` |
 | `DBT_RUN_START_SECONDS`   | `300`                 | How long a run pod may take to start |
 

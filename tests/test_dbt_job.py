@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -63,7 +63,7 @@ def test_the_job_runs_once_and_ends_by_itself() -> None:
     assert job["metadata"] == {"name": "dbt-run-x", "labels": {"app": "dbt-run"}}
     spec = job["spec"]
     assert spec["backoffLimit"] == 0
-    assert spec["ttlSecondsAfterFinished"] == 0
+    assert spec["ttlSecondsAfterFinished"] == 30
     assert spec["activeDeadlineSeconds"] == 7200 + 300
     assert _pod_spec(job)["restartPolicy"] == "Never"
 
@@ -97,7 +97,7 @@ def test_the_pod_has_only_its_catalog_token() -> None:
         "audience": "lakekeeper.fairtier-system.svc",
         "expirationSeconds": 7200 + 900,
     }
-    env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
+    env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
     assert env["DBT_CATALOG_TOKEN_FILE"] == "/var/run/catalog/token"
     assert env["LAKEKEEPER_URL"] == "http://lakekeeper.fairtier-system.svc:8181"
     assert env["DBT_RUN_NONCE"] == "n" * 64
@@ -189,7 +189,7 @@ class FakeKube:
     def start(self, job: dict[str, Any]) -> None:
         """What the kubelet would do: run the container with its env."""
         container = job["spec"]["template"]["spec"]["containers"][0]
-        env = {e["name"]: e["value"] for e in container["env"]}
+        env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "dbt").write_text(FAKE_DBT)
@@ -264,7 +264,7 @@ def test_each_run_gets_its_own_value(kube: FakeKube, tmp_path: Path) -> None:
 
     def nonce(name: str) -> str:
         env = _pod_spec(kube.jobs[name])["containers"][0]["env"]
-        return {e["name"]: e["value"] for e in env}["DBT_RUN_NONCE"]
+        return {e["name"]: e.get("value") for e in env}["DBT_RUN_NONCE"]
 
     assert len(nonce("dbt-run-a")) == 64
     assert nonce("dbt-run-a") != nonce("dbt-run-b")
@@ -536,3 +536,72 @@ def test_the_worker_clears_leftovers_at_start_and_survives_an_error(
         monkeypatch.setattr(config, "DBT_RUN_MODE", "container")
         main._delete_leftover_run_jobs()
     assert calls == ["pod"]
+
+
+def test_the_pod_checks_its_own_node_and_bounds_its_disk() -> None:
+    container = _pod_spec(dbt_job.job_manifest("dbt-run-x", "n" * 64))["containers"][0]
+    (node,) = [e for e in container["env"] if e["name"] == "DBT_RUN_NODE_IP"]
+    assert node["valueFrom"] == {"fieldRef": {"fieldPath": "status.hostIP"}}
+    assert container["resources"]["limits"]["ephemeral-storage"] == "7Gi"
+    assert container["resources"]["requests"]["ephemeral-storage"] == "64Mi"
+
+
+def test_a_failed_delete_is_tried_again() -> None:
+    calls: list[str] = []
+
+    class Flaky:
+        def call(self, method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+            calls.append(method)
+            if len(calls) < 3:
+                raise dbt_job.KubeError(500, "etcd is busy")
+            return {}
+
+    with patch.object(dbt_job.time, "sleep", lambda s: None):
+        dbt_job.delete_job("dbt-run-a", cast("dbt_job.Kube", Flaky()))
+    assert calls == ["DELETE"] * 3
+
+
+def test_a_delete_that_keeps_failing_says_so() -> None:
+    class Down:
+        def call(self, *args: Any, **kwargs: Any) -> Any:
+            raise dbt_job.KubeError(0, "Kubernetes can't be reached")
+
+    with (
+        patch.object(dbt_job.time, "sleep", lambda s: None),
+        pytest.raises(dbt_job.KubeError),
+    ):
+        dbt_job.delete_job("dbt-run-a", cast("dbt_job.Kube", Down()))
+
+
+def test_leftovers_are_swept_before_every_run() -> None:
+    order: list[str] = []
+
+    def supervise(target: Any, cfg: TransformationConfig, **_: Any) -> Any:
+        order.append("run")
+        return _report("success")
+
+    with (
+        patch.object(run_isolation, "_supervise", supervise),
+        patch.object(dbt_job, "delete_leftovers", lambda: order.append("sweep") or 0),
+        patch.object(dbt_job, "delete_job", lambda name: order.append("delete")),
+    ):
+        run_isolation.run_transformation_isolated(_cfg())
+    assert order == ["sweep", "run", "delete"]
+
+
+def test_an_unknown_mode_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in {
+        "CUSTOMER_SLUG": "s",
+        "FAIRTIER_API_URL": "http://api",
+        "PIPELINES_DIR": "/p",
+        "LAKEKEEPER_URL": "http://lk",
+        "AWS_ACCESS_KEY_ID": "a",
+        "AWS_SECRET_ACCESS_KEY": "b",
+        "AWS_ENDPOINT_URL": "http://s3",
+        "AWS_REGION": "r",
+        "S3_BUCKET": "b",
+        "DBT_RUN_MODE": "Pod",
+    }.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match="DBT_RUN_MODE"):
+        config.load()

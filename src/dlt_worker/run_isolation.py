@@ -379,6 +379,12 @@ def run_transformation_isolated(
     # child ends: the pod's catalog token works until the pod is gone.
     from dlt_worker import dbt_job
 
+    # Runs are one after another, so any run Job now is a leftover: one whose
+    # delete failed, or whose create landed after it.
+    try:
+        dbt_job.delete_leftovers()
+    except Exception:
+        logger.exception("Could not delete leftover dbt run Jobs")
     cfg = dataclasses.replace(cfg, dbt_job_name=dbt_job.new_job_name())
     try:
         return _supervise(

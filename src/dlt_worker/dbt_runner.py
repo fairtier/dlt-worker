@@ -68,6 +68,7 @@ _NONCE_SECONDS = 10
 _ACCEPT_SECONDS = 600
 _CHECK_SECONDS = 30
 _MAX_NONCE_LINE = 256
+_KUBELET_PORT = 10250
 # Where Kubernetes takes a container's termination message from: the
 # worker reads it as the reason a run pod ended.
 _TERMINATION_LOG = "/dev/termination-log"
@@ -278,10 +279,13 @@ def _accept_worker(server: socket.socket, nonce: bytes) -> socket.socket | None:
             conn, _ = server.accept()
         except TimeoutError:
             return None
-        conn.settimeout(_NONCE_SECONDS)
         line = b""
+        # For the whole line, not per read: a peer that trickles bytes
+        # mustn't keep the worker waiting.
+        until = time.monotonic() + _NONCE_SECONDS
         with suppress(OSError):
             while not line.endswith(b"\n") and len(line) < _MAX_NONCE_LINE:
+                conn.settimeout(max(until - time.monotonic(), 0.001))
                 chunk = conn.recv(_MAX_NONCE_LINE - len(line))
                 if not chunk:
                     break
@@ -307,6 +311,10 @@ def serve_once(addr: str) -> None:
             targets = network_targets(check)
         except ValueError as exc:
             _terminate(f"DBT_RUN_NETWORK_CHECK must be host:port or 'off': {exc}")
+        # And the kubelet on the pod's own node: always up while a pod runs,
+        # so a check can't pass because a target happened to be down.
+        if node := os.environ.get("DBT_RUN_NODE_IP", ""):
+            targets.append((node, _KUBELET_PORT))
         seconds = float(os.environ.get("DBT_RUN_NETWORK_CHECK_SECONDS", _CHECK_SECONDS))
         reason = check_network(targets, seconds)
         if reason:

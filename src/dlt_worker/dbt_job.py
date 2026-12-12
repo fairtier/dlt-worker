@@ -52,6 +52,7 @@ _LISTEN_SECONDS = 120
 # Kubernetes' lower bound for a projected token.
 _MIN_TOKEN_SECONDS = 600
 _MAX_REASON_CHARS = 2000
+_TTL_SECONDS = 30
 
 
 class KubeError(RuntimeError):
@@ -156,6 +157,13 @@ def job_manifest(name: str, nonce: str) -> dict[str, Any]:
         "DBT_STAGE_CREATE_TABLES": "1" if config.DBT_STAGE_CREATE_TABLES else "0",
         "PYTHONUNBUFFERED": "1",
     }
+    env_list: list[dict[str, Any]] = [{"name": k, "value": v} for k, v in env.items()]
+    env_list.append(
+        {
+            "name": "DBT_RUN_NODE_IP",
+            "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}},
+        }
+    )
     labels = {"app": "dbt-run"}
     return {
         "apiVersion": "batch/v1",
@@ -165,7 +173,11 @@ def job_manifest(name: str, nonce: str) -> dict[str, Any]:
             "backoffLimit": 0,
             # The backstop for a run the worker no longer watches.
             "activeDeadlineSeconds": timeout + 300,
-            "ttlSecondsAfterFinished": 0,
+            # Not 0: the worker reads why a pod ended from its status, and
+            # with 0 the TTL controller can delete it first. A finished pod's
+            # token works until the pod is gone, so it stays short; the
+            # worker deletes the Job at once anyway.
+            "ttlSecondsAfterFinished": _TTL_SECONDS,
             "template": {
                 "metadata": {"labels": labels},
                 "spec": {
@@ -189,7 +201,7 @@ def job_manifest(name: str, nonce: str) -> dict[str, Any]:
                             "imagePullPolicy": "IfNotPresent",
                             "command": ["python", "-m", "dlt_worker.dbt_runner"],
                             "args": ["--once"],
-                            "env": [{"name": k, "value": v} for k, v in env.items()],
+                            "env": env_list,
                             "ports": [{"containerPort": _PORT, "name": "runner"}],
                             "securityContext": {
                                 "allowPrivilegeEscalation": False,
@@ -200,10 +212,13 @@ def job_manifest(name: str, nonce: str) -> dict[str, Any]:
                                 "requests": {
                                     "cpu": config.DBT_RUN_CPU_REQUEST,
                                     "memory": config.DBT_RUN_MEMORY_REQUEST,
+                                    "ephemeral-storage": config.DBT_RUN_STORAGE_REQUEST,
                                 },
                                 "limits": {
                                     "cpu": config.DBT_RUN_CPU_LIMIT,
                                     "memory": config.DBT_RUN_MEMORY_LIMIT,
+                                    # /tmp, logs and the writable layer.
+                                    "ephemeral-storage": config.DBT_RUN_STORAGE_LIMIT,
                                 },
                             },
                             "volumeMounts": [
@@ -395,22 +410,30 @@ def _settled_reason(kube: Kube, name: str) -> str:
     return ""
 
 
+_DELETE_TRIES = 4
+
+
 def delete_job(name: str, kube: Kube | None = None) -> None:
-    """Delete Job name and its pod. Idempotent."""
+    """Delete Job name and its pod. Idempotent; tries again on an API error."""
     kube = kube or Kube()
-    try:
-        kube.call(
-            "DELETE",
-            _jobs_path(name),
-            {
-                "kind": "DeleteOptions",
-                "apiVersion": "v1",
-                "propagationPolicy": "Background",
-            },
-        )
-    except KubeError as exc:
-        if exc.status != 404:
-            raise
+    for attempt in range(_DELETE_TRIES):
+        try:
+            kube.call(
+                "DELETE",
+                _jobs_path(name),
+                {
+                    "kind": "DeleteOptions",
+                    "apiVersion": "v1",
+                    "propagationPolicy": "Background",
+                },
+            )
+            return
+        except KubeError as exc:
+            if exc.status == 404:
+                return
+            if attempt == _DELETE_TRIES - 1:
+                raise
+        time.sleep(2**attempt)
 
 
 def delete_leftovers(kube: Kube | None = None) -> int:

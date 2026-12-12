@@ -257,3 +257,25 @@ def test_open_network_stops_the_run_before_it_listens(
             socket.create_connection(("127.0.0.1", runner.port), timeout=1).close()
     finally:
         runner.close()
+
+
+def test_a_trickling_connection_is_cut_off(once: OnceRunner) -> None:
+    """The value has _NONCE_SECONDS in all, not per byte."""
+    slow = _connect(once.addr)
+    stop = threading.Event()
+
+    def trickle() -> None:
+        while not stop.wait(1):
+            try:
+                slow.sendall(b"{")
+            except OSError:
+                return
+
+    threading.Thread(target=trickle, daemon=True).start()
+    try:
+        started = time.monotonic()
+        assert once.build(NONCE).returncode == 0
+        assert time.monotonic() - started < dbt_runner._NONCE_SECONDS + 10
+    finally:
+        stop.set()
+        slow.close()

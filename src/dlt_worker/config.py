@@ -178,6 +178,9 @@ DBT_RUN_MEMORY_LIMIT: str = ""
 DBT_RUN_CPU_REQUEST: str = "10m"
 DBT_RUN_CPU_LIMIT: str = "1"
 DBT_RUN_TMP_SIZE: str = "6Gi"
+# The pod's ephemeral storage: /tmp plus logs and the writable layer.
+DBT_RUN_STORAGE_REQUEST: str = "64Mi"
+DBT_RUN_STORAGE_LIMIT: str = "7Gi"
 # host:port[,host:port] the run pod must NOT reach (dbt_runner.check_network),
 # or "off" where the cluster enforces no NetworkPolicy and that is accepted.
 DBT_RUN_NETWORK_CHECK: str = ""
@@ -305,7 +308,7 @@ def load() -> None:
     global DBT_RUN_SERVICE_ACCOUNT, DBT_RUN_TOKEN_AUDIENCE, DBT_RUN_LAKEKEEPER_URL
     global DBT_RUN_MEMORY_REQUEST, DBT_RUN_MEMORY_LIMIT, DBT_RUN_CPU_REQUEST
     global DBT_RUN_CPU_LIMIT, DBT_RUN_TMP_SIZE, DBT_RUN_NETWORK_CHECK
-    global DBT_RUN_START_SECONDS
+    global DBT_RUN_START_SECONDS, DBT_RUN_STORAGE_REQUEST, DBT_RUN_STORAGE_LIMIT
     global PIPELINE_DUCKDB_MEMORY_LIMIT, PIPELINE_DUCKDB_TEMP_DIR
     global PIPELINE_DUCKDB_MAX_TEMP_SIZE, DUCKDB_EXTENSION_DIR
     global WORKSPACE_DB_URL
@@ -363,6 +366,10 @@ def load() -> None:
     DBT_RUN_TMP_SIZE = os.environ.get("DBT_RUN_TMP_SIZE", "6Gi")
     DBT_RUN_NETWORK_CHECK = os.environ.get("DBT_RUN_NETWORK_CHECK", "")
     DBT_RUN_START_SECONDS = _int("DBT_RUN_START_SECONDS", 300)
+    DBT_RUN_STORAGE_REQUEST = os.environ.get("DBT_RUN_STORAGE_REQUEST", "64Mi")
+    DBT_RUN_STORAGE_LIMIT = os.environ.get("DBT_RUN_STORAGE_LIMIT", "7Gi")
+    if DBT_RUN_MODE not in ("", "pod", "container"):
+        raise ValueError(f"DBT_RUN_MODE must be pod or container, not {DBT_RUN_MODE!r}")
     if DBT_RUN_MODE == "pod":
         _check_run_pod()
     PIPELINE_DUCKDB_MEMORY_LIMIT = os.environ.get(
