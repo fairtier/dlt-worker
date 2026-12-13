@@ -12,8 +12,9 @@ scripts/dbt-read-check/run.sh dlt-worker:local
 
 It needs Docker and network access. It starts a local Lakekeeper with an
 object store that vends credentials (`compose.yml`), and removes both,
-volumes included, when it ends. It prints `PASSED` and exits 0 only if every
-reader returns what the source says each model holds.
+volumes included, when it ends; the uv cache volume `dbt-read-check-uv` is
+kept. It prints `PASSED` and exits 0 only if every reader returns what the
+source says each model holds.
 
 ## What it does
 
@@ -30,7 +31,10 @@ reader returns what the source says each model holds.
 4. Deletes one row with PyIceberg and reads again. This is the failure that
    matters: when PyIceberg misses some of dbt's deletes, its rewrite brings
    the deleted rows back, for every reader.
-5. Runs iceberg-maintenance and reads again.
+5. Runs iceberg-maintenance and reads again. Maintenance skips compaction on
+   tables with delete files, so for dbt's models this only checks that expiry
+   and the dry-run orphan sweep leave them readable, and `run.sh` fails if a
+   later maintenance version stops skipping them.
 
 `nan_filter` counts NaN rows with filters that DuckDB pushes into the Parquet
 scan. Without `parquet_can_have_nan` (DuckDB 2.0) the counts are 0.

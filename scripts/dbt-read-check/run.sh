@@ -80,6 +80,12 @@ if ! out=$(docker run --rm --network "$NET" \
   fail=1
 fi
 echo "$out" | tail -n 25
+# Compaction of a table with delete files would need PyIceberg to apply
+# dbt's deletes; 0.12.1 skips them. Notice when a newer version doesn't.
+for m in inc_delete_insert inc_merge; do
+  grep -q "main_marts.$m: compaction: SKIPPED: has delete files" <<<"$out" \
+    || { echo "iceberg-maintenance did not skip $m: check what it did"; fail=1; }
+done
 echo "== after iceberg-maintenance"
 read_all --deleted-1
 
