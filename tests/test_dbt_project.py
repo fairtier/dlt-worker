@@ -255,3 +255,30 @@ def test_no_macro_outside_the_clone(tmp_path: Path, outside: str | None) -> None
     p = _project(tmp_path / "repo", {**STARTER, "macro-paths": paths})
     prepare_project(str(p))
     assert not list(tmp_path.rglob("_dlt_worker_create_table_as.sql"))
+
+
+def test_macro_skips_paths_outside_for_the_next_inside(tmp_path: Path) -> None:
+    (tmp_path / "repo2").mkdir()
+    p = _project(tmp_path / "repo", {**STARTER, "macro-paths": ["../repo2", "m"]})
+    prepare_project(str(p))
+    assert not list((tmp_path / "repo2").iterdir())
+    assert (p / "m" / "_dlt_worker_create_table_as.sql").exists()
+
+
+def test_macro_dir_linked_outside_is_skipped(tmp_path: Path) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    p = _project(tmp_path / "repo", STARTER)
+    (p / "macros").symlink_to(tmp_path / "elsewhere")
+    prepare_project(str(p))
+    assert not list((tmp_path / "elsewhere").iterdir())
+
+
+def test_macro_replaces_a_link_instead_of_writing_through_it(tmp_path: Path) -> None:
+    outside = tmp_path / "victim.sql"
+    outside.write_text("keep")
+    p = _project(tmp_path / "repo", STARTER)
+    (p / "macros").mkdir()
+    (p / "macros" / "_dlt_worker_create_table_as.sql").symlink_to(outside)
+    prepare_project(str(p))
+    assert outside.read_text() == "keep"
+    assert not (p / "macros" / "_dlt_worker_create_table_as.sql").is_symlink()

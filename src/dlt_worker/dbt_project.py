@@ -126,6 +126,8 @@ def _macro_dirs(project_dir: str, project: dict[str, Any]) -> list[str]:
     paths = project.get("macro-paths")
     if paths is None:
         paths = ["macros"]
+    elif isinstance(paths, str):
+        paths = [paths]
     root = os.path.realpath(project_dir)
     dirs = []
     for p in paths:
@@ -180,7 +182,10 @@ def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
         .replace("__ICEBERG_OPTIONS__", options)
     )
     os.makedirs(dirs[0], exist_ok=True)
-    with open(os.path.join(dirs[0], _MACRO_FILE), "w") as f:
+    target = os.path.join(dirs[0], _MACRO_FILE)
+    if os.path.lexists(target):
+        os.unlink(target)  # never write through a link the repo committed
+    with open(target, "w") as f:
         f.write(macro)
 
 
