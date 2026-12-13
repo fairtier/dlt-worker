@@ -8,6 +8,7 @@ with the reader's own version (`--with duckdb==1.5.5` and so on).
     readers.py repartition COLS      every model table to PARTITIONED BY (COLS)
     readers.py read duckdb|pyiceberg|duckflight [--deleted-1]
     readers.py pyiceberg-delete      PyIceberg deletes id 1 from every model
+    readers.py row-groups NS.T ...   the tables carry the worker's row-group size
 
 `read` prints one line per model and exits 1 if any differs from what the
 source says the model must hold.
@@ -108,6 +109,17 @@ def pyiceberg_delete() -> None:
         cat.load_table(f"{MARTS}.{m}").delete("id == 1")
 
 
+def row_groups(tables: list[str]) -> int:
+    """The worker's macro gave each table its row-group size."""
+    cat = catalog()
+    bad = 0
+    for name in tables:
+        got = cat.load_table(name).properties.get("write.parquet.row-group-size")
+        bad += not got
+        print(f"{name}: write.parquet.row-group-size={got}", "ok" if got else "MISSING")
+    return 1 if bad else 0
+
+
 def stats_duckdb(con, table: str) -> tuple[int, int, int]:
     row = con.execute(
         f"SELECT count(*), count(DISTINCT id), coalesce(sum(v), 0) FROM {table}"
@@ -202,6 +214,8 @@ def main() -> int:
         repartition(args[0])
     elif cmd == "pyiceberg-delete":
         pyiceberg_delete()
+    elif cmd == "row-groups":
+        return row_groups(args)
     elif cmd == "read":
         return read(args[0], "--deleted-1" in args)
     else:

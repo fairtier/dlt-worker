@@ -122,8 +122,17 @@ _OWN_CREATE_TABLE_AS = re.compile(r"macro\s+duckdb__create_table_as\b")
 
 
 def _macro_dirs(project_dir: str, project: dict[str, Any]) -> list[str]:
-    paths = project.get("macro-paths") or ["macros"]
-    return [os.path.join(project_dir, str(p)) for p in paths]
+    """The project's macro directories that lie inside the clone."""
+    paths = project.get("macro-paths")
+    if paths is None:
+        paths = ["macros"]
+    root = os.path.realpath(project_dir)
+    dirs = []
+    for p in paths:
+        d = os.path.realpath(os.path.join(project_dir, str(p)))
+        if d == root or d.startswith(root + os.sep):
+            dirs.append(d)
+    return dirs
 
 
 def _defines_create_table_as(dirs: list[str]) -> bool:
@@ -138,13 +147,26 @@ def _defines_create_table_as(dirs: list[str]) -> bool:
     return False
 
 
-def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
+def _iceberg_options() -> str:
     rows = config.DBT_ICEBERG_ROW_GROUP_SIZE
     if not rows:
-        return
+        return ""
     if not rows.isdigit() or int(rows) == 0:
         raise ValueError(f"DBT_ICEBERG_ROW_GROUP_SIZE is not a row count: {rows!r}")
+    return f"'write.parquet.row-group-size' = '{int(rows)}'"
+
+
+def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
+    options = _iceberg_options()
+    if not options:
+        return
     dirs = _macro_dirs(project_dir, project)
+    if not dirs:
+        logger.warning(
+            "The project has no macro directory inside the repository: its tables"
+            " get DuckDB's Iceberg row groups of 128 MB, which need more memory"
+        )
+        return
     if _defines_create_table_as(dirs):
         logger.warning(
             "The project defines duckdb__create_table_as: its tables get DuckDB's"
@@ -155,7 +177,7 @@ def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
         resources.files("dlt_worker")
         .joinpath("dbt_macros/create_table_as.sql")
         .read_text()
-        .replace("__ROW_GROUP_SIZE__", str(int(rows)))
+        .replace("__ICEBERG_OPTIONS__", options)
     )
     os.makedirs(dirs[0], exist_ok=True)
     with open(os.path.join(dirs[0], _MACRO_FILE), "w") as f:

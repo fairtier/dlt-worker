@@ -22,6 +22,7 @@ def _box(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _project(tmp_path: Path, body: dict) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "dbt_project.yml").write_text(yaml.safe_dump(body, sort_keys=False))
     return tmp_path
 
@@ -205,9 +206,9 @@ def test_iceberg_tables_get_small_row_groups(tmp_path: Path) -> None:
     macro = (p / _MACRO).read_text()
     assert "macro duckdb__create_table_as(" in macro
     assert "with ('write.parquet.row-group-size' = '122880')" in macro
-    assert "__ROW_GROUP_SIZE__" not in macro
+    assert "__ICEBERG_OPTIONS__" not in macro
     # Both Iceberg write paths, never a temporary or a plain DuckDB table.
-    assert macro.count("_dlt_worker_iceberg_options()") == 4
+    assert macro.count("_dlt_worker_iceberg_options()") == 5
     assert "write_strategy == 'direct_create_as_select'" in macro
 
 
@@ -244,3 +245,13 @@ def test_row_group_size_must_be_a_count(
     p = _project(tmp_path, STARTER)
     with pytest.raises(ValueError, match="DBT_ICEBERG_ROW_GROUP_SIZE"):
         prepare_project(str(p))
+
+
+@pytest.mark.parametrize("outside", ["../outside", "abs", None])
+def test_no_macro_outside_the_clone(tmp_path: Path, outside: str | None) -> None:
+    paths = [] if outside is None else [outside]
+    if outside == "abs":
+        paths = [str(tmp_path / "elsewhere")]
+    p = _project(tmp_path / "repo", {**STARTER, "macro-paths": paths})
+    prepare_project(str(p))
+    assert not list(tmp_path.rglob("_dlt_worker_create_table_as.sql"))

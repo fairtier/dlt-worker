@@ -101,9 +101,12 @@ if [ "${MEMORY_ROWS:-20000000}" -gt 0 ]; then
     --with duckdb=="$DUCKFLIGHT_DUCKDB" --with "pyiceberg[pyarrow]==$PYICEBERG" \
     /check/gen_trips.py "${MEMORY_ROWS:-20000000}"
   docker run --rm --network "$NET" --memory "${POD_MEMORY:-576m}" --memory-swap "${POD_MEMORY:-576m}" \
-    --cpus 1 -e DBT_DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY:-192MB}" -e DBT_DUCKDB_THREADS="${DUCKDB_THREADS:-2}" \
+    --cpus 1 -e DBT_ICEBERG_ROW_GROUP_SIZE -e DBT_DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY:-192MB}" -e DBT_DUCKDB_THREADS="${DUCKDB_THREADS:-2}" \
     -v "$PWD/project-memory:/project:ro" -v "$PWD/dbt_build.py:/dbt_build.py:ro" \
     --entrypoint python "$IMAGE" /dbt_build.py || fail=1
+  # Passing because the tables are small or memory is ample proves nothing:
+  # check that the worker's row-group property reached the tables.
+  writer row-groups main_staging.stg_trips main_staging.trips_by_zone || fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "FAILED"; exit 1; fi

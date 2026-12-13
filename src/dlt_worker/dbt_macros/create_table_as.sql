@@ -4,16 +4,16 @@
 
   dbt-oss 2.0.15's duckdb__create_table_as (crates/dbt-loader/src/
   dbt_macro_assets/dbt-duckdb/macros/adapters.sql, Apache-2.0, dbt Labs), with
-  one change: a table it creates in an Iceberg catalog gets the Iceberg property
-  write.parquet.row-group-size. DuckDB 2.0's Iceberg writer otherwise buffers a
-  128 MB row group per thread and per concurrent model before it writes any of
-  it (Iceberg's default write.parquet.row-group-size-bytes), with no setting to
-  lower it, which a run with a few hundred MB of DuckDB memory can't hold.
-  DuckDB 1.5 wrote 122,880-row row groups. Must follow DBT_VERSION in the
-  Dockerfile.
+  one change: a table it creates in an Iceberg catalog gets the Iceberg
+  property write.parquet.row-group-size. DuckDB 2.0's Iceberg writer otherwise
+  buffers a 128 MB row group per thread and per concurrent model before it
+  writes any of it (Iceberg's default write.parquet.row-group-size-bytes), with
+  no setting to lower it, which a run with a few hundred MB of DuckDB memory
+  can't hold. DuckDB 1.5 wrote 122,880-row row groups. Must follow
+  DBT_VERSION in the Dockerfile.
 -#}
 {%- macro _dlt_worker_iceberg_options() -%}
-with ('write.parquet.row-group-size' = '__ROW_GROUP_SIZE__')
+with (__ICEBERG_OPTIONS__)
 {%- endmacro %}
 
 {% macro duckdb__create_table_as(temporary, relation, compiled_code, language='sql') -%}
@@ -69,7 +69,7 @@ with ('write.parquet.row-group-size' = '__ROW_GROUP_SIZE__')
       {{ relation.include(database=(not temporary), schema=(not temporary)) }}
   {% if contract_config.enforced and not temporary %}
     {#-- DuckDB doesnt support constraints on temp tables --#}
-    {{ get_table_columns_and_constraints() }} ;
+    {{ get_table_columns_and_constraints() }} {% if write_strategy == 'direct_create_as_select' %}{{ _dlt_worker_iceberg_options() }}{% endif %};
     insert into {{ relation }} {{ get_column_names() }} (
       {{ get_select_subquery(compiled_code) }}
     );

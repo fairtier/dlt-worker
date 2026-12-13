@@ -22,6 +22,7 @@ for name in (
     "DBT_DUCKDB_THREADS",
     "DBT_DUCKDB_MAX_TEMP_SIZE",
     "DBT_S3_UPLOADER_MAX_FILESIZE",
+    "DBT_ICEBERG_ROW_GROUP_SIZE",
 ):
     if name in os.environ:
         setattr(config, name, os.environ[name])
