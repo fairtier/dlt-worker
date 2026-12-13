@@ -1,0 +1,6 @@
+name: read_check
+version: "1.0.0"
+profile: read_check
+models:
+  read_check:
+    +schema: marts

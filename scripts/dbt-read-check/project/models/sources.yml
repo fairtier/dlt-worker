@@ -1,0 +1,7 @@
+sources:
+  - name: raw
+    database: lake
+    schema: raw
+    tables:
+      - name: src
+      - name: floats

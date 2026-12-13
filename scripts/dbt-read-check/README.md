@@ -1,0 +1,56 @@
+# dbt read check
+
+Checks that the tables a worker image's dbt writes read the same in every
+other reader on a workspace. Run it whenever the image's dbt or DuckDB driver
+(`Dockerfile`: `DBT_VERSION`, `DUCKDB_DRIVER_VERSION`) or a reader's version
+moves.
+
+```bash
+docker build -t dlt-worker:local .
+scripts/dbt-read-check/run.sh dlt-worker:local
+```
+
+It needs Docker and network access. It starts a local Lakekeeper with an
+object store that vends credentials (`compose.yml`), and removes both,
+volumes included, when it ends; the uv cache volume `dbt-read-check-uv` is
+kept. It prints `PASSED` and exits 0 only if every reader returns what the
+source says each model holds.
+
+## What it does
+
+1. Writes `raw.src` (DuckDB 2.0.1) and `raw.floats` (PyIceberg).
+2. Runs `dbt build` four times through the image's own `build_project`, on
+   `project/`: two incremental models, one `delete+insert` and one `merge`,
+   and `nan_filter`. Before the 2nd and 3rd run the models' partitioning
+   changes, from none to `(g)` to `(g, h)`. Before the 4th, the source changes
+   a row in every file of all three specs, so dbt deletes from all of them.
+3. Reads every model with DuckDB 2.0.1 (the engine inside DuckFlight),
+   DuckDB 1.5.5 (the engine inside the box's Rill), PyIceberg 0.12.0 (what
+   iceberg-maintenance and dlt's merges read with), and DuckFlight itself
+   over Flight SQL. PyIceberg also checks that the tables are format v2.
+4. Deletes one row with PyIceberg and reads again. This is the failure that
+   matters: when PyIceberg misses some of dbt's deletes, its rewrite brings
+   the deleted rows back, for every reader.
+5. Runs iceberg-maintenance and reads again. Maintenance skips compaction on
+   tables with delete files, so for dbt's models this only checks that expiry
+   and the dry-run orphan sweep leave them readable, and `run.sh` fails if a
+   later maintenance version stops skipping them.
+
+`nan_filter` counts NaN rows with filters that DuckDB pushes into the Parquet
+scan. Without `parquet_can_have_nan` (DuckDB 2.0) the counts are 0.
+
+The readers' versions are settings: `RILL_DUCKDB`, `DUCKFLIGHT_DUCKDB`,
+`PYICEBERG`, `DUCKFLIGHT_VERSION`, `MAINTENANCE`. `FIRST_SPEC` and
+`SECOND_SPEC` set the partitioning before the 2nd and 3rd run; an empty value
+skips that change.
+
+## Results when the driver moved to DuckDB 2.0.1 (worker 0.23.0)
+
+| Image | Partitioning | dbt | DuckDB 1.5.5 | DuckDB 2.0.1, DuckFlight, PyIceberg | After a PyIceberg delete |
+|---|---|---|---|---|---|
+| 0.22.1 (driver 1.5.6) | none, `(g)`, `(g, h)` | the deleting run fails: `Duplicate field_id 1000` | | | |
+| 0.22.1 (driver 1.5.6) | none, `(g)` | succeeds | correct | 942 rows instead of 900: 42 deleted rows are back | 42 rows back in every reader, DuckDB 1.5.5 included |
+| 0.23.0 (driver 2.0.1) | both | succeeds | correct | correct | correct |
+
+On 0.23.0 without the `parquet_can_have_nan` hook, `nan_filter` held 0 and 0
+instead of 2 and 2.
