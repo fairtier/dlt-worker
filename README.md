@@ -98,6 +98,7 @@ All configuration is via environment variables.
 | `DBT_DUCKDB_MAX_TEMP_SIZE`  | `4GB`        | Cap on that spill, so a runaway model exhausts neither RAM nor the box's disk. Empty leaves DuckDB's default (90% of the filesystem) |
 | `DBT_DUCKDB_THREADS`        | `2`          | DuckDB's own thread count for a dbt run. Left alone DuckDB takes the host's core count, and each thread holds its own scan and writer state — enough, on a many-core host, to run a tightly bounded build out of memory. Not the profile's `threads:`, which is dbt's model concurrency. Empty leaves DuckDB's default |
 | `DBT_S3_UPLOADER_MAX_FILESIZE` | `1GB`     | Sizes httpfs's S3 multipart part buffer (this ÷ 10000), one per file being written. DuckDB's default (`800GB`) makes it 76.5 MiB per Iceberg data file; `1GB` clamps it to 5 MiB. Applied with `SET GLOBAL` from an `on-run-start` hook, because a profile `SET` of it does not reach dbt's statements. Empty leaves DuckDB's default |
+| `DBT_ICEBERG_ROW_GROUP_SIZE` | `122880`   | Rows per Parquet row group in the Iceberg tables dbt creates, set as their `write.parquet.row-group-size` (see [Transformations](#transformations-dbt)). Without it DuckDB 2.0 holds a 128 MB row group per writer in memory. Empty keeps dbt's own `duckdb__create_table_as` and that default |
 | `DBT_STAGE_CREATE_TABLES`   | `0`          | `1` builds `lake` tables with a CTAS in place (`stage_create_tables`) instead of an empty `CREATE` followed by `INSERT` |
 | `DBT_RUNNER_ADDR`           | _(empty)_    | `host:port` of the container that runs dbt (see [Keeping dbt away from the secrets](#keeping-dbt-away-from-the-secrets)). Empty runs dbt in the worker's own container |
 | `DBT_CATALOG_TOKEN_FILE`    | _(empty)_    | File with dbt's own catalog token (see [A token for dbt](#a-token-for-dbt)). When set, dbt uses only this token, never the `OIDC_*` client |
@@ -226,7 +227,7 @@ here. Every message goes through the same credential scrubber a failed run does.
 Besides ingestion pipelines, the worker runs [dbt](https://www.getdbt.com/) transformations. The control plane provides transformation configs (git repo, ref, schedule); for each due transformation the worker:
 
 1. Shallow-clones the dbt project -- either a connected repo with its own credentials, or the hosted repo from `TRANSFORM_REPO_URL`
-2. Prepares the clone (never the repo): merges a `lake` catalog pointing at the box's Lakekeeper into `catalogs.yml` (the repo's other catalogs are kept; its own `lake`, if any, is replaced), sets `flags.use_catalogs_v2` and a project-wide `+catalog_name: lake` when the project doesn't, and puts `on-run-start` hooks ahead of the project's own that apply `parquet_can_have_nan` and `DBT_S3_UPLOADER_MAX_FILESIZE` and fail the run if a DuckDB bound did not take
+2. Prepares the clone (never the repo): merges a `lake` catalog pointing at the box's Lakekeeper into `catalogs.yml` (the repo's other catalogs are kept; its own `lake`, if any, is replaced), sets `flags.use_catalogs_v2` and a project-wide `+catalog_name: lake` when the project doesn't, puts `on-run-start` hooks ahead of the project's own that apply `parquet_can_have_nan` and `DBT_S3_UPLOADER_MAX_FILESIZE` and fail the run if a DuckDB bound did not take, and adds a `duckdb__create_table_as` macro (below)
 3. Generates `profiles.yml` (DuckDB bounds + the catalog's OAuth2 client) and runs `dbt deps` if the project declares packages, then `dbt build` — the [dbt-oss](https://github.com/dbt-labs/dbt) 2.x binary, as a subprocess whose environment is an allowlist (no worker credential is reachable from a model's `env_var()`), with telemetry off and the DuckDB driver and extensions baked into the image (nothing is fetched at run time)
 4. Reads the per-node outcome from `target/run_results.json` and reports it
 
@@ -240,7 +241,12 @@ Besides ingestion pipelines, the worker runs [dbt](https://www.getdbt.com/) tran
 
 Tables dbt creates stay Iceberg format v2, which the box's other readers need.
 
-[`scripts/dbt-read-check`](./scripts/dbt-read-check/README.md) checks what a worker image's dbt writes against the box's other readers. Run it whenever `DUCKDB_DRIVER_VERSION`, `DBT_VERSION` or a reader's version moves.
+**Row groups, and why the worker adds a macro.** DuckDB 2.0's Iceberg writer sizes a Parquet row group by the table's `write.parquet.row-group-size-bytes`, Iceberg's 128 MB when unset, and holds each row group in memory until it is full: one per DuckDB thread and per model dbt builds at the same time. No DuckDB setting changes it, and DuckDB's `memory_limit` doesn't make it spill. A run pod's DuckDB gets 192 MB, so on 0.23.0 a staging model over a big table failed with `Out of Memory Error` where 1.5, which wrote DuckDB's 122,880-row row groups, finished. dbt can't set Iceberg table properties, so the worker writes a copy of dbt-oss 2.0.15's `duckdb__create_table_as` into its clone ([`dbt_macros/create_table_as.sql`](./src/dlt_worker/dbt_macros/create_table_as.sql)) that adds `write.parquet.row-group-size` (`DBT_ICEBERG_ROW_GROUP_SIZE`, 122880) to every table it creates in an Iceberg catalog. Later inserts into the table use it too. The copy has to move with `DBT_VERSION`.
+
+- A project that defines `duckdb__create_table_as` itself keeps its own, and its tables get 128 MB row groups; the worker logs a warning.
+- A table created by an image without the macro (0.23.0) has no such property until it is created again: a `table` model is, every run; an incremental model needs one `full_refresh: true` run if a single run inserts more than its memory holds.
+
+[`scripts/dbt-read-check`](./scripts/dbt-read-check/README.md) checks what a worker image's dbt writes against the box's other readers, and that a staging model over a table many times DuckDB's memory finishes under a run pod's limits. Run it whenever `DUCKDB_DRIVER_VERSION`, `DBT_VERSION` or a reader's version moves.
 
 Transformations run on a cron schedule, on manual trigger, or chained after a successful pipeline run.
 

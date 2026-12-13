@@ -1,0 +1,6 @@
+sources:
+  - name: raw
+    database: lake
+    schema: raw
+    tables:
+      - name: yellow_trips

@@ -89,5 +89,22 @@ done
 echo "== after iceberg-maintenance"
 read_all --deleted-1
 
+# Memory: the shape of a staging model over a dlt-loaded table many times
+# DuckDB's memory limit, two models at once, under a run pod's bounds
+# (workspace-gitops charts/dlt: dbtRun.memoryLimit, DuckDB gets that less
+# 384Mi, one CPU). DuckDB 2.0's Iceberg writer held a 128 MB row group per
+# writer here and ran out of memory where 1.5 spilled and finished.
+if [ "${MEMORY_ROWS:-20000000}" -gt 0 ]; then
+  echo "== memory: ${MEMORY_ROWS:-20000000} rows, pod ${POD_MEMORY:-576m}, DuckDB ${DUCKDB_MEMORY:-192MB}, ${DUCKDB_THREADS:-2} threads"
+  docker run --rm --network "$NET" -v "$PWD:/check:ro" -v dbt-read-check-uv:/root/.cache/uv -w /check \
+    ghcr.io/astral-sh/uv:python3.12-bookworm-slim uv run -q --no-project \
+    --with duckdb=="$DUCKFLIGHT_DUCKDB" --with "pyiceberg[pyarrow]==$PYICEBERG" \
+    /check/gen_trips.py "${MEMORY_ROWS:-20000000}"
+  docker run --rm --network "$NET" --memory "${POD_MEMORY:-576m}" --memory-swap "${POD_MEMORY:-576m}" \
+    --cpus 1 -e DBT_DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY:-192MB}" -e DBT_DUCKDB_THREADS="${DUCKDB_THREADS:-2}" \
+    -v "$PWD/project-memory:/project:ro" -v "$PWD/dbt_build.py:/dbt_build.py:ro" \
+    --entrypoint python "$IMAGE" /dbt_build.py || fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then echo "FAILED"; exit 1; fi
 echo "PASSED"

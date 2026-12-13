@@ -1,7 +1,7 @@
 """Making the worker's clone of a dbt repo ready for dbt-oss v2 on the box.
 
 The worker builds from a fresh clone in a temp dir, so what it writes here
-never reaches the customer's repository. Three edits:
+never reaches the customer's repository. Four edits:
 
 - catalogs.yml: the `lake` Iceberg REST catalog, pointing at the box's
   Lakekeeper with vended credentials. The worker owns that one entry: a
@@ -15,17 +15,25 @@ never reaches the customer's repository. Three edits:
   dbt applies the profile's `settings:` as plain SETs on a connection it
   then closes; for an extension setting that SET is session-scoped, so it
   never reaches the statements that write. A hook's SET GLOBAL does.
+- a macro, dbt's own `duckdb__create_table_as` with one change: the tables
+  it creates in an Iceberg catalog get `write.parquet.row-group-size`
+  (dbt_macros/create_table_as.sql says why). Not when the project defines
+  that macro itself: its own wins, and gets DuckDB's default.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+from importlib import resources
 from typing import Any
 
 import yaml
 
 from dlt_worker import config
+
+logger = logging.getLogger(__name__)
 
 CATALOG_NAME = "lake"
 SECRET_NAME = "lakekeeper"
@@ -109,6 +117,51 @@ def _write_catalogs(project_dir: str) -> None:
         yaml.safe_dump(existing, f, sort_keys=False)
 
 
+_MACRO_FILE = "_dlt_worker_create_table_as.sql"
+_OWN_CREATE_TABLE_AS = re.compile(r"macro\s+duckdb__create_table_as\b")
+
+
+def _macro_dirs(project_dir: str, project: dict[str, Any]) -> list[str]:
+    paths = project.get("macro-paths") or ["macros"]
+    return [os.path.join(project_dir, str(p)) for p in paths]
+
+
+def _defines_create_table_as(dirs: list[str]) -> bool:
+    for top in dirs:
+        for root, _, files in os.walk(top):
+            for name in files:
+                if not name.endswith(".sql"):
+                    continue
+                with open(os.path.join(root, name), errors="replace") as f:
+                    if _OWN_CREATE_TABLE_AS.search(f.read()):
+                        return True
+    return False
+
+
+def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
+    rows = config.DBT_ICEBERG_ROW_GROUP_SIZE
+    if not rows:
+        return
+    if not rows.isdigit() or int(rows) == 0:
+        raise ValueError(f"DBT_ICEBERG_ROW_GROUP_SIZE is not a row count: {rows!r}")
+    dirs = _macro_dirs(project_dir, project)
+    if _defines_create_table_as(dirs):
+        logger.warning(
+            "The project defines duckdb__create_table_as: its tables get DuckDB's"
+            " Iceberg row groups of 128 MB, which need more memory to write"
+        )
+        return
+    macro = (
+        resources.files("dlt_worker")
+        .joinpath("dbt_macros/create_table_as.sql")
+        .read_text()
+        .replace("__ROW_GROUP_SIZE__", str(int(rows)))
+    )
+    os.makedirs(dirs[0], exist_ok=True)
+    with open(os.path.join(dirs[0], _MACRO_FILE), "w") as f:
+        f.write(macro)
+
+
 def prepare_project(project_dir: str) -> None:
     """Edit the clone in project_dir in place for a v2 build on the box."""
     path = os.path.join(project_dir, "dbt_project.yml")
@@ -138,6 +191,7 @@ def prepare_project(project_dir: str) -> None:
     with open(path, "w") as f:
         yaml.safe_dump(project, f, sort_keys=False)
     _write_catalogs(project_dir)
+    _write_create_table_as(project_dir, project)
 
     stale = os.path.join(project_dir, "target", "run_results.json")
     if os.path.exists(stale):

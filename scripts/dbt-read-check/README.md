@@ -36,6 +36,15 @@ source says each model holds.
    and the dry-run orphan sweep leave them readable, and `run.sh` fails if a
    later maintenance version stops skipping them.
 
+6. Memory: writes `raw.yellow_trips` like dlt does (PyIceberg appends of
+   pyarrow batches, NYC-taxi columns, 20M rows by default, about 1 GB as
+   Parquet), then builds `project-memory/` in a container with a run pod's
+   bounds: memory 576Mi, DuckDB 192MB, 2 DuckDB threads, one CPU. It holds the
+   demo's `stg_trips` staging model and a second big model, which dbt builds at
+   the same time. It prints the container's `memory.peak`. `MEMORY_ROWS`,
+   `POD_MEMORY`, `DUCKDB_MEMORY` and `DUCKDB_THREADS` change those;
+   `MEMORY_ROWS=0` skips the stage.
+
 `nan_filter` counts NaN rows with filters that DuckDB pushes into the Parquet
 scan. Without `parquet_can_have_nan` (DuckDB 2.0) the counts are 0.
 
@@ -54,3 +63,13 @@ skips that change.
 
 On 0.23.0 without the `parquet_can_have_nan` hook, `nan_filter` held 0 and 0
 instead of 2 and 2.
+
+## Results when the Iceberg row groups were bounded (worker 0.23.1)
+
+The memory stage, 20M rows, pod 576Mi, DuckDB 192MB, 2 threads:
+
+| Image | stg_trips and trips_by_zone | memory.peak |
+|---|---|---|
+| 0.22.1 (DuckDB 1.5.6), stg_trips alone | succeeds | 397 MiB |
+| 0.23.0 (DuckDB 2.0.1) | both fail: `Out of Memory Error ... (179.6 MiB/183.1 MiB used)` | 576 MiB |
+| 0.23.1 (DuckDB 2.0.1, row-group-size 122880) | both succeed | 325 MiB |
