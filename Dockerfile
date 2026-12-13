@@ -46,9 +46,12 @@ FROM python:3.14-slim AS dbt
 ARG TARGETARCH
 ARG DBT_VERSION=2.0.15
 ARG DBC_VERSION=0.3.1
-ARG DUCKDB_DRIVER_VERSION=1.5.6
-ARG DRIVER_SHA256_AMD64=3f4962cdd266eab2b479a5b5a4a6d063d279b2954ae814ed00385d553b747633
-ARG DRIVER_SHA256_ARM64=23686593dba4ec22c6e581bb1c843b3964e84c4bc4d0063d8b4daddd2e20e30a
+# This DuckDB writes the lake's Iceberg tables: after moving it (or dbt), run
+# scripts/dbt-read-check against the new image. The sha256s are the
+# libduckdb.so of DuckDB's own release for that version.
+ARG DUCKDB_DRIVER_VERSION=2.0.1
+ARG DRIVER_SHA256_AMD64=8c21ed8e6016bda56658332f00cc3c36c9fe37950a18ce5fd25d963d848e2b8b
+ARG DRIVER_SHA256_ARM64=dd5376a6a9b7c3ea3e1bcbddc8b7a112f96dc98d2ad8ce99f8dcffa8b1a71529
 # curl (not duckdb.install_extension()) fetches the three extensions below:
 # DuckDB's own minimal HTTP client is unreliable against
 # extensions.duckdb.org from some networks (a bare connection-read failure

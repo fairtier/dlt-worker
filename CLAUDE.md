@@ -61,6 +61,7 @@ src/dlt_worker/       # Application source
   workspace_db.py     # Local-first run recording into the workspace Postgres database
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
+scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB, PyIceberg and iceberg-maintenance; re-run on any dbt/driver bump
 ```
 
 ## CI/CD

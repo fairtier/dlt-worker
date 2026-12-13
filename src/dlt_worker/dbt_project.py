@@ -65,10 +65,19 @@ def _guard(name: str, expected: str) -> str:
 _NO_COMMUNITY_EXTENSIONS = "SET GLOBAL allow_community_extensions = false"
 
 
+# DuckDB 2.0 trusts a Parquet file's min/max to bound every DOUBLE unless the
+# file counts its NaNs. pyarrow (dlt, PyIceberg) and DuckDB 1.5 write no count
+# and leave NaN out of min/max, so without this `isnan(x)` or `x > 100` skip
+# the NaN rows of such files. DuckFlight sets the same.
+_PARQUET_CAN_HAVE_NAN = "SET GLOBAL parquet_can_have_nan = true"
+
+
 def _run_start_hooks() -> list[str]:
     hooks: list[str] = [
         _NO_COMMUNITY_EXTENSIONS,
         _guard("allow_community_extensions", "false"),
+        _PARQUET_CAN_HAVE_NAN,
+        _guard("parquet_can_have_nan", "true"),
     ]
     size = config.DBT_S3_UPLOADER_MAX_FILESIZE
     if size:

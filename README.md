@@ -146,10 +146,12 @@ The control plane provides pipeline configurations that specify one of these sou
 A pipeline with `write_disposition: merge` fails with `UnsafeMergeError`, before
 it writes any rows, when the merge could bring deleted rows back. That takes two
 things: the table's partitioning was changed (`ALTER TABLE ... SET PARTITIONED
-BY`), and rows were then deleted or updated with DuckDB 1.5.x, which is what the
-SQL editor uses. DuckDB files those deletes where PyIceberg, which does the
-merge, does not look for them. The same happens if the delete files are of a kind
-the worker cannot check.
+BY`), and rows were then deleted or updated with DuckDB 1.5.x: the SQL editor
+before DuckFlight 0.5.0, dbt before this worker's 0.23.0, or an outside DuckDB
+1.5 client. DuckDB 1.5 files those deletes where PyIceberg, which does the merge,
+does not look for them; DuckDB 2.0 files them correctly but doesn't repair
+earlier ones. The same happens if the delete files are of a kind the worker
+cannot check.
 
 Rebuild the table, while nothing else writes to it:
 
@@ -224,11 +226,21 @@ here. Every message goes through the same credential scrubber a failed run does.
 Besides ingestion pipelines, the worker runs [dbt](https://www.getdbt.com/) transformations. The control plane provides transformation configs (git repo, ref, schedule); for each due transformation the worker:
 
 1. Shallow-clones the dbt project -- either a connected repo with its own credentials, or the hosted repo from `TRANSFORM_REPO_URL`
-2. Prepares the clone (never the repo): merges a `lake` catalog pointing at the box's Lakekeeper into `catalogs.yml` (the repo's other catalogs are kept; its own `lake`, if any, is replaced), sets `flags.use_catalogs_v2` and a project-wide `+catalog_name: lake` when the project doesn't, and puts `on-run-start` hooks ahead of the project's own that apply `DBT_S3_UPLOADER_MAX_FILESIZE` and fail the run if a DuckDB bound did not take
+2. Prepares the clone (never the repo): merges a `lake` catalog pointing at the box's Lakekeeper into `catalogs.yml` (the repo's other catalogs are kept; its own `lake`, if any, is replaced), sets `flags.use_catalogs_v2` and a project-wide `+catalog_name: lake` when the project doesn't, and puts `on-run-start` hooks ahead of the project's own that apply `parquet_can_have_nan` and `DBT_S3_UPLOADER_MAX_FILESIZE` and fail the run if a DuckDB bound did not take
 3. Generates `profiles.yml` (DuckDB bounds + the catalog's OAuth2 client) and runs `dbt deps` if the project declares packages, then `dbt build` — the [dbt-oss](https://github.com/dbt-labs/dbt) 2.x binary, as a subprocess whose environment is an allowlist (no worker credential is reachable from a model's `env_var()`), with telemetry off and the DuckDB driver and extensions baked into the image (nothing is fetched at run time)
 4. Reads the per-node outcome from `target/run_results.json` and reports it
 
 **Tables dbt deleted from before DuckDB 1.5.6.** An incremental model with `delete+insert` or `merge` writes Iceberg delete files. The DuckDB 1.5.4 driver in worker images up to 0.20.1 labelled the manifests listing them as `data`, and strict readers refuse the whole table: [iceberg-go](https://github.com/apache/iceberg-go) fails with `manifest file's 'content' metadata indicates "data"`. DuckDB and PyIceberg read it. Newer images label them correctly, but neither a later incremental run nor compaction repairs an existing table; rebuild it by running the model once with `full_refresh: true` in its config, then remove the setting.
+
+**dbt runs on DuckDB 2.0.1** (the ADBC driver, worker 0.23.0 and later; 1.5.6 before). DuckDB 1.5.x filed every position delete under the table's current partition spec, so on a table whose partitioning had changed (`ALTER TABLE ... SET PARTITIONED BY`), PyIceberg, iceberg-go and DuckDB 2.0 missed the deletes of rows in files written under an earlier spec ([duckdb-iceberg#1274](https://github.com/duckdb/duckdb-iceberg/issues/1274)). The rows read as live again, and a later PyIceberg delete or upsert wrote them back for every reader. 2.0.1 files them correctly, and 1.5.6 could not delete at all from a table that went from `(g)` to `(g, h)` (`Duplicate field_id`), which 2.0.1 can. Tables an earlier image deleted from are not repaired: run the model once with `full_refresh: true`, or use DuckFlight's `scripts/detect-partition-evolved-deletes.sql` and `repair-partition-evolved-deletes.sql`. What changes for a project's SQL:
+
+- Any error inside a transaction aborts it, a syntax error included (in 1.5 only conversion errors did). A failing model fails as before.
+- `SET GLOBAL parquet_can_have_nan = true` runs before the project's own hooks, and the run fails if it doesn't take. Without it, 2.0 trusts Parquet min/max to bound every `DOUBLE`, and files written by pyarrow (dlt, PyIceberg) leave NaN out of min/max and don't count it: `where isnan(x)` or `where x > 100` skipped the NaN rows. DuckFlight sets the same.
+- The rest is in DuckDB's [2.0 migration guide](https://duckdb.org/docs/2.0/operations_manual/migration): `~` matches partially, `x -> x + 1` lambdas fail (use `lambda x: x + 1`), integer `//` and `%` by zero fail, and an untyped `NULL` keeps the `NULL` type.
+
+Tables dbt creates stay Iceberg format v2, which the box's other readers need.
+
+[`scripts/dbt-read-check`](./scripts/dbt-read-check/README.md) checks what a worker image's dbt writes against the box's other readers. Run it whenever `DUCKDB_DRIVER_VERSION`, `DBT_VERSION` or a reader's version moves.
 
 Transformations run on a cron schedule, on manual trigger, or chained after a successful pipeline run.
 
