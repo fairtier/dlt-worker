@@ -155,6 +155,7 @@ def job_manifest(name: str, nonce: str) -> dict[str, Any]:
         "DBT_DUCKDB_THREADS": config.DBT_DUCKDB_THREADS,
         "DBT_S3_UPLOADER_MAX_FILESIZE": config.DBT_S3_UPLOADER_MAX_FILESIZE,
         "DBT_STAGE_CREATE_TABLES": "1" if config.DBT_STAGE_CREATE_TABLES else "0",
+        "DBT_ICEBERG_ROW_GROUP_SIZE": config.DBT_ICEBERG_ROW_GROUP_SIZE,
         "PYTHONUNBUFFERED": "1",
     }
     env_list: list[dict[str, Any]] = [{"name": k, "value": v} for k, v in env.items()]

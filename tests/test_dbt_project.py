@@ -18,9 +18,11 @@ def _box(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "DBT_DUCKDB_THREADS", "2")
     monkeypatch.setattr(config, "DBT_S3_UPLOADER_MAX_FILESIZE", "1GB")
     monkeypatch.setattr(config, "DBT_STAGE_CREATE_TABLES", False)
+    monkeypatch.setattr(config, "DBT_ICEBERG_ROW_GROUP_SIZE", "122880")
 
 
 def _project(tmp_path: Path, body: dict) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "dbt_project.yml").write_text(yaml.safe_dump(body, sort_keys=False))
     return tmp_path
 
@@ -192,3 +194,91 @@ def test_stale_run_results_are_removed(tmp_path: Path) -> None:
     (p / "target" / "run_results.json").write_text("{}")
     prepare_project(str(p))
     assert not (p / "target" / "run_results.json").exists()
+
+
+_MACRO = Path("macros") / "_dlt_worker_create_table_as.sql"
+
+
+def test_iceberg_tables_get_small_row_groups(tmp_path: Path) -> None:
+    """DuckDB 2.0 would buffer 128 MB per thread; the macro sets 122880 rows."""
+    p = _project(tmp_path, STARTER)
+    prepare_project(str(p))
+    macro = (p / _MACRO).read_text()
+    assert "macro duckdb__create_table_as(" in macro
+    assert "with ('write.parquet.row-group-size' = '122880')" in macro
+    assert "__ICEBERG_OPTIONS__" not in macro
+    # Both Iceberg write paths, never a temporary or a plain DuckDB table.
+    assert macro.count("_dlt_worker_iceberg_options()") == 5
+    assert "write_strategy == 'direct_create_as_select'" in macro
+
+
+def test_macro_goes_to_the_projects_macro_path(tmp_path: Path) -> None:
+    p = _project(tmp_path, {**STARTER, "macro-paths": ["dbt/macros", "more"]})
+    prepare_project(str(p))
+    assert (p / "dbt" / "macros" / "_dlt_worker_create_table_as.sql").exists()
+
+
+def test_projects_own_create_table_as_wins(tmp_path: Path) -> None:
+    p = _project(tmp_path, STARTER)
+    (p / "macros" / "sub").mkdir(parents=True)
+    (p / "macros" / "sub" / "x.sql").write_text(
+        "{% macro  duckdb__create_table_as(temporary, relation, sql) %}{% endmacro %}"
+    )
+    prepare_project(str(p))
+    assert not (p / _MACRO).exists()
+
+
+def test_empty_row_group_size_leaves_dbts_macro(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "DBT_ICEBERG_ROW_GROUP_SIZE", "")
+    p = _project(tmp_path, STARTER)
+    prepare_project(str(p))
+    assert not (p / _MACRO).exists()
+
+
+@pytest.mark.parametrize("bad", ["0", "1e5", "122880'); drop"])
+def test_row_group_size_must_be_a_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setattr(config, "DBT_ICEBERG_ROW_GROUP_SIZE", bad)
+    p = _project(tmp_path, STARTER)
+    with pytest.raises(ValueError, match="DBT_ICEBERG_ROW_GROUP_SIZE"):
+        prepare_project(str(p))
+
+
+@pytest.mark.parametrize("outside", ["../outside", "abs", None])
+def test_no_macro_outside_the_clone(tmp_path: Path, outside: str | None) -> None:
+    paths = [] if outside is None else [outside]
+    if outside == "abs":
+        paths = [str(tmp_path / "elsewhere")]
+    p = _project(tmp_path / "repo", {**STARTER, "macro-paths": paths})
+    prepare_project(str(p))
+    assert not list(tmp_path.rglob("_dlt_worker_create_table_as.sql"))
+
+
+def test_macro_skips_paths_outside_for_the_next_inside(tmp_path: Path) -> None:
+    (tmp_path / "repo2").mkdir()
+    p = _project(tmp_path / "repo", {**STARTER, "macro-paths": ["../repo2", "m"]})
+    prepare_project(str(p))
+    assert not list((tmp_path / "repo2").iterdir())
+    assert (p / "m" / "_dlt_worker_create_table_as.sql").exists()
+
+
+def test_macro_dir_linked_outside_is_skipped(tmp_path: Path) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    p = _project(tmp_path / "repo", STARTER)
+    (p / "macros").symlink_to(tmp_path / "elsewhere")
+    prepare_project(str(p))
+    assert not list((tmp_path / "elsewhere").iterdir())
+
+
+def test_macro_replaces_a_link_instead_of_writing_through_it(tmp_path: Path) -> None:
+    outside = tmp_path / "victim.sql"
+    outside.write_text("keep")
+    p = _project(tmp_path / "repo", STARTER)
+    (p / "macros").mkdir()
+    (p / "macros" / "_dlt_worker_create_table_as.sql").symlink_to(outside)
+    prepare_project(str(p))
+    assert outside.read_text() == "keep"
+    assert not (p / "macros" / "_dlt_worker_create_table_as.sql").is_symlink()

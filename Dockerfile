@@ -44,6 +44,8 @@ con = duckdb.connect(config={'extension_directory': '/opt/duckdb-extensions'}); 
 # run time — the box has no business reaching extensions.duckdb.org.
 FROM python:3.14-slim AS dbt
 ARG TARGETARCH
+# src/dlt_worker/dbt_macros/create_table_as.sql is this version's
+# duckdb__create_table_as with one change: refresh it when this moves.
 ARG DBT_VERSION=2.0.15
 ARG DBC_VERSION=0.3.1
 # This DuckDB writes the lake's Iceberg tables: after moving it (or dbt), run

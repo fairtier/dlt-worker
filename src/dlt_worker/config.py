@@ -149,6 +149,12 @@ DBT_S3_UPLOADER_MAX_FILESIZE: str = "1GB"
 # The `stage_create_tables` option of the lake catalog: a CTAS in place
 # instead of dbt's default empty CREATE followed by INSERT.
 DBT_STAGE_CREATE_TABLES: bool = False
+# Rows per Parquet row group in the Iceberg tables dbt creates, as the table
+# property write.parquet.row-group-size (dbt_project.py). DuckDB 2.0 otherwise
+# holds a 128 MB row group per thread and per concurrent model in memory, which
+# the run's DuckDB memory limit can't hold. 122880 is DuckDB's own row group,
+# what DuckDB 1.5 wrote. Empty: dbt's own macro, DuckDB 2.0's 128 MB.
+DBT_ICEBERG_ROW_GROUP_SIZE: str = "122880"
 # Directory whose .duckdb/extensions holds the extensions baked for the
 # dbt binary's DuckDB (see the Dockerfile's dbt stage). A run's HOME links
 # to it, because that is where DuckDB looks when the profile LOADs them.
@@ -247,6 +253,7 @@ def load_dbt() -> None:
     global OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_TOKEN_URL
     global DBT_DUCKDB_MEMORY_LIMIT, DBT_DUCKDB_TEMP_DIR, DBT_DUCKDB_MAX_TEMP_SIZE
     global DBT_DUCKDB_THREADS, DBT_S3_UPLOADER_MAX_FILESIZE, DBT_STAGE_CREATE_TABLES
+    global DBT_ICEBERG_ROW_GROUP_SIZE
     global DBT_DUCKDB_HOME, DBT_CATALOG_TOKEN_FILE
 
     LAKEKEEPER_URL = _require("LAKEKEEPER_URL")
@@ -263,6 +270,7 @@ def load_dbt() -> None:
     DBT_STAGE_CREATE_TABLES = os.environ.get(
         "DBT_STAGE_CREATE_TABLES", "0"
     ).lower() in ("1", "true", "yes")
+    DBT_ICEBERG_ROW_GROUP_SIZE = os.environ.get("DBT_ICEBERG_ROW_GROUP_SIZE", "122880")
     DBT_DUCKDB_HOME = os.environ.get("DBT_DUCKDB_HOME", "/opt/dbt-duckdb")
     DBT_CATALOG_TOKEN_FILE = os.environ.get("DBT_CATALOG_TOKEN_FILE", "")
 

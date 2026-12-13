@@ -1,0 +1,7 @@
+name: memory_check
+version: "1.0.0"
+profile: memory_check
+models:
+  memory_check:
+    +schema: staging
+    +materialized: table
