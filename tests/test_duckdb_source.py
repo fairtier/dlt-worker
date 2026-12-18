@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+import duckdb
 import pytest
 
 from dlt_worker import config
@@ -67,6 +68,80 @@ class TestRenderAttach:
 
     def test_extra_params_ignored(self) -> None:
         assert render_attach("p", "host={host}", {"host": "h", "junk": "x"}) == "host=h"
+
+
+class TestLocalPathParameters:
+    """A parameter an extension opens as a file is read natively, before
+    lock_down, so a path to the worker's own files is refused up front."""
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("key_file", "/proc/self/environ"),
+            ("KEY_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
+            ("krb5_keytabfile", "~/.ssh/id_rsa"),
+            ("ssl_key", "./secrets/key.pem"),
+            ("ssl_ca", "../../proc/self/environ"),
+            ("key_file", "data/../../../proc/self/environ"),
+            ("key_file", "file:///proc/self/environ"),
+            # An unknown parameter is covered too, not only known file names.
+            ("some_future_option", "/etc/passwd"),
+        ],
+    )
+    def test_secret_parameter_naming_a_local_file_is_refused(
+        self, key: str, value: str
+    ) -> None:
+        with pytest.raises(ValueError, match="names a file on the worker") as exc:
+            _secret_sql("p", "gdrive", {key: value})
+        assert value not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("ssl_ca", "/etc/ssl/certs/ca-certificates.crt"),
+            ("password", "/starts-with-a-slash"),
+            ("secret", "/abc+def/ghi=="),
+            ("refresh_token", "1//0g-token/with/slashes"),
+            ("endpoint", "storage.example.com"),
+            ("scope", "s3://bucket/prefix/"),
+            ("key_file", "https://example.com/key.json"),
+            ("region", "auto"),
+        ],
+    )
+    def test_other_values_pass(self, key: str, value: str) -> None:
+        assert "CREATE OR REPLACE SECRET" in _secret_sql("p", "s3", {key: value})
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "host={host} user=u password={pw} ssl_key=/proc/self/environ",
+            "host={host} ssl_ca='/etc/passwd' password={pw}",
+            "Server={host},1433;Database=d;Krb5_ConfigFile=/proc/self/environ",
+            "Server={host};User Id=u;Password={pw};Some Option = ~/x",
+        ],
+    )
+    def test_attach_parameter_naming_a_local_file_is_refused(
+        self, template: str
+    ) -> None:
+        with pytest.raises(ValueError, match="names a file on the worker"):
+            render_attach("p", template, {"host": "h", "pw": "/pw;x"})
+
+    def test_attach_with_slashes_in_credentials_passes(self) -> None:
+        out = render_attach(
+            "p",
+            "Server={host},1433;User Id={user};Password={pw};Encrypt=true",
+            {"host": "db.example.com", "user": "/u", "pw": "/p/w"},
+        )
+        assert "Password=/p/w" in out
+
+    def test_refused_before_the_secret_is_created(self) -> None:
+        cfg = _make_config(
+            source_credentials={
+                "secret": {"type": "s3", "key_file": "/proc/self/environ"}
+            }
+        )
+        with pytest.raises(ValueError, match="names a file on the worker"):
+            build_duckdb_source(cfg)
 
 
 class TestSecretSql:
@@ -594,6 +669,44 @@ class TestReadQuery:
 
 
 class TestConnect:
+    @pytest.mark.parametrize(
+        ("limit", "most"),
+        [("64MB", 1), ("128MB", 1), ("256MB", 3), ("512MB", 7), ("2GiB", 32)],
+    )
+    def test_threads_follow_the_memory_limit(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        limit: str,
+        most: int,
+    ) -> None:
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", limit)
+        cores = (
+            duckdb.connect()
+            .execute("SELECT current_setting('threads')")
+            .fetchall()[0][0]
+        )
+        con = _connect("threads")
+        threads = con.execute("SELECT current_setting('threads')").fetchall()[0][0]
+        con.close()
+        assert threads == min(most, cores)
+
+    def test_a_tight_limit_spills_instead_of_running_out(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # With one thread per core this sort fails with Out of Memory at
+        # 64MB on any machine with more than a few cores.
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", "64MB")
+        con = _connect("spill")
+        rows = con.execute(
+            "SELECT count(*) FROM (SELECT i, md5(i::VARCHAR) AS h, "
+            "repeat('x', 50) AS p FROM range(4000000) t(i) ORDER BY h)"
+        ).fetchall()
+        con.close()
+        assert rows == [(4000000,)]
+
     def test_memory_and_spill_bounds_applied(self, tmp_path: Any) -> None:
         cfg = _make_config()
         old_tmp = config.PIPELINE_DUCKDB_TEMP_DIR
@@ -621,8 +734,6 @@ class TestLockDown:
         monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
         monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", "64MB")
         c = _connect("lock")
-        # Few threads, so 64MB is enough to run the spilling sort at all.
-        c.execute("SET threads = 2")
         load_extensions("p", c, ["json"])
         lock_down(c)
         yield c

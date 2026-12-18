@@ -613,6 +613,74 @@ def source_extensions(pipeline_name: str, src_cfg: dict[str, Any]) -> list[str]:
     return ordered
 
 
+# Secret and connection-string parameters can name a file the extension
+# opens itself, natively and before lock_down: gdrive's KEY_FILE, mssql's
+# krb5_configfile / krb5_keytabfile, mysql's ssl_ca / ssl_key, and whatever a
+# later extension adds. Rather than list those names, a local path is refused
+# as the value of any parameter except the ones that only ever hold an opaque
+# credential, where a leading "/" is just a character of a password.
+_OPAQUE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "client_secret",
+        "token",
+        "session_token",
+        "refresh_token",
+        "access_token",
+        "key_id",
+        "client_id",
+        "user",
+        "username",
+        "uid",
+        "user_id",
+    }
+)
+# Local files such a parameter may still name: the system CA bundles, for
+# TLS to a source with a public certificate. Nothing else a pipeline could
+# point at on a worker is its own: the image is read-only and every other
+# file is the worker's.
+_ALLOWED_LOCAL_FILES = frozenset(_CA_BUNDLES)
+# key=value pairs in a mysql (space-separated) or mssql (;-separated)
+# connection string.
+_CONN_PAIR_RE = re.compile(
+    r"""([A-Za-z][A-Za-z0-9_ ]*?)\s*=\s*('[^']*'|"[^"]*"|[^;\s]*)"""
+)
+
+
+def _local_path(value: str) -> bool:
+    """True for a value the extension would open on the worker's disk."""
+    v = value.strip().strip("'\"")
+    if not v:
+        return False
+    if v.lower().startswith("file:"):
+        return True
+    if "://" in v:
+        return False
+    # Absolute, home-relative, or walking up out of the working directory
+    # (/app, read-only, where a plain relative name finds nothing).
+    return v.startswith(("/", "~", ".")) or ".." in v.replace("\\", "/").split("/")
+
+
+def _refuse_local_paths(
+    pipeline_name: str, where: str, pairs: list[tuple[str, str]]
+) -> None:
+    for key, value in pairs:
+        name = key.strip().lower().replace(" ", "_")
+        if name in _OPAQUE_KEYS or not _local_path(value):
+            continue
+        if value.strip().strip("'\"") in _ALLOWED_LOCAL_FILES:
+            continue
+        # The key only: the value may be a credential.
+        raise ValueError(
+            f"Pipeline {pipeline_name!r}: {where} {key.strip()!r} names a file on "
+            "the worker. Only the system CA bundle can be named here; give the "
+            "content itself (or a URL) instead. Nothing was run."
+        )
+
+
 def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> str:
     """Fill {placeholder}s in the attach template from attach_params.
 
@@ -627,7 +695,13 @@ def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> 
             f"Pipeline {pipeline_name!r}: source_credentials attach_params "
             f"missing required {', '.join(repr(m) for m in missing)}"
         )
-    return _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), template)
+    rendered = _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), template)
+    _refuse_local_paths(
+        pipeline_name,
+        "attach parameter",
+        [(m.group(1), m.group(2)) for m in _CONN_PAIR_RE.finditer(rendered)],
+    )
+    return rendered
 
 
 def _secret_sql(pipeline_name: str, extension: str, secret: dict[str, Any]) -> str:
@@ -644,6 +718,11 @@ def _secret_sql(pipeline_name: str, extension: str, secret: dict[str, Any]) -> s
         if not _IDENT_RE.match(str(key).lower()):
             raise ValueError(f"Pipeline {pipeline_name!r}: invalid secret key {key!r}")
         pairs.append(f"{key} '{_sql_string(str(value))}'")
+    _refuse_local_paths(
+        pipeline_name,
+        "secret parameter",
+        [(str(k), str(v)) for k, v in secret.items() if k != "type"],
+    )
     clauses = ", ".join([f"TYPE {secret_type}"] + pairs)
     return f"CREATE OR REPLACE SECRET pipeline_secret ({clauses})"
 
@@ -695,7 +774,38 @@ def _connect(pipeline_id: str) -> Any:
             "SET max_temp_directory_size = "
             f"'{_sql_string(config.PIPELINE_DUCKDB_MAX_TEMP_SIZE)}'"
         )
+    con.execute(f"SET threads = {_threads_for(con)}")
     return con
+
+
+# Memory a DuckDB thread needs for a spilling operator to spill rather than
+# fail: each thread pins its own buffers, so a tight memory_limit with one
+# thread per core runs out before anything is written to disk. Measured on
+# duckdb 2.0.1 with an ORDER BY over 4M rows: 64MB fails from 4 threads,
+# 128MB from 8, i.e. at about 32MiB a thread; twice that leaves room for
+# wider rows and a second operator.
+_BYTES_PER_THREAD = 64 * 1024 * 1024
+_SIZE_UNITS = {
+    "bytes": 1,
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+    "PiB": 1024**5,
+}
+
+
+def _threads_for(con: Any) -> int:
+    """Threads for the memory limit in force: one per _BYTES_PER_THREAD, at
+    least one, at most what DuckDB found (its default is one per core the
+    process may use)."""
+    limit = str(con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0])
+    cores = int(con.execute("SELECT current_setting('threads')").fetchall()[0][0])
+    match = re.fullmatch(r"([0-9.]+)\s*([A-Za-z]+)", limit.strip())
+    if not match or match.group(2) not in _SIZE_UNITS:
+        return cores
+    limit_bytes = float(match.group(1)) * _SIZE_UNITS[match.group(2)]
+    return max(1, min(cores, int(limit_bytes // _BYTES_PER_THREAD)))
 
 
 def load_extensions(label: str, con: Any, extensions: list[str]) -> None:
