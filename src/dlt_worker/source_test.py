@@ -106,21 +106,24 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
     if not tables:
         raise ValueError("source_config has no tables to read")
 
+    # Rendered and checked before anything opens, as in build_duckdb_source.
+    secret = creds.get("secret")
+    secret_sql = _secret_sql(_LABEL, extensions[0], secret) if secret else None
+    attach_template = cfg.get("attach")
+    rendered = (
+        render_attach(_LABEL, str(attach_template), creds.get("attach_params") or {})
+        if attach_template
+        else None
+    )
+
     # A probe gets its own spill directory, keyed by the test id, so it can
     # never share (or wipe) a real pipeline's.
     con = _connect(f"source-test-{test.id}")
     try:
         load_extensions(_LABEL, con, extensions)
-
-        secret = creds.get("secret")
-        if secret:
-            con.execute(_secret_sql(_LABEL, extensions[0], secret))
-
-        attach_template = cfg.get("attach")
-        if attach_template:
-            rendered = render_attach(
-                _LABEL, str(attach_template), creds.get("attach_params") or {}
-            )
+        if secret_sql:
+            con.execute(secret_sql)
+        if rendered is not None:
             con.execute(
                 f"ATTACH '{_sql_string(rendered)}' "
                 f"AS src (TYPE {extensions[0]}, READ_ONLY)"

@@ -72,7 +72,7 @@ class TestRenderAttach:
 
 class TestLocalPathParameters:
     """A parameter an extension opens as a file is read natively, before
-    lock_down, so a path to the worker's own files is refused up front."""
+    lock_down, so it is refused before anything connects."""
 
     @pytest.mark.parametrize(
         ("key", "value"),
@@ -84,14 +84,17 @@ class TestLocalPathParameters:
             ("ssl_ca", "../../proc/self/environ"),
             ("key_file", "data/../../../proc/self/environ"),
             ("key_file", "file:///proc/self/environ"),
+            ("key_file", "FILE:/proc/self/environ"),
+            ("key_file", "/dir://../../proc/self/environ"),
             # An unknown parameter is covered too, not only known file names.
             ("some_future_option", "/etc/passwd"),
+            # Kerberos reads its own files whatever the value.
+            ("authenticator", "krb5"),
+            ("krb5_credcachefile", "DIR:/tmp"),
         ],
     )
-    def test_secret_parameter_naming_a_local_file_is_refused(
-        self, key: str, value: str
-    ) -> None:
-        with pytest.raises(ValueError, match="names a file on the worker") as exc:
+    def test_secret_parameter_is_refused(self, key: str, value: str) -> None:
+        with pytest.raises(ValueError, match="on the worker") as exc:
             _secret_sql("p", "gdrive", {key: value})
         assert value not in str(exc.value)
 
@@ -101,10 +104,13 @@ class TestLocalPathParameters:
             ("ssl_ca", "/etc/ssl/certs/ca-certificates.crt"),
             ("password", "/starts-with-a-slash"),
             ("secret", "/abc+def/ghi=="),
+            ("http_proxy_password", "/pw"),
+            ("bearer_token", "/base64+value=="),
             ("refresh_token", "1//0g-token/with/slashes"),
             ("endpoint", "storage.example.com"),
             ("scope", "s3://bucket/prefix/"),
             ("key_file", "https://example.com/key.json"),
+            ("schema_filter", ".*"),
             ("region", "auto"),
         ],
     )
@@ -118,30 +124,61 @@ class TestLocalPathParameters:
             "host={host} ssl_ca='/etc/passwd' password={pw}",
             "Server={host},1433;Database=d;Krb5_ConfigFile=/proc/self/environ",
             "Server={host};User Id=u;Password={pw};Some Option = ~/x",
+            # Review findings against the first version: mssql {...} quoting,
+            # the mssql:// form with & and percent-encoding, quote tricks the
+            # extensions don't share, and mysql quoted keys.
+            "Server={host},1433;Database=d;authenticator=krb5;Krb5_ConfigFile={/tmp/x}",
+            "mssql://{host}:1433/d?authenticator=krb5&krb5_configfile=/tmp/x",
+            "mssql://{host}:1433/d?a=b&krb5%5Fconfigfile=%2Ftmp%2Fx",
+            "host={host} password='x ssl_key=/tmp/x db='",
+            'Server={host};User Id="x;krb5_keytabfile=/tmp/x;y="',
+            'host={host} "ssl_key"=/tmp/x',
+            'host={host} "ssl_ca"=/tmp/x',
+            "host={host} ssl_ca=/etc/ssl/certs/ca-certificates.crt ssl_ca=/tmp/x",
+            "host={host} socket=/var/run/x.sock",
+            "Server={host};Trusted_Connection=yes",
+            "Server={host};Integrated Security=SSPI",
         ],
     )
-    def test_attach_parameter_naming_a_local_file_is_refused(
-        self, template: str
-    ) -> None:
-        with pytest.raises(ValueError, match="names a file on the worker"):
-            render_attach("p", template, {"host": "h", "pw": "/pw;x"})
+    def test_attach_string_is_refused(self, template: str) -> None:
+        with pytest.raises(ValueError, match="on the worker"):
+            render_attach("p", template, {"host": "h", "pw": "pw"})
 
-    def test_attach_with_slashes_in_credentials_passes(self) -> None:
-        out = render_attach(
-            "p",
+    @pytest.mark.parametrize(
+        "template",
+        [
             "Server={host},1433;User Id={user};Password={pw};Encrypt=true",
-            {"host": "db.example.com", "user": "/u", "pw": "/p/w"},
-        )
-        assert "Password=/p/w" in out
+            "host={host} user={user} password={pw} ssl_mode=REQUIRED",
+            "host={host} user={user} ssl_ca=/etc/ssl/certs/ca-certificates.crt",
+            'host={host} ssl_ca="/etc/ssl/certs/ca-certificates.crt" db=d',
+            "Server={host};Database=d;TableFilter=.*_fact",
+        ],
+    )
+    def test_attach_strings_that_pass(self, template: str) -> None:
+        render_attach("p", template, {"host": "h", "user": "/u", "pw": "/p/w"})
 
-    def test_refused_before_the_secret_is_created(self) -> None:
-        cfg = _make_config(
-            source_credentials={
-                "secret": {"type": "s3", "key_file": "/proc/self/environ"}
+    def test_refused_before_anything_connects(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dlt_worker.duckdb_source as ds
+
+        def no_connect(_: str) -> None:
+            raise AssertionError("connected before the parameters were checked")
+
+        monkeypatch.setattr(ds, "_connect", no_connect)
+        for creds in (
+            {"secret": {"type": "s3", "key_file": "/proc/self/environ"}},
+            {"attach_params": {"p": "/proc/self/environ"}},
+        ):
+            source = {
+                "extension": "json",
+                "tables": [{"name": "t", "query": "SELECT 1 AS id"}],
             }
-        )
-        with pytest.raises(ValueError, match="names a file on the worker"):
-            build_duckdb_source(cfg)
+            if "attach_params" in creds:
+                source["attach"] = "host=h ssl_key={p}"
+            cfg = _make_config(source_config=source, source_credentials=creds)
+            with pytest.raises(ValueError, match="on the worker"):
+                build_duckdb_source(cfg)
 
 
 class TestSecretSql:
@@ -669,6 +706,19 @@ class TestReadQuery:
 
 
 class TestConnect:
+    @pytest.mark.parametrize(
+        ("limit", "threads"),
+        [("64MB", 1), ("128MB", 1), ("256MB", 3), ("512MB", 7), ("2GiB", 32)],
+    )
+    def test_thread_count_for_a_limit(self, limit: str, threads: int) -> None:
+        from dlt_worker.duckdb_source import _threads_for
+
+        con = duckdb.connect()
+        con.execute(f"SET memory_limit = '{limit}'")
+        con.execute("SET threads = 64")  # as on a 64-core machine
+        assert _threads_for(con) == threads
+        con.close()
+
     @pytest.mark.parametrize(
         ("limit", "most"),
         [("64MB", 1), ("128MB", 1), ("256MB", 3), ("512MB", 7), ("2GiB", 32)],
