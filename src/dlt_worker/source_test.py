@@ -84,9 +84,8 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
     """Open a duckdb source: LOAD, SECRET, ATTACH, then one row per table.
 
     The same steps build_duckdb_source takes, in the same order (locking
-    the connection down last), so a
-    test that passes and a run that fails would be a real bug rather than
-    two different code paths disagreeing.
+    the connection down last), so a test that passes and a run that fails
+    would be a real bug rather than two different code paths disagreeing.
     """
     from dlt_worker.duckdb_source import (
         _connect,

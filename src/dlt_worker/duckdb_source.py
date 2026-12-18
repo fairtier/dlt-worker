@@ -119,6 +119,12 @@ _REMOTE_PREFIXES = (
     "hf://",
     "gdrive://",
 )
+_ENV_CREDENTIAL_SETTINGS = (
+    "s3_access_key_id",
+    "s3_secret_access_key",
+    "s3_session_token",
+    "s3_region",
+)
 _CA_BUNDLES = (
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -709,6 +715,20 @@ def lock_down(con: Any) -> None:
     remote paths, never the worker's own files or environment
     (/proc/self/environ).
     """
+    # httpfs copies the worker's own AWS_* environment (its lakehouse
+    # storage keys) into these settings when it loads. A query could read
+    # them with current_setting(), and httpfs signs any S3, R2 or GCS request
+    # whose secret names no key with them, with no secret at all as well.
+    # Cleared, an object-store read carries only the keys its own secret
+    # names; after lock_configuration they stay cleared. (They are not in
+    # duckdb_settings(), hence the extension check.)
+    httpfs_loaded = con.execute(
+        "SELECT count(*) FROM duckdb_extensions() "
+        "WHERE extension_name = 'httpfs' AND loaded"
+    ).fetchall()[0][0]
+    if httpfs_loaded:
+        for name in _ENV_CREDENTIAL_SETTINGS:
+            con.execute(f"SET {name} = ''")
     spill = con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0]
     con.execute("SET allowed_directories = ?", [[spill, *_REMOTE_PREFIXES]])
     con.execute(

@@ -661,6 +661,36 @@ class TestLockDown:
         with pytest.raises(Exception):  # noqa: B017 - any refusal will do
             con.execute("LOAD spatial")
 
+    def test_the_workers_storage_keys_are_not_in_reach(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # httpfs copies AWS_* into its settings on LOAD; current_setting()
+        # would hand them to a query, and S3 requests would be signed with
+        # them. Only meaningful where httpfs is installed (the image, a dev
+        # machine that has it); CI's bare wheel has no httpfs to load.
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "worker-key-id")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "worker-secret")
+        monkeypatch.setenv("AWS_SESSION_TOKEN", "worker-token")
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        c = _connect("keys")
+        load_extensions("p", c, ["json"])
+        loaded = c.execute(
+            "SELECT count(*) FROM duckdb_extensions() "
+            "WHERE extension_name = 'httpfs' AND loaded"
+        ).fetchall()[0][0]
+        if not loaded:
+            c.close()
+            pytest.skip("httpfs is not installed here")
+        lock_down(c)
+        for name in (
+            "s3_access_key_id",
+            "s3_secret_access_key",
+            "s3_session_token",
+            "s3_region",
+        ):
+            assert c.execute(f"SELECT current_setting('{name}')").fetchall() == [("",)]
+        c.close()
+
     def test_secrets_stay_in_the_run_directory(self, con: Any) -> None:
         secret_dir = con.execute(
             "SELECT current_setting('secret_directory')"
