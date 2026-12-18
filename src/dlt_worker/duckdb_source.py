@@ -251,19 +251,14 @@ def _stream_batches(
     latter materialises the WHOLE result before the first batch (on 2.0.1,
     20M synthetic rows, a 512MB memory_limit, this function's own cursor
     and bound parameters: 1,709 MB peak RSS against 173 MB through the
-    relation), while a relation's reader streams. On 1.5.x it is the
-    other way round, which is why pyproject pins duckdb to 2.x together with
-    this. test_duckdb_source.TestStreaming fails if batches stop arriving
+    relation), while a relation's reader streams. On 1.5.x the relation
+    path is the one that doesn't stream (16.5 GB on 1.5.6 in the same
+    probe), which is why pyproject pins duckdb to 2.x together with this. test_duckdb_source.TestStreaming fails if batches stop arriving
     before the source is drained.
     """
     cur = con.cursor()
     try:
-        rel = cur.sql(query, params=params or None)
-        if rel is None:
-            # sql() runs a non-reading statement eagerly and returns nothing
-            # to stream; a table query must be a SELECT.
-            raise ValueError("table query returned no result set (not a SELECT?)")
-        reader = rel.to_arrow_reader(batch_rows)
+        reader = cur.sql(query, params=params or None).to_arrow_reader(batch_rows)
         while True:
             try:
                 batch = reader.read_next_batch()

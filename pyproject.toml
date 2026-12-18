@@ -16,7 +16,7 @@ dependencies = [
     "requests>=2.32",
     "croniter>=6.0",
     # 2.x only: _stream_batches streams through a relation (con.sql()), which
-    # on 1.5 is the path that materialises the whole result. 2.0.1: the
+    # on 1.5 is the path that doesn't stream. 2.0.1: the
     # DuckDB that DuckFlight and the dbt driver already run.
     "duckdb>=2.0.1,<3",
     "pyyaml>=6",

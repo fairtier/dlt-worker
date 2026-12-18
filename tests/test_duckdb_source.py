@@ -335,8 +335,8 @@ class TestStreaming:
     """Batches must leave DuckDB while the source is still being read.
 
     DuckDB 2.0 regressed the execute()+to_arrow_reader() path into
-    materialising the whole result before the first batch (4.4 GB vs
-    143 MB on 20M rows); peak RSS is what that costs on a box, but RSS is a
+    materialising the whole result before the first batch (4.4 GB on
+    2.0.0 against 143 MB on 1.5.6, 20M rows); peak RSS is what that costs on a box, but RSS is a
     noisy CI signal. What streaming *means* is observable exactly instead:
     when the first batch reaches the consumer, DuckDB has pulled only a
     read-ahead's worth of the source, not all of it. Materialising pulls
