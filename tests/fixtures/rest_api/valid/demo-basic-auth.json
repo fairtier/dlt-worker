@@ -1,0 +1,28 @@
+{
+  "description": "Demo 'Basic Auth test': httpbin's public basic-auth check, replace.",
+  "write_disposition": "replace",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://httpbin.io",
+      "auth": {
+        "type": "http_basic",
+        "username": "user",
+        "password": {
+          "$secret": "password"
+        }
+      },
+      "paginator": {
+        "type": "single_page"
+      }
+    },
+    "resources": [
+      {
+        "name": "authcheck",
+        "endpoint": {
+          "path": "/basic-auth/user/passwd"
+        }
+      }
+    ]
+  }
+}

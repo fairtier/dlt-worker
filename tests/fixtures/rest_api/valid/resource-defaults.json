@@ -1,0 +1,33 @@
+{
+  "description": "resource_defaults carries the primary key and the endpoint settings; a merge pipeline.",
+  "write_disposition": "merge",
+  "merge_strategy": "insert-only",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com",
+      "paginator": {
+        "type": "page_number",
+        "base_page": 1,
+        "total_path": "meta.pages"
+      }
+    },
+    "resource_defaults": {
+      "primary_key": "id",
+      "endpoint": {
+        "params": {
+          "per_page": 100
+        },
+        "data_selector": "items"
+      }
+    },
+    "resources": [
+      "issues",
+      {
+        "name": "users",
+        "endpoint": {
+          "path": "users"
+        }
+      }
+    ]
+  }
+}

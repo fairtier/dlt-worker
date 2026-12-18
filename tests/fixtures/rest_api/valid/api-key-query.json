@@ -1,0 +1,21 @@
+{
+  "description": "api_key sent as a query parameter.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com",
+      "auth": {
+        "type": "api_key",
+        "name": "api_key",
+        "location": "query",
+        "api_key": {
+          "$secret": "api_key"
+        }
+      }
+    },
+    "resources": [
+      "posts"
+    ]
+  }
+}

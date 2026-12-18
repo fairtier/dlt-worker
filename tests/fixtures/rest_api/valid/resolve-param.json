@@ -1,0 +1,39 @@
+{
+  "description": "A child resource bound to its parent by a resolve param; the parent merges.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com"
+    },
+    "resources": [
+      {
+        "name": "orders",
+        "primary_key": "id",
+        "write_disposition": {
+          "disposition": "merge",
+          "strategy": "upsert"
+        },
+        "endpoint": {
+          "path": "orders"
+        }
+      },
+      {
+        "name": "order_items",
+        "endpoint": {
+          "path": "orders/{order_id}/items",
+          "params": {
+            "order_id": {
+              "type": "resolve",
+              "resource": "orders",
+              "field": "id"
+            }
+          }
+        },
+        "include_from_parent": [
+          "id"
+        ]
+      }
+    ]
+  }
+}

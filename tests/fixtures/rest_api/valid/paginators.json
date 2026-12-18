@@ -1,0 +1,86 @@
+{
+  "description": "Every paginator type the format takes, one per resource.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com"
+    },
+    "resources": [
+      {
+        "name": "a",
+        "endpoint": {
+          "path": "a",
+          "paginator": {
+            "type": "json_link",
+            "next_url_path": "paging.next"
+          }
+        }
+      },
+      {
+        "name": "b",
+        "endpoint": {
+          "path": "b",
+          "paginator": {
+            "type": "header_link"
+          }
+        }
+      },
+      {
+        "name": "c",
+        "endpoint": {
+          "path": "c",
+          "paginator": {
+            "type": "header_cursor",
+            "cursor_key": "X-Next",
+            "cursor_param": "cursor"
+          }
+        }
+      },
+      {
+        "name": "d",
+        "endpoint": {
+          "path": "d",
+          "paginator": {
+            "type": "offset",
+            "limit": 100,
+            "offset_param": "offset",
+            "limit_param": "limit",
+            "total_path": "total"
+          }
+        }
+      },
+      {
+        "name": "e",
+        "endpoint": {
+          "path": "e",
+          "paginator": {
+            "type": "page_number",
+            "base_page": 1,
+            "page_param": "page",
+            "stop_after_empty_page": true
+          }
+        }
+      },
+      {
+        "name": "f",
+        "endpoint": {
+          "path": "f",
+          "paginator": {
+            "type": "cursor",
+            "cursor_path": "next",
+            "cursor_param": "after",
+            "has_more_path": "has_more"
+          }
+        }
+      },
+      {
+        "name": "g",
+        "endpoint": {
+          "path": "g",
+          "paginator": "auto"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "description": "A resolve param naming a resource that does not exist.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com/v1/",
+      "auth": {
+        "type": "api_key",
+        "name": "X-API-Key",
+        "location": "header",
+        "api_key": {
+          "$secret": "api_key"
+        }
+      },
+      "paginator": {
+        "type": "cursor",
+        "cursor_path": "data[-1].id",
+        "cursor_param": "starting_after"
+      }
+    },
+    "resources": [
+      {
+        "name": "orders",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "orders",
+          "data_selector": "data"
+        }
+      },
+      {
+        "name": "order_items",
+        "write_disposition": "append",
+        "endpoint": {
+          "path": "orders/{oid}/items",
+          "params": {
+            "oid": {
+              "type": "resolve",
+              "resource": "order",
+              "field": "id"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expect_field": "resources[1].endpoint.params.oid.resource"
+}

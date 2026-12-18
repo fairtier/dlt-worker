@@ -1,0 +1,15 @@
+{
+  "description": "Resources as bare strings (name = path), paginator as a bare type.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com",
+      "paginator": "single_page"
+    },
+    "resources": [
+      "posts",
+      "users"
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "description": "Demo 'test': jsonplaceholder posts and users, append.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://jsonplaceholder.typicode.com",
+      "paginator": {
+        "type": "single_page"
+      }
+    },
+    "resources": [
+      {
+        "name": "posts",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "posts"
+        }
+      },
+      {
+        "name": "users",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "users"
+        }
+      }
+    ]
+  }
+}
