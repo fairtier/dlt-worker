@@ -18,6 +18,8 @@ from dlt_worker.duckdb_source import (
     _connect,
     _secret_sql,
     build_duckdb_source,
+    load_extensions,
+    lock_down,
     read_query,
     render_attach,
     source_extensions,
@@ -173,14 +175,22 @@ class TestBuildValidation:
         )
         assert len(build_duckdb_source(cfg)) == 1
 
-    def test_unsupported_extension_warns_not_fails(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        assert "json" not in SUPPORTED_DUCKDB_EXTENSIONS
-        cfg = _make_config()
-        with caplog.at_level("WARNING"):
+    def test_extension_outside_the_baked_set_is_refused(self) -> None:
+        assert "spatial" not in SUPPORTED_DUCKDB_EXTENSIONS
+        cfg = _make_config(
+            source_config={
+                "extension": "spatial",
+                "tables": [{"name": "t", "query": "SELECT 1 AS id"}],
+            }
+        )
+        with pytest.raises(ValueError, match="'spatial' is not one this worker"):
             build_duckdb_source(cfg)
-        assert any("not in the baked set" in r.message for r in caplog.records)
+
+    def test_statically_linked_extensions_are_allowed(self) -> None:
+        # json is in the wheel itself, not in the baked set: nothing to
+        # install, nothing to refuse.
+        assert "json" not in SUPPORTED_DUCKDB_EXTENSIONS
+        assert len(build_duckdb_source(_make_config())) == 1
 
 
 class TestExtraction:
@@ -600,6 +610,124 @@ class TestConnect:
             con.close()
         finally:
             config.PIPELINE_DUCKDB_TEMP_DIR = old_tmp
+
+
+class TestLockDown:
+    """After setup a query reaches the source and remote paths, nothing local
+    but its own spill, and cannot change any of that back."""
+
+    @pytest.fixture
+    def con(self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", "64MB")
+        c = _connect("lock")
+        # Few threads, so 64MB is enough to run the spilling sort at all.
+        c.execute("SET threads = 2")
+        load_extensions("p", c, ["json"])
+        lock_down(c)
+        yield c
+        c.close()
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "SELECT content FROM read_text('/proc/self/environ')",
+            "SELECT * FROM read_csv('/etc/passwd')",
+            "SELECT * FROM read_blob('/etc/hostname')",
+            "SELECT * FROM glob('/*')",
+            "SELECT * FROM read_json_auto('/proc/self/status')",
+        ],
+    )
+    def test_local_files_are_out_of_reach(self, con: Any, query: str) -> None:
+        with pytest.raises(Exception, match=r"(?i)permission|disabled|access"):
+            con.execute(query).fetchall()
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "SET enable_external_access = true",
+            "SET allowed_directories = ['/']",
+            "SET autoload_known_extensions = true",
+            "SET autoinstall_known_extensions = true",
+            "SET lock_configuration = false",
+            "RESET lock_configuration",
+        ],
+    )
+    def test_a_query_cannot_undo_it(self, con: Any, statement: str) -> None:
+        with pytest.raises(Exception, match=r"(?i)lock|external access"):
+            con.execute(statement)
+
+    def test_loading_another_extension_is_refused(self, con: Any) -> None:
+        with pytest.raises(Exception):  # noqa: B017 - any refusal will do
+            con.execute("LOAD spatial")
+
+    def test_the_workers_storage_keys_are_not_in_reach(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # httpfs copies AWS_* into its settings on LOAD; current_setting()
+        # would hand them to a query, and S3 requests would be signed with
+        # them. Only meaningful where httpfs is installed (the image, a dev
+        # machine that has it); CI's bare wheel has no httpfs to load.
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "worker-key-id")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "worker-secret")
+        monkeypatch.setenv("AWS_SESSION_TOKEN", "worker-token")
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        c = _connect("keys")
+        load_extensions("p", c, ["json"])
+        loaded = c.execute(
+            "SELECT count(*) FROM duckdb_extensions() "
+            "WHERE extension_name = 'httpfs' AND loaded"
+        ).fetchall()[0][0]
+        if not loaded:
+            c.close()
+            pytest.skip("httpfs is not installed here")
+        lock_down(c)
+        # Through a cursor, as _stream_batches reads: a session-level SET
+        # would leave the global keys there.
+        cur = c.cursor()
+        for name in (
+            "s3_access_key_id",
+            "s3_secret_access_key",
+            "s3_session_token",
+            "s3_region",
+        ):
+            got = cur.execute(f"SELECT current_setting('{name}')").fetchall()
+            assert got == [("",)], name
+        c.close()
+
+    def test_secrets_stay_in_the_run_directory(self, con: Any) -> None:
+        secret_dir = con.execute(
+            "SELECT current_setting('secret_directory')"
+        ).fetchall()[0][0]
+        temp_dir = con.execute("SELECT current_setting('temp_directory')").fetchall()[
+            0
+        ][0]
+        assert secret_dir.startswith(temp_dir)
+
+    def test_spilling_still_works(self, con: Any) -> None:
+        # A 3M-row sort under 64MB has to spill (it fails when the spill
+        # directory cannot be created), and its directory stays writable.
+        rows = con.execute(
+            "SELECT count(*) FROM (SELECT i, md5(i::VARCHAR) AS h "
+            "FROM range(3000000) t(i) ORDER BY h)"
+        ).fetchall()
+        assert rows == [(3000000,)]
+
+    def test_a_built_source_is_locked(self) -> None:
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [
+                    {
+                        "name": "env",
+                        "query": "SELECT content FROM read_text('/proc/self/environ')",
+                    }
+                ],
+            }
+        )
+        resources = build_duckdb_source(cfg)
+        with pytest.raises(Exception, match=r"(?i)permission|disabled"):
+            list(resources[0])
 
 
 class TestSourceTypeDispatch:

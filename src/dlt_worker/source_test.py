@@ -83,15 +83,17 @@ def _failed(test: SourceTest, message: str) -> SourceTestReport:
 def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
     """Open a duckdb source: LOAD, SECRET, ATTACH, then one row per table.
 
-    The same four steps build_duckdb_source takes, in the same order, so a
-    test that passes and a run that fails would be a real bug rather than
-    two different code paths disagreeing.
+    The same steps build_duckdb_source takes, in the same order (locking
+    the connection down last), so a test that passes and a run that fails
+    would be a real bug rather than two different code paths disagreeing.
     """
     from dlt_worker.duckdb_source import (
         _connect,
         _quote_ident,
         _secret_sql,
         _sql_string,
+        load_extensions,
+        lock_down,
         read_query,
         render_attach,
         source_extensions,
@@ -108,8 +110,7 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
     # never share (or wipe) a real pipeline's.
     con = _connect(f"source-test-{test.id}")
     try:
-        for name in extensions:
-            con.execute(f"LOAD {name}")
+        load_extensions(_LABEL, con, extensions)
 
         secret = creds.get("secret")
         if secret:
@@ -124,6 +125,7 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
                 f"ATTACH '{_sql_string(rendered)}' "
                 f"AS src (TYPE {extensions[0]}, READ_ONLY)"
             )
+        lock_down(con)
 
         details: list[str] = []
         failures: list[str] = []

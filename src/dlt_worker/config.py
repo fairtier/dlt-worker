@@ -204,8 +204,8 @@ PIPELINE_DUCKDB_MAX_TEMP_SIZE: str = "4GB"
 # Where the `duckdb` source type finds its extension binaries. The image
 # bakes SUPPORTED_DUCKDB_EXTENSIONS (duckdb_source.py) into this directory
 # at build time, keyed to the duckdb wheel's version/platform, so LOAD
-# needs no run-time egress. Empty = DuckDB's default (~/.duckdb), where a
-# missing extension is autoinstalled from the official repositories.
+# needs no run-time egress. Empty = DuckDB's default (~/.duckdb). Nothing
+# is installed at run time: an extension missing here fails the run.
 DUCKDB_EXTENSION_DIR: str = ""
 # Local-first run recording: Postgres DSN of the box-local `workspace`
 # database (see workspace_db.py). When set, every run is recorded there
