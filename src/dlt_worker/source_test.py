@@ -111,7 +111,12 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
     secret_sql = _secret_sql(_LABEL, extensions[0], secret) if secret else None
     attach_template = cfg.get("attach")
     rendered = (
-        render_attach(_LABEL, str(attach_template), creds.get("attach_params") or {})
+        render_attach(
+            _LABEL,
+            str(attach_template),
+            creds.get("attach_params") or {},
+            extensions[0],
+        )
         if attach_template
         else None
     )

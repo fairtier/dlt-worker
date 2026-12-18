@@ -618,25 +618,24 @@ def source_extensions(pipeline_name: str, src_cfg: dict[str, Any]) -> list[str]:
 # anything connects:
 #
 # 1. The options known to read a local file or to start Kerberos (which reads
-#    its own config and keytab) are refused by name, wherever the name appears
-#    in the parameter, so no quoting, brace, URI or percent-encoding a dialect
-#    allows can hide one: mysql's ssl_* and socket, mssql's krb5_*, keytab and
+#    its own config and keytab) are refused by key name. Every "=" is taken
+#    as the end of a key, read back to the dialect's separator, on the raw and
+#    the percent-decoded string, so no quoting, brace, URI or encoding the
+#    extension allows hides one; a stray "=" in a value can only refuse more: mysql's ssl_* and socket, mssql's krb5_*, keytab and
 #    credcache files, authenticator and integrated / trusted Windows auth.
 #    mysql's ssl_ca may name the system CA bundle and nothing else.
 # 2. Any other parameter whose value is a local path is refused too, except
 #    opaque credentials (a password may start with "/"), so an option a later
 #    extension adds is covered without a name.
 _FILE_OPTION_RE = re.compile(
-    r"krb5|keytab|credcache|authenticator|trusted[\s_]*connection"
-    r"|integrated[\s_]*security|ssl[\s_-]*(?:ca|capath|cert|key|crl)|socket",
+    r"krb5|keytab|credcache|authenticator|trusted[\s_-]*connection"
+    r"|integrated[\s_-]*security|ssl[\s_-]*(?:ca|capath|cert|key|crl)|socket",
     re.IGNORECASE,
 )
-# ssl_ca = <a CA bundle>, quoted or not, and nothing else around the name.
-_SSL_CA_BUNDLE_RE = re.compile(
-    r"""(?i)ssl_ca\s*=\s*(["']?)("""
-    + "|".join(re.escape(p) for p in _CA_BUNDLES)
-    + r""")\1(?=$|[\s;&])"""
+_AUTH_SWITCH_RE = re.compile(
+    r"trusted[\s_-]*connection|integrated[\s_-]*security", re.IGNORECASE
 )
+_OFF_VALUES = frozenset({"false", "no", "0"})
 _OPAQUE_KEYS = frozenset(
     {
         "password",
@@ -679,20 +678,55 @@ def _local_path(value: str) -> bool:
     return v.startswith(("/", "~")) or "." in parts[:1] or ".." in parts
 
 
-def _refuse_file_options(pipeline_name: str, where: str, text: str) -> None:
-    """Check 1, on the raw text and on its percent-decoded form."""
+def _option_pairs(text: str, dialect: str) -> list[tuple[str, str]]:
+    """(key, value) for every = in a connection string, the key read back to
+    the dialect's separator: whitespace for mysql, ; ? & for mssql (whose keys
+    may hold spaces). Generous on purpose: a value holding = yields an extra
+    pair, which can only refuse more, while every key the extension reads is
+    a suffix-free match of one of these."""
+    key_stops = " \t\r\n=;?&" if dialect == "mysql" else "=;?&"
+    value_stops = " \t\r\n" if dialect == "mysql" else ";&"
+    pairs = []
+    for match in re.finditer("=", text):
+        i = match.start()
+        start = max(text.rfind(c, 0, i) for c in key_stops) + 1
+        end = min(
+            (j for j in (text.find(c, i + 1) for c in value_stops) if j >= 0),
+            default=len(text),
+        )
+        key = text[start:i].strip().strip("\"'{}")
+        pairs.append((key, text[i + 1 : end].strip().strip("\"'{}")))
+    return pairs
+
+
+def _refuse_file_option(pipeline_name: str, where: str, key: str, value: str) -> None:
+    match = _FILE_OPTION_RE.search(key)
+    if not match:
+        return
+    name = key.strip().lower()
+    if name == "ssl_ca" and value in _CA_BUNDLES:
+        return
+    if _AUTH_SWITCH_RE.fullmatch(name) and value.strip().lower() in _OFF_VALUES:
+        return
+    raise ValueError(
+        f"Pipeline {pipeline_name!r}: {where} uses {match.group(0).lower()!r}, "
+        "which reads a file on the worker or starts Kerberos. Only ssl_ca "
+        "naming the system CA bundle is allowed. Nothing was run."
+    )
+
+
+def _refuse_file_options(
+    pipeline_name: str, where: str, text: str, dialect: str = ""
+) -> None:
+    """Check 1 on a connection string, raw and percent-decoded; both dialects
+    when the extension is not known."""
     from urllib.parse import unquote
 
+    dialects = [dialect] if dialect in ("mysql", "mssql") else ["mysql", "mssql"]
     for candidate in {text, unquote(text)}:
-        rest = _SSL_CA_BUNDLE_RE.sub("", candidate)
-        match = _FILE_OPTION_RE.search(rest)
-        if match:
-            raise ValueError(
-                f"Pipeline {pipeline_name!r}: {where} uses "
-                f"{match.group(0).lower()!r}, which reads a file on the worker "
-                "or starts Kerberos. Only ssl_ca naming the system CA bundle "
-                "is allowed. Nothing was run."
-            )
+        for d in dialects:
+            for key, value in _option_pairs(candidate, d):
+                _refuse_file_option(pipeline_name, where, key, value)
 
 
 def _refuse_local_paths(
@@ -711,7 +745,9 @@ def _refuse_local_paths(
         )
 
 
-def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> str:
+def render_attach(
+    pipeline_name: str, template: str, params: dict[str, Any], extension: str = ""
+) -> str:
     """Fill {placeholder}s in the attach template from attach_params.
 
     Missing keys are reported by name only — never echo values, the
@@ -726,7 +762,7 @@ def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> 
             f"missing required {', '.join(repr(m) for m in missing)}"
         )
     rendered = _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), template)
-    _refuse_file_options(pipeline_name, "the attach string", rendered)
+    _refuse_file_options(pipeline_name, "the attach string", rendered, extension)
     _refuse_local_paths(
         pipeline_name,
         "attach parameter",
@@ -752,8 +788,8 @@ def _secret_sql(pipeline_name: str, extension: str, secret: dict[str, Any]) -> s
     for key, value in secret.items():
         if key == "type" or _opaque(str(key)):
             continue
-        _refuse_file_options(
-            pipeline_name, f"secret parameter {str(key)!r}", f"{key}={value}"
+        _refuse_file_option(
+            pipeline_name, f"secret parameter {str(key)!r}", str(key), str(value)
         )
     _refuse_local_paths(
         pipeline_name,
@@ -1060,7 +1096,9 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
                 f"Pipeline {cfg.name!r}: source_credentials 'attach_params' "
                 "must be an object"
             )
-        rendered = render_attach(cfg.name, str(attach_template), attach_params)
+        rendered = render_attach(
+            cfg.name, str(attach_template), attach_params, str(extension)
+        )
 
     con = _connect(cfg.id)
     load_extensions(cfg.name, con, extensions)

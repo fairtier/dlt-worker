@@ -138,24 +138,58 @@ class TestLocalPathParameters:
             "host={host} socket=/var/run/x.sock",
             "Server={host};Trusted_Connection=yes",
             "Server={host};Integrated Security=SSPI",
+            # Second review: the hyphen spellings.
+            "Server={host},1;Database=d;Trusted-Connection=yes",
+            "Server={host},1;Database=d;Integrated-Security=SSPI",
+            "mssql://{host}:1/d?trusted-connection=yes",
+            "mssql://{host}:1/d?integrated-security=true",
         ],
     )
     def test_attach_string_is_refused(self, template: str) -> None:
-        with pytest.raises(ValueError, match="on the worker"):
-            render_attach("p", template, {"host": "h", "pw": "pw"})
+        # By the extension's own reading, and with the extension unknown.
+        own = "mssql" if template.startswith(("Server", "mssql://")) else "mysql"
+        for extension in (own, ""):
+            with pytest.raises(ValueError, match="on the worker"):
+                render_attach("p", template, {"host": "h", "pw": "pw"}, extension)
 
     @pytest.mark.parametrize(
-        "template",
+        ("extension", "template"),
         [
-            "Server={host},1433;User Id={user};Password={pw};Encrypt=true",
-            "host={host} user={user} password={pw} ssl_mode=REQUIRED",
-            "host={host} user={user} ssl_ca=/etc/ssl/certs/ca-certificates.crt",
-            'host={host} ssl_ca="/etc/ssl/certs/ca-certificates.crt" db=d',
-            "Server={host};Database=d;TableFilter=.*_fact",
+            ("mssql", "Server={host},1433;User Id={user};Password={pw};Encrypt=true"),
+            ("mysql", "host={host} user={user} password={pw} ssl_mode=REQUIRED"),
+            (
+                "mysql",
+                "host={host} user={user} ssl_ca=/etc/ssl/certs/ca-certificates.crt",
+            ),
+            ("mysql", 'host={host} ssl_ca="/etc/ssl/certs/ca-certificates.crt" db=d'),
+            ("mssql", "Server={host};Database=d;TableFilter=.*_fact"),
         ],
     )
-    def test_attach_strings_that_pass(self, template: str) -> None:
-        render_attach("p", template, {"host": "h", "user": "/u", "pw": "/p/w"})
+    def test_attach_strings_that_pass(self, extension: str, template: str) -> None:
+        render_attach(
+            "p", template, {"host": "h", "user": "/u", "pw": "/p/w"}, extension
+        )
+
+    @pytest.mark.parametrize(
+        ("extension", "template"),
+        [
+            # Auth turned off explicitly, as copied connection strings do.
+            ("mssql", "Server=h;Integrated Security=False;User Id=u;Password=p"),
+            ("mssql", "Server=h;Trusted_Connection=no;User Id=u;Password=p"),
+            # Option names inside hosts, databases and passwords.
+            ("mssql", "Server=websocket-db.example.com,1433;User Id=u;Password=p"),
+            ("mysql", "host=h user=u password=MySocketPw1 database=krb5_reports"),
+            ("mssql", "Server=h;Database=keytab_audit;Password=Krb5Pass"),
+        ],
+    )
+    def test_option_names_outside_keys_pass(
+        self, extension: str, template: str
+    ) -> None:
+        render_attach("p", template, {}, extension)
+
+    def test_secret_values_are_not_option_names(self) -> None:
+        sql = _secret_sql("p", "s3", {"scope": "s3://krb5-backups/"})
+        assert "krb5-backups" in sql
 
     def test_refused_before_anything_connects(
         self, monkeypatch: pytest.MonkeyPatch
