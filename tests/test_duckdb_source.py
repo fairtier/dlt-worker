@@ -7,7 +7,7 @@ network and none of the baked extension binaries.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -18,6 +18,7 @@ from dlt_worker.duckdb_source import (
     _connect,
     _secret_sql,
     build_duckdb_source,
+    read_query,
     render_attach,
     source_extensions,
 )
@@ -255,6 +256,140 @@ class TestExtraction:
         )
         with pytest.raises(ValueError, match="invalid cursor_column"):
             build_duckdb_source(cfg)
+
+
+class TestReadQuery:
+    """A table's query must be one read, judged by DuckDB's parser before
+    anything runs; what passes has to nest in a subquery (incremental)."""
+
+    ACCEPTED: ClassVar[dict[str, str]] = {
+        "select": "SELECT 1 AS id",
+        "cte": "WITH x AS (SELECT 1 AS id) SELECT * FROM x",
+        "values": "VALUES (1), (2)",
+        "from_first": "FROM range(3)",
+        "union": "SELECT 1 AS id UNION ALL SELECT 2",
+        "pivot_with_in": (
+            "PIVOT (SELECT 1 AS k, 'a' AS c, 2 AS v) ON c IN ('a') USING sum(v)"
+        ),
+        # Without an IN list DuckDB parses PIVOT as MULTI (it creates the
+        # enum it pivots on first); it is still a read.
+        "pivot": "PIVOT (SELECT 1 AS k, 'a' AS c, 2 AS v) ON c USING sum(v)",
+        "pivot_in_cte": (
+            "WITH s AS (SELECT 1 AS k, 'a' AS c, 2 AS v) PIVOT s ON c USING sum(v)"
+        ),
+        "unpivot": "UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b INTO NAME k VALUE v",
+        "trailing_semicolon": "SELECT 1 AS id;",
+        "two_semicolons": "SELECT 1 AS id;;",
+        "semicolon_then_comment": "SELECT 1 AS id ;\n-- done\n",
+        "trailing_line_comment": "SELECT 1 AS id -- the id",
+        "trailing_block_comment": "SELECT 1 AS id /* x */ ;",
+        "leading_comments": "-- read\n/* all */ SELECT 1 AS id",
+        "semicolon_in_string": "SELECT ';' AS s",
+        "semicolon_in_comment": "SELECT 1 AS id -- a; b",
+    }
+
+    @pytest.mark.parametrize("query", ACCEPTED.values(), ids=ACCEPTED.keys())
+    def test_reads_pass_and_nest(self, query: str) -> None:
+        import duckdb
+
+        text = read_query("t", query)
+        con = duckdb.connect()
+        assert con.sql(text).fetchall() == con.sql(query).fetchall()
+        # Nestable as the incremental path nests it.
+        assert con.sql(f"SELECT * FROM (\n{text}\n) AS _q").fetchall()
+
+    REFUSED: ClassVar[dict[str, tuple[str, str]]] = {
+        "insert": ("INSERT INTO t VALUES (1)", "got INSERT"),
+        "create": ("CREATE TABLE t (id INT)", "got CREATE"),
+        "ctas": ("CREATE TABLE t AS SELECT 1", "got CREATE"),
+        "ctas_pivot": (
+            "CREATE TABLE p AS PIVOT (SELECT 'a' AS c, 1 AS v) ON c USING sum(v)",
+            "not a query",
+        ),
+        "insert_pivot": (
+            "INSERT INTO p PIVOT (SELECT 'a' AS c, 1 AS v) ON c USING sum(v)",
+            "not a query",
+        ),
+        "update": ("UPDATE t SET id = 1", "got UPDATE"),
+        "delete": ("DELETE FROM t", "got DELETE"),
+        "copy": ("COPY (SELECT 1) TO 'out.csv'", "got COPY"),
+        "attach": ("ATTACH 'x.db'", "got ATTACH"),
+        "set": ("SET threads = 1", "got SET"),
+        "call": ("CALL pragma_version()", "got CALL"),
+        "pragma": ("PRAGMA version", "got PRAGMA"),
+        "explain": ("EXPLAIN SELECT 1", "got EXPLAIN"),
+        "install": ("INSTALL spatial", "got"),
+        "two_statements": ("SELECT 1; DROP TABLE t", "has 2 (SELECT, DROP)"),
+        "escape_attempt": (
+            "SELECT 1) AS x; DROP TABLE t; SELECT * FROM (SELECT 1",
+            "does not parse",
+        ),
+        "empty": ("  ;  -- nothing", "is empty"),
+        "garbage": ("SELEC 1", "does not parse"),
+    }
+
+    @pytest.mark.parametrize(("query", "message"), REFUSED.values(), ids=REFUSED.keys())
+    def test_everything_else_is_refused(self, query: str, message: str) -> None:
+        with pytest.raises(ValueError, match="^Pipeline 'p': table 't': ") as exc:
+            read_query("Pipeline 'p': table 't'", query)
+        assert message in str(exc.value)
+
+    def test_refused_before_anything_opens(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dlt_worker.duckdb_source as mod
+
+        def no_connect(_id: str) -> Any:
+            raise AssertionError("connected before the query was checked")
+
+        monkeypatch.setattr(mod, "_connect", no_connect)
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [
+                    {"name": "ok", "query": "SELECT 1 AS id"},
+                    {"name": "orders", "query": "CREATE TABLE x AS SELECT 1"},
+                ],
+            }
+        )
+        with pytest.raises(ValueError) as exc:
+            build_duckdb_source(cfg)
+        msg = str(exc.value)
+        assert msg.startswith("Pipeline 'duck-pipeline': table 'orders': ")
+        assert "must be a read" in msg and "Nothing was run" in msg
+
+    def test_statement_is_not_executed(self, tmp_path: Any) -> None:
+        # The old path ran the statement and loaded its Count row.
+        target = tmp_path / "out.csv"
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [{"name": "t", "query": f"COPY (SELECT 1) TO '{target}'"}],
+            }
+        )
+        with pytest.raises(ValueError, match="got COPY"):
+            build_duckdb_source(cfg)
+        assert not target.exists()
+
+    def test_incremental_query_may_end_in_a_comment(self) -> None:
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [
+                    {
+                        "name": "events",
+                        "query": (
+                            "SELECT * FROM (VALUES (1), (2), (3)) AS t(id); "
+                            "-- all of them"
+                        ),
+                        "cursor_column": "id",
+                        "initial_value": 1,
+                    }
+                ],
+            }
+        )
+        resources = build_duckdb_source(cfg)
+        assert sum(b.num_rows for b in resources[0]) == 2
 
 
 class TestConnect:

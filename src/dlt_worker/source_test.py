@@ -92,6 +92,7 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
         _quote_ident,
         _secret_sql,
         _sql_string,
+        read_query,
         render_attach,
         source_extensions,
     )
@@ -129,7 +130,12 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
         for table in tables[:MAX_PROBED_TABLES]:
             name = str(table.get("name") or "")
             query = table.get("query") or f"SELECT * FROM src.{_quote_ident(name)}"
-            ok, line = _probe_query(con, name, query)
+            try:
+                query = read_query(name, query)
+            except ValueError as exc:
+                ok, line = False, str(exc)
+            else:
+                ok, line = _probe_query(con, name, query)
             details.append(line)
             if not ok:
                 failures.append(line)
@@ -154,7 +160,7 @@ def _probe_query(con: Any, name: str, query: str) -> tuple[bool, str]:
     try:
         cur = con.cursor()
         try:
-            cur.execute(f"SELECT * FROM ({query}) AS _probe LIMIT 1")
+            cur.execute(f"SELECT * FROM (\n{query}\n) AS _probe LIMIT 1")
             columns = [d[0] for d in cur.description or []]
             rows = cur.fetchall()
         finally:
