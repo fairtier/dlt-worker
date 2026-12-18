@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+import duckdb
 import pytest
 
 from dlt_worker import config
@@ -67,6 +68,151 @@ class TestRenderAttach:
 
     def test_extra_params_ignored(self) -> None:
         assert render_attach("p", "host={host}", {"host": "h", "junk": "x"}) == "host=h"
+
+
+class TestLocalPathParameters:
+    """A parameter an extension opens as a file is read natively, before
+    lock_down, so it is refused before anything connects."""
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("key_file", "/proc/self/environ"),
+            ("KEY_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
+            ("krb5_keytabfile", "~/.ssh/id_rsa"),
+            ("ssl_key", "./secrets/key.pem"),
+            ("ssl_ca", "../../proc/self/environ"),
+            ("key_file", "data/../../../proc/self/environ"),
+            ("key_file", "file:///proc/self/environ"),
+            ("key_file", "FILE:/proc/self/environ"),
+            ("key_file", "/dir://../../proc/self/environ"),
+            # An unknown parameter is covered too, not only known file names.
+            ("some_future_option", "/etc/passwd"),
+            # Kerberos reads its own files whatever the value.
+            ("authenticator", "krb5"),
+            ("krb5_credcachefile", "DIR:/tmp"),
+        ],
+    )
+    def test_secret_parameter_is_refused(self, key: str, value: str) -> None:
+        with pytest.raises(ValueError, match="on the worker") as exc:
+            _secret_sql("p", "gdrive", {key: value})
+        assert value not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("ssl_ca", "/etc/ssl/certs/ca-certificates.crt"),
+            ("password", "/starts-with-a-slash"),
+            ("secret", "/abc+def/ghi=="),
+            ("http_proxy_password", "/pw"),
+            ("bearer_token", "/base64+value=="),
+            ("refresh_token", "1//0g-token/with/slashes"),
+            ("endpoint", "storage.example.com"),
+            ("scope", "s3://bucket/prefix/"),
+            ("key_file", "https://example.com/key.json"),
+            ("schema_filter", ".*"),
+            ("region", "auto"),
+        ],
+    )
+    def test_other_values_pass(self, key: str, value: str) -> None:
+        assert "CREATE OR REPLACE SECRET" in _secret_sql("p", "s3", {key: value})
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "host={host} user=u password={pw} ssl_key=/proc/self/environ",
+            "host={host} ssl_ca='/etc/passwd' password={pw}",
+            "Server={host},1433;Database=d;Krb5_ConfigFile=/proc/self/environ",
+            "Server={host};User Id=u;Password={pw};Some Option = ~/x",
+            # Review findings against the first version: mssql {...} quoting,
+            # the mssql:// form with & and percent-encoding, quote tricks the
+            # extensions don't share, and mysql quoted keys.
+            "Server={host},1433;Database=d;authenticator=krb5;Krb5_ConfigFile={/tmp/x}",
+            "mssql://{host}:1433/d?authenticator=krb5&krb5_configfile=/tmp/x",
+            "mssql://{host}:1433/d?a=b&krb5%5Fconfigfile=%2Ftmp%2Fx",
+            "host={host} password='x ssl_key=/tmp/x db='",
+            'Server={host};User Id="x;krb5_keytabfile=/tmp/x;y="',
+            'host={host} "ssl_key"=/tmp/x',
+            'host={host} "ssl_ca"=/tmp/x',
+            "host={host} ssl_ca=/etc/ssl/certs/ca-certificates.crt ssl_ca=/tmp/x",
+            "host={host} socket=/var/run/x.sock",
+            "Server={host};Trusted_Connection=yes",
+            "Server={host};Integrated Security=SSPI",
+            # Second review: the hyphen spellings.
+            "Server={host},1;Database=d;Trusted-Connection=yes",
+            "Server={host},1;Database=d;Integrated-Security=SSPI",
+            "mssql://{host}:1/d?trusted-connection=yes",
+            "mssql://{host}:1/d?integrated-security=true",
+        ],
+    )
+    def test_attach_string_is_refused(self, template: str) -> None:
+        # By the extension's own reading, and with the extension unknown.
+        own = "mssql" if template.startswith(("Server", "mssql://")) else "mysql"
+        for extension in (own, ""):
+            with pytest.raises(ValueError, match="on the worker"):
+                render_attach("p", template, {"host": "h", "pw": "pw"}, extension)
+
+    @pytest.mark.parametrize(
+        ("extension", "template"),
+        [
+            ("mssql", "Server={host},1433;User Id={user};Password={pw};Encrypt=true"),
+            ("mysql", "host={host} user={user} password={pw} ssl_mode=REQUIRED"),
+            (
+                "mysql",
+                "host={host} user={user} ssl_ca=/etc/ssl/certs/ca-certificates.crt",
+            ),
+            ("mysql", 'host={host} ssl_ca="/etc/ssl/certs/ca-certificates.crt" db=d'),
+            ("mssql", "Server={host};Database=d;TableFilter=.*_fact"),
+        ],
+    )
+    def test_attach_strings_that_pass(self, extension: str, template: str) -> None:
+        render_attach(
+            "p", template, {"host": "h", "user": "/u", "pw": "/p/w"}, extension
+        )
+
+    @pytest.mark.parametrize(
+        ("extension", "template"),
+        [
+            # Auth turned off explicitly, as copied connection strings do.
+            ("mssql", "Server=h;Integrated Security=False;User Id=u;Password=p"),
+            ("mssql", "Server=h;Trusted_Connection=no;User Id=u;Password=p"),
+            # Option names inside hosts, databases and passwords.
+            ("mssql", "Server=websocket-db.example.com,1433;User Id=u;Password=p"),
+            ("mysql", "host=h user=u password=MySocketPw1 database=krb5_reports"),
+            ("mssql", "Server=h;Database=keytab_audit;Password=Krb5Pass"),
+        ],
+    )
+    def test_option_names_outside_keys_pass(
+        self, extension: str, template: str
+    ) -> None:
+        render_attach("p", template, {}, extension)
+
+    def test_secret_values_are_not_option_names(self) -> None:
+        sql = _secret_sql("p", "s3", {"scope": "s3://krb5-backups/"})
+        assert "krb5-backups" in sql
+
+    def test_refused_before_anything_connects(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dlt_worker.duckdb_source as ds
+
+        def no_connect(_: str) -> None:
+            raise AssertionError("connected before the parameters were checked")
+
+        monkeypatch.setattr(ds, "_connect", no_connect)
+        for creds in (
+            {"secret": {"type": "s3", "key_file": "/proc/self/environ"}},
+            {"attach_params": {"p": "/proc/self/environ"}},
+        ):
+            source = {
+                "extension": "json",
+                "tables": [{"name": "t", "query": "SELECT 1 AS id"}],
+            }
+            if "attach_params" in creds:
+                source["attach"] = "host=h ssl_key={p}"
+            cfg = _make_config(source_config=source, source_credentials=creds)
+            with pytest.raises(ValueError, match="on the worker"):
+                build_duckdb_source(cfg)
 
 
 class TestSecretSql:
@@ -594,6 +740,57 @@ class TestReadQuery:
 
 
 class TestConnect:
+    @pytest.mark.parametrize(
+        ("limit", "threads"),
+        [("64MB", 1), ("128MB", 1), ("256MB", 3), ("512MB", 7), ("2GiB", 32)],
+    )
+    def test_thread_count_for_a_limit(self, limit: str, threads: int) -> None:
+        from dlt_worker.duckdb_source import _threads_for
+
+        con = duckdb.connect()
+        con.execute(f"SET memory_limit = '{limit}'")
+        con.execute("SET threads = 64")  # as on a 64-core machine
+        assert _threads_for(con) == threads
+        con.close()
+
+    @pytest.mark.parametrize(
+        ("limit", "most"),
+        [("64MB", 1), ("128MB", 1), ("256MB", 3), ("512MB", 7), ("2GiB", 32)],
+    )
+    def test_threads_follow_the_memory_limit(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        limit: str,
+        most: int,
+    ) -> None:
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", limit)
+        cores = (
+            duckdb.connect()
+            .execute("SELECT current_setting('threads')")
+            .fetchall()[0][0]
+        )
+        con = _connect("threads")
+        threads = con.execute("SELECT current_setting('threads')").fetchall()[0][0]
+        con.close()
+        assert threads == min(most, cores)
+
+    def test_a_tight_limit_spills_instead_of_running_out(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # With one thread per core this sort fails with Out of Memory at
+        # 64MB on any machine with more than a few cores.
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", "64MB")
+        con = _connect("spill")
+        rows = con.execute(
+            "SELECT count(*) FROM (SELECT i, md5(i::VARCHAR) AS h, "
+            "repeat('x', 50) AS p FROM range(4000000) t(i) ORDER BY h)"
+        ).fetchall()
+        con.close()
+        assert rows == [(4000000,)]
+
     def test_memory_and_spill_bounds_applied(self, tmp_path: Any) -> None:
         cfg = _make_config()
         old_tmp = config.PIPELINE_DUCKDB_TEMP_DIR
@@ -621,8 +818,6 @@ class TestLockDown:
         monkeypatch.setattr(config, "PIPELINE_DUCKDB_TEMP_DIR", str(tmp_path))
         monkeypatch.setattr(config, "PIPELINE_DUCKDB_MEMORY_LIMIT", "64MB")
         c = _connect("lock")
-        # Few threads, so 64MB is enough to run the spilling sort at all.
-        c.execute("SET threads = 2")
         load_extensions("p", c, ["json"])
         lock_down(c)
         yield c

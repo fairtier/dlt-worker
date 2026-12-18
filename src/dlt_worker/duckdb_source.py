@@ -613,7 +613,141 @@ def source_extensions(pipeline_name: str, src_cfg: dict[str, Any]) -> list[str]:
     return ordered
 
 
-def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> str:
+# Secret and connection-string parameters can name a file the extension
+# opens itself, natively and before lock_down. Two checks, both before
+# anything connects:
+#
+# 1. The options known to read a local file or to start Kerberos (which reads
+#    its own config and keytab) are refused by key name. Every "=" is taken
+#    as the end of a key, read back to the dialect's separator, on the raw and
+#    the percent-decoded string, so no quoting, brace, URI or encoding the
+#    extension allows hides one; a stray "=" in a value can only refuse more: mysql's ssl_* and socket, mssql's krb5_*, keytab and
+#    credcache files, authenticator and integrated / trusted Windows auth.
+#    mysql's ssl_ca may name the system CA bundle and nothing else.
+# 2. Any other parameter whose value is a local path is refused too, except
+#    opaque credentials (a password may start with "/"), so an option a later
+#    extension adds is covered without a name.
+_FILE_OPTION_RE = re.compile(
+    r"krb5|keytab|credcache|authenticator|trusted[\s_-]*connection"
+    r"|integrated[\s_-]*security|ssl[\s_-]*(?:ca|capath|cert|key|crl)|socket",
+    re.IGNORECASE,
+)
+_AUTH_SWITCH_RE = re.compile(
+    r"trusted[\s_-]*connection|integrated[\s_-]*security", re.IGNORECASE
+)
+_OFF_VALUES = frozenset({"false", "no", "0"})
+_OPAQUE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "key_id",
+        "client_id",
+        "user",
+        "username",
+        "uid",
+        "user_id",
+    }
+)
+_OPAQUE_SUFFIXES = ("_password", "_secret", "_token", "_key_id")
+# key=value pairs in a mysql (space-separated) or mssql (;-separated)
+# connection string, for check 2 only: check 1 does not depend on parsing.
+_CONN_PAIR_RE = re.compile(
+    r"""([A-Za-z][A-Za-z0-9_ ]*?)\s*=\s*('[^']*'|"[^"]*"|\{[^}]*\}|[^;\s&]*)"""
+)
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _opaque(key: str) -> bool:
+    name = key.strip().lower().replace(" ", "_")
+    return name in _OPAQUE_KEYS or name.endswith(_OPAQUE_SUFFIXES)
+
+
+def _local_path(value: str) -> bool:
+    """True for a value an extension would open on the worker's disk."""
+    v = value.strip().strip("'\"{}")
+    if v.lower().startswith("file:"):
+        return True
+    if not v or _SCHEME_RE.match(v):
+        return False
+    parts = v.replace("\\", "/").split("/")
+    # Absolute, home-relative, or a path segment . or .. (walking out of the
+    # working directory /app, where a plain relative name finds nothing).
+    return v.startswith(("/", "~")) or "." in parts[:1] or ".." in parts
+
+
+def _option_pairs(text: str, dialect: str) -> list[tuple[str, str]]:
+    """(key, value) for every = in a connection string, the key read back to
+    the dialect's separator: whitespace for mysql, ; ? & for mssql (whose keys
+    may hold spaces). Generous on purpose: a value holding = yields an extra
+    pair, which can only refuse more, while every key the extension reads is
+    a suffix-free match of one of these."""
+    key_stops = " \t\r\n=;?&" if dialect == "mysql" else "=;?&"
+    value_stops = " \t\r\n" if dialect == "mysql" else ";&"
+    pairs = []
+    for match in re.finditer("=", text):
+        i = match.start()
+        start = max(text.rfind(c, 0, i) for c in key_stops) + 1
+        end = min(
+            (j for j in (text.find(c, i + 1) for c in value_stops) if j >= 0),
+            default=len(text),
+        )
+        key = text[start:i].strip().strip("\"'{}")
+        pairs.append((key, text[i + 1 : end].strip().strip("\"'{}")))
+    return pairs
+
+
+def _refuse_file_option(pipeline_name: str, where: str, key: str, value: str) -> None:
+    match = _FILE_OPTION_RE.search(key)
+    if not match:
+        return
+    name = key.strip().lower()
+    if name == "ssl_ca" and value in _CA_BUNDLES:
+        return
+    if _AUTH_SWITCH_RE.fullmatch(name) and value.strip().lower() in _OFF_VALUES:
+        return
+    raise ValueError(
+        f"Pipeline {pipeline_name!r}: {where} uses {match.group(0).lower()!r}, "
+        "which reads a file on the worker or starts Kerberos. Only ssl_ca "
+        "naming the system CA bundle is allowed. Nothing was run."
+    )
+
+
+def _refuse_file_options(
+    pipeline_name: str, where: str, text: str, dialect: str = ""
+) -> None:
+    """Check 1 on a connection string, raw and percent-decoded; both dialects
+    when the extension is not known."""
+    from urllib.parse import unquote
+
+    dialects = [dialect] if dialect in ("mysql", "mssql") else ["mysql", "mssql"]
+    for candidate in {text, unquote(text)}:
+        for d in dialects:
+            for key, value in _option_pairs(candidate, d):
+                _refuse_file_option(pipeline_name, where, key, value)
+
+
+def _refuse_local_paths(
+    pipeline_name: str, where: str, pairs: list[tuple[str, str]]
+) -> None:
+    """Check 2."""
+    for key, value in pairs:
+        if _opaque(key) or not _local_path(value):
+            continue
+        if value.strip().strip("'\"{}") in _CA_BUNDLES:
+            continue
+        # The key only: the value may be a credential.
+        raise ValueError(
+            f"Pipeline {pipeline_name!r}: {where} {key.strip()!r} names a file on "
+            "the worker; only the system CA bundle may be named. Nothing was run."
+        )
+
+
+def render_attach(
+    pipeline_name: str, template: str, params: dict[str, Any], extension: str = ""
+) -> str:
     """Fill {placeholder}s in the attach template from attach_params.
 
     Missing keys are reported by name only — never echo values, the
@@ -627,7 +761,14 @@ def render_attach(pipeline_name: str, template: str, params: dict[str, Any]) -> 
             f"Pipeline {pipeline_name!r}: source_credentials attach_params "
             f"missing required {', '.join(repr(m) for m in missing)}"
         )
-    return _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), template)
+    rendered = _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), template)
+    _refuse_file_options(pipeline_name, "the attach string", rendered, extension)
+    _refuse_local_paths(
+        pipeline_name,
+        "attach parameter",
+        [(m.group(1), m.group(2)) for m in _CONN_PAIR_RE.finditer(rendered)],
+    )
+    return rendered
 
 
 def _secret_sql(pipeline_name: str, extension: str, secret: dict[str, Any]) -> str:
@@ -644,6 +785,17 @@ def _secret_sql(pipeline_name: str, extension: str, secret: dict[str, Any]) -> s
         if not _IDENT_RE.match(str(key).lower()):
             raise ValueError(f"Pipeline {pipeline_name!r}: invalid secret key {key!r}")
         pairs.append(f"{key} '{_sql_string(str(value))}'")
+    for key, value in secret.items():
+        if key == "type" or _opaque(str(key)):
+            continue
+        _refuse_file_option(
+            pipeline_name, f"secret parameter {str(key)!r}", str(key), str(value)
+        )
+    _refuse_local_paths(
+        pipeline_name,
+        "secret parameter",
+        [(str(k), str(v)) for k, v in secret.items() if k != "type"],
+    )
     clauses = ", ".join([f"TYPE {secret_type}"] + pairs)
     return f"CREATE OR REPLACE SECRET pipeline_secret ({clauses})"
 
@@ -695,7 +847,38 @@ def _connect(pipeline_id: str) -> Any:
             "SET max_temp_directory_size = "
             f"'{_sql_string(config.PIPELINE_DUCKDB_MAX_TEMP_SIZE)}'"
         )
+    con.execute(f"SET threads = {_threads_for(con)}")
     return con
+
+
+# Memory a DuckDB thread needs for a spilling operator to spill rather than
+# fail: each thread pins its own buffers, so a tight memory_limit with one
+# thread per core runs out before anything is written to disk. Measured on
+# duckdb 2.0.1 with an ORDER BY over 4M rows: 64MB fails from 4 threads,
+# 128MB from 8, i.e. at about 32MiB a thread; twice that leaves room for
+# wider rows and a second operator.
+_BYTES_PER_THREAD = 64 * 1024 * 1024
+_SIZE_UNITS = {
+    "bytes": 1,
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+    "PiB": 1024**5,
+}
+
+
+def _threads_for(con: Any) -> int:
+    """Threads for the memory limit in force: one per _BYTES_PER_THREAD, at
+    least one, at most what DuckDB found (its default is one per core the
+    process may use)."""
+    limit = str(con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0])
+    cores = int(con.execute("SELECT current_setting('threads')").fetchall()[0][0])
+    match = re.fullmatch(r"([0-9.]+)\s*([A-Za-z]+)", limit.strip())
+    if not match or match.group(2) not in _SIZE_UNITS:
+        return cores
+    limit_bytes = float(match.group(1)) * _SIZE_UNITS[match.group(2)]
+    return max(1, min(cores, int(limit_bytes // _BYTES_PER_THREAD)))
 
 
 def load_extensions(label: str, con: Any, extensions: list[str]) -> None:
@@ -895,17 +1078,17 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
                 str(table["query"]),
             )
 
-    con = _connect(cfg.id)
-    load_extensions(cfg.name, con, extensions)
-
+    # Secret and attach string are rendered, and their parameters checked,
+    # before anything opens: an extension reads a file named there natively.
+    secret_sql = None
     secret = cfg.source_credentials.get("secret")
     if secret:
         if not isinstance(secret, dict):
             raise ValueError(
                 f"Pipeline {cfg.name!r}: source_credentials 'secret' must be an object"
             )
-        con.execute(_secret_sql(cfg.name, str(extension), secret))
-
+        secret_sql = _secret_sql(cfg.name, str(extension), secret)
+    rendered = None
     if attach_template:
         attach_params = cfg.source_credentials.get("attach_params") or {}
         if not isinstance(attach_params, dict):
@@ -913,7 +1096,15 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
                 f"Pipeline {cfg.name!r}: source_credentials 'attach_params' "
                 "must be an object"
             )
-        rendered = render_attach(cfg.name, str(attach_template), attach_params)
+        rendered = render_attach(
+            cfg.name, str(attach_template), attach_params, str(extension)
+        )
+
+    con = _connect(cfg.id)
+    load_extensions(cfg.name, con, extensions)
+    if secret_sql:
+        con.execute(secret_sql)
+    if rendered is not None:
         con.execute(
             f"ATTACH '{_sql_string(rendered)}' AS src (TYPE {extension}, READ_ONLY)"
         )
