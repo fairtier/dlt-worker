@@ -745,7 +745,7 @@ s3 = [
 
 [[package]]
 name = "dlt-worker"
-version = "0.24.1"
+version = "0.24.2"
 source = { editable = "." }
 dependencies = [
     { name = "croniter" },
