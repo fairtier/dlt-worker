@@ -346,6 +346,36 @@ def check_extension_functions(extension_directory: str) -> list[str]:
     return sorted(added - _WRITE_FUNCTIONS - _EXTENSION_READ_FUNCTIONS)
 
 
+def check_lock_down(extension_directory: str) -> list[str]:
+    """What a locked connection with every baked extension loaded still
+    exposes to a query, seen through a cursor as the extraction reads; the
+    image build fails unless this is empty. Run with a canary in AWS_* so
+    the httpfs key check means something; CI's bare wheel has no httpfs."""
+    problems: list[str] = []
+    old_dir, old_tmp = config.DUCKDB_EXTENSION_DIR, config.PIPELINE_DUCKDB_TEMP_DIR
+    config.DUCKDB_EXTENSION_DIR = extension_directory
+    config.PIPELINE_DUCKDB_TEMP_DIR = tempfile.mkdtemp()
+    try:
+        con = _connect("lock-check")
+        load_extensions("lock-check", con, list(SUPPORTED_DUCKDB_EXTENSIONS))
+        lock_down(con)
+        cur = con.cursor()
+        for name in _ENV_CREDENTIAL_SETTINGS:
+            if cur.execute(f"SELECT current_setting('{name}')").fetchall() != [("",)]:
+                problems.append(f"{name} is set on a cursor after lock_down")
+        try:
+            cur.execute("SELECT * FROM read_text('/proc/self/environ')").fetchall()
+            problems.append("/proc/self/environ is readable after lock_down")
+        except Exception:  # noqa: BLE001, S110 - refused is the expected outcome
+            pass
+        con.close()
+    finally:
+        shutil.rmtree(config.PIPELINE_DUCKDB_TEMP_DIR, ignore_errors=True)
+        config.DUCKDB_EXTENSION_DIR = old_dir
+        config.PIPELINE_DUCKDB_TEMP_DIR = old_tmp
+    return problems
+
+
 # A MULTI (PIVOT without IN) cannot be serialized, and DuckDB runs the
 # statements it creates for the pivot's enum before anything binds the
 # query, so a writing CTE in one runs even nested in a subquery. Its tokens
@@ -715,6 +745,10 @@ def lock_down(con: Any) -> None:
     remote paths, never the worker's own files or environment
     (/proc/self/environ).
     """
+    # GLOBAL, not session: every extraction reads through con.cursor(), and
+    # a cursor starts from the global values. (If the chart ever sets
+    # MYSQL_PWD, AZURE_* or GOOGLE_APPLICATION_CREDENTIALS, the mysql,
+    # mssql and gdrive extensions read those the same way.)
     # httpfs copies the worker's own AWS_* environment (its lakehouse
     # storage keys) into these settings when it loads. A query could read
     # them with current_setting(), and httpfs signs any S3, R2 or GCS request
@@ -728,7 +762,7 @@ def lock_down(con: Any) -> None:
     ).fetchall()[0][0]
     if httpfs_loaded:
         for name in _ENV_CREDENTIAL_SETTINGS:
-            con.execute(f"SET {name} = ''")
+            con.execute(f"SET GLOBAL {name} = ''")
     spill = con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0]
     con.execute("SET allowed_directories = ?", [[spill, *_REMOTE_PREFIXES]])
     con.execute(

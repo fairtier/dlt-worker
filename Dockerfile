@@ -42,6 +42,14 @@ import sys; \
 from dlt_worker.duckdb_source import check_extension_functions; \
 new = check_extension_functions('/opt/duckdb-extensions'); \
 sys.exit(f'unclassified DuckDB extension functions: {new}' if new else 0)"
+# And the lock holds with every baked extension loaded: no worker storage
+# key (a canary stands in for AWS_*) or local file reachable from a cursor.
+RUN AWS_ACCESS_KEY_ID=canary AWS_SECRET_ACCESS_KEY=canary \
+    AWS_SESSION_TOKEN=canary AWS_REGION=canary /app/.venv/bin/python -c "\
+import sys; \
+from dlt_worker.duckdb_source import check_lock_down; \
+bad = check_lock_down('/opt/duckdb-extensions'); \
+sys.exit(f'DuckDB lock_down leaks: {bad}' if bad else 0)"
 
 ############################
 # STEP 1b: dbt-oss + the DuckDB driver it runs on

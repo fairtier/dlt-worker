@@ -682,13 +682,17 @@ class TestLockDown:
             c.close()
             pytest.skip("httpfs is not installed here")
         lock_down(c)
+        # Through a cursor, as _stream_batches reads: a session-level SET
+        # would leave the global keys there.
+        cur = c.cursor()
         for name in (
             "s3_access_key_id",
             "s3_secret_access_key",
             "s3_session_token",
             "s3_region",
         ):
-            assert c.execute(f"SELECT current_setting('{name}')").fetchall() == [("",)]
+            got = cur.execute(f"SELECT current_setting('{name}')").fetchall()
+            assert got == [("",)], name
         c.close()
 
     def test_secrets_stay_in_the_run_directory(self, con: Any) -> None:
