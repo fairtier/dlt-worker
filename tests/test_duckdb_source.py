@@ -356,6 +356,56 @@ class TestReadQuery:
             ),
             "may not contain COPY",
         ),
+        # SELECT-shaped writers: each wrote through a READ_ONLY attach or to
+        # a file in the worker's image (see _WRITE_FUNCTIONS).
+        "mssql_scan": (
+            "SELECT * FROM mssql_scan('src', 'INSERT INTO t VALUES (1); SELECT 1')",
+            "may not call mssql_scan()",
+        ),
+        "mssql_scan_params_unsafe": (
+            (
+                "SELECT * FROM MSSQL_SCAN_PARAMS_UNSAFE('src', 'x', {'a': 1}, "
+                "columns := {'x': 'INTEGER'})"
+            ),
+            "may not call mssql_scan_params_unsafe()",
+        ),
+        "mssql_exec_in_lateral": (
+            "SELECT * FROM range(1), LATERAL (SELECT mssql_exec('src', 'x'))",
+            "may not call mssql_exec()",
+        ),
+        "mysql_query_in_subquery": (
+            (
+                "SELECT * FROM range(3) WHERE range IN (SELECT * FROM mysql_query("
+                "'src', 'SELECT 1', preliminary_queries := ['COMMIT']))"
+            ),
+            "may not call mysql_query()",
+        ),
+        "mysql_execute": (
+            "SELECT * FROM mysql_execute('src', 'DROP TABLE t')",
+            "may not call mysql_execute()",
+        ),
+        "write_blob_schema_qualified": (
+            "SELECT main.write_blob('gdrive://id:x', 'x'::BLOB)",
+            "may not call write_blob()",
+        ),
+        "write_pdf_quoted": ("SELECT \"write_pdf\"('x')", "may not call write_pdf()"),
+        "write_blob_in_lambda": (
+            "SELECT list_transform([1], x -> write_blob('f', 'b'::BLOB))",
+            "may not call write_blob()",
+        ),
+        "query_string": (
+            "SELECT * FROM query('SELECT * FROM mssql_scan(''src'', ''x'')')",
+            "may not call query()",
+        ),
+        "json_execute": (
+            "SELECT * FROM json_execute_serialized_sql('{}')",
+            "may not call json_execute_serialized_sql()",
+        ),
+        # A PIVOT without IN is checked on its tokens.
+        "write_function_in_pivot": (
+            "PIVOT (SELECT * FROM mssql_scan('src', 'x')) ON c USING sum(v)",
+            "may not call mssql_scan()",
+        ),
         "empty": ("  ;  -- nothing", "is empty"),
         "garbage": ("SELEC 1", "does not parse"),
     }
@@ -437,6 +487,19 @@ class TestReadQuery:
         with pytest.raises(Exception, match="top level"):
             list(resources[0])
         assert not target.exists()
+
+    def test_names_of_refused_functions_are_fine_as_columns_and_strings(
+        self,
+    ) -> None:
+        import duckdb
+
+        con = duckdb.connect()
+        con.sql("CREATE TABLE q AS SELECT 1 AS query, 'mssql_scan(' AS note, 2 AS v")
+        for q in (
+            "SELECT query, note FROM q WHERE note = 'mssql_scan('",
+            "PIVOT q ON note USING sum(query)",
+        ):
+            assert con.sql(read_query("t", q)).fetchall()
 
     def test_a_column_named_like_a_keyword_is_fine_in_a_select(self) -> None:
         import duckdb

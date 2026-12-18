@@ -136,6 +136,39 @@ _PIVOT_TYPE = "MULTI"
 # SET_OPERATION_NODE, CTE_NODE and RECURSIVE_CTE_NODE.
 _WRITE_NODE_SUFFIX = "_QUERY_NODE"
 
+# Functions a SELECT can call that write, or that run SQL from a string the
+# parse check never sees. Tested against MySQL 8.4 and SQL Server 2022
+# attached READ_ONLY, as the worker attaches them:
+#   mssql_scan*        runs any T-SQL batch: an INSERT or CREATE TABLE in
+#                      front of its SELECT is committed despite READ_ONLY;
+#   mysql_query        preliminary_queries := ['COMMIT', <DDL>] ends the
+#                      read-only transaction and runs the DDL;
+#   write_blob         (gdrive) and write_pdf / pdf_rewrite (pdf) write
+#                      files, locally or to a remote filesystem;
+#   query, json_execute_serialized_sql
+#                      run SQL held in a string, past this check.
+# mysql_execute, mssql_exec, mssql_exec_params and mssql_dml refused to
+# write on a READ_ONLY attach, and are refused here too: writing is all
+# they are for.
+_WRITE_FUNCTIONS = frozenset(
+    {
+        "mssql_scan",
+        "mssql_scan_unsafe",
+        "mssql_scan_params",
+        "mssql_scan_params_unsafe",
+        "mssql_exec",
+        "mssql_exec_params",
+        "mssql_dml",
+        "mysql_query",
+        "mysql_execute",
+        "write_blob",
+        "write_pdf",
+        "pdf_rewrite",
+        "query",
+        "json_execute_serialized_sql",
+    }
+)
+
 # A MULTI (PIVOT without IN) cannot be serialized, and DuckDB runs the
 # statements it creates for the pivot's enum before anything binds the
 # query, so a writing CTE in one runs even nested in a subquery. Its tokens
@@ -207,6 +240,8 @@ def read_query(where: str, query: str) -> str:
             keyword = _write_keyword(text)
             if keyword is None:
                 return text
+            if keyword.endswith("()"):
+                raise ValueError(_function_refusal(where, keyword))
             raise ValueError(
                 f"{where}: a PIVOT query may not contain {keyword} (if it is a "
                 "column name, double-quote it). Nothing was run."
@@ -215,6 +250,8 @@ def read_query(where: str, query: str) -> str:
         node = _write_node(text)
         if node is None:
             return text
+        if node.endswith("()"):
+            raise ValueError(_function_refusal(where, node))
         raise ValueError(
             f"{where}: query must only read, but it holds {node} (a WITH "
             "clause that writes runs even when nothing reads it). Nothing "
@@ -228,9 +265,10 @@ def read_query(where: str, query: str) -> str:
 
 
 def _write_node(query: str) -> str | None:
-    """The statement a writing query node in `query` runs ("COPY",
-    "INSERT", ...), or None. Parses only: json_serialize_sql executes
-    nothing. A SELECT it cannot serialize falls back to the token check."""
+    """What in `query` writes: the statement of a writing query node
+    ("COPY", "INSERT", ...) or a refused function ("mssql_scan()"), or
+    None. Parses only: json_serialize_sql executes nothing. A SELECT it
+    cannot serialize falls back to the token check."""
     import json
 
     import duckdb
@@ -250,6 +288,9 @@ def _write_node(query: str) -> str | None:
             kind = item.get("type")
             if isinstance(kind, str) and kind.endswith(_WRITE_NODE_SUFFIX):
                 return kind.removesuffix(_WRITE_NODE_SUFFIX).replace("_", " ")
+            name = item.get("function_name")
+            if isinstance(name, str) and name.lower() in _WRITE_FUNCTIONS:
+                return f"{name.lower()}()"
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
@@ -258,20 +299,34 @@ def _write_node(query: str) -> str | None:
 
 def _write_keyword(query: str) -> str | None:
     """The first keyword token in `query` that only a write or a change of
-    engine state uses, or None. Strings, comments and quoted identifiers
-    are separate tokens, so they never match."""
+    engine state uses, or a name of a refused function ("mssql_scan()"),
+    or None. Strings and comments are separate tokens, so they never
+    match."""
     import duckdb
 
     for offset, kind in duckdb.tokenize(query):
-        if kind != duckdb.token_type.keyword:
+        if kind not in (duckdb.token_type.keyword, duckdb.token_type.identifier):
             continue
-        end = offset
+        start = offset + 1 if query[offset] == '"' else offset
+        end = start
         while end < len(query) and (query[end].isalnum() or query[end] == "_"):
             end += 1
-        word = query[offset:end].upper()
-        if word in _WRITE_KEYWORDS:
-            return word
+        word = query[start:end]
+        if kind == duckdb.token_type.keyword and word.upper() in _WRITE_KEYWORDS:
+            return word.upper()
+        called = query[end + (query[end : end + 1] == '"') :].lstrip()
+        if word.lower() in _WRITE_FUNCTIONS and called.startswith("("):
+            return f"{word.lower()}()"
     return None
+
+
+def _function_refusal(where: str, function: str) -> str:
+    return (
+        f"{where}: query may not call {function}: it can write through the "
+        "source or to files even on a read-only connection, or run SQL this "
+        "check never sees. Read the source's tables as src.<table>, or "
+        "with the extension's own readers. Nothing was run."
+    )
 
 
 def _strip_trailing(query: str) -> str:
