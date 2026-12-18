@@ -42,6 +42,11 @@ When `attach` is present the external system is attached read-only as `src`
 it as src.<table>. Extensions with no ATTACH concept (table functions like
 read_gsheet) omit `attach` and give every table an explicit `query`.
 
+A table's `query` must be one read: a SELECT in any of DuckDB's forms (WITH,
+FROM-first, VALUES, TABLE, PIVOT/UNPIVOT, SHOW/DESCRIBE/SUMMARIZE). Anything
+else (INSERT, CREATE, COPY, ATTACH, SET, a second statement) is refused
+before the connection is even opened; see read_query.
+
 Memory is bounded the way the dbt path bounds it (spill, don't shrink): a
 `memory_limit` SET plus a per-pipeline temp directory that is wiped on the
 next build, so DuckDB spills to disk instead of growing past the ceiling.
@@ -116,6 +121,178 @@ def _sql_string(value: str) -> str:
 def _quote_ident(name: str) -> str:
     """Double-quote an identifier, escaping embedded quotes."""
     return '"' + name.replace('"', '""') + '"'
+
+
+# What extract_statements calls a read. PIVOT without an IN list parses as
+# MULTI (DuckDB first creates the enum types it pivots on), and so do
+# CREATE TABLE ... AS PIVOT and INSERT ... PIVOT: a MULTI passes only if it
+# also parses as a subquery, which only a query expression does.
+_READ_TYPES = {"SELECT"}
+_PIVOT_TYPE = "MULTI"
+
+# A SELECT can still write: DuckDB 2.0 takes COPY, INSERT, UPDATE, DELETE
+# (and MERGE) as a CTE, and runs that CTE even when nothing reads it. In the
+# parsed tree such a CTE is a *_QUERY_NODE; a read has only SELECT_NODE,
+# SET_OPERATION_NODE, CTE_NODE and RECURSIVE_CTE_NODE.
+_WRITE_NODE_SUFFIX = "_QUERY_NODE"
+
+# A MULTI (PIVOT without IN) cannot be serialized, and DuckDB runs the
+# statements it creates for the pivot's enum before anything binds the
+# query, so a writing CTE in one runs even nested in a subquery. Its tokens
+# are checked instead: conservative, as an unquoted column named like one of
+# these is refused too.
+_WRITE_KEYWORDS = frozenset(
+    {
+        "ALTER",
+        "ATTACH",
+        "CALL",
+        "CHECKPOINT",
+        "COPY",
+        "CREATE",
+        "DELETE",
+        "DETACH",
+        "DROP",
+        "EXPORT",
+        "IMPORT",
+        "INSERT",
+        "INSTALL",
+        "LOAD",
+        "MERGE",
+        "PRAGMA",
+        "SET",
+        "UPDATE",
+        "VACUUM",
+    }
+)
+
+
+def read_query(where: str, query: str) -> str:
+    """Check that `query` is exactly one read, and return it ready to run.
+
+    DuckDB's own parser decides, not a keyword match, so CTEs, VALUES,
+    PIVOT, FROM-first syntax and comments anywhere are judged the way the
+    engine will run them. Nothing executes: extract_statements only parses.
+    The result has its trailing semicolons and comments removed, so it can
+    be nested in a subquery (the incremental path does).
+
+    Raises ValueError, prefixed with `where` (which pipeline and table), for
+    a query that does not parse, is empty, holds more than one statement,
+    or is not a read.
+    """
+    import duckdb
+
+    try:
+        statements = duckdb.extract_statements(query)
+    except duckdb.Error as exc:
+        raise ValueError(
+            f"{where}: query does not parse: {str(exc).splitlines()[0]}"
+        ) from exc
+    if not statements:
+        raise ValueError(f"{where}: query is empty")
+    if len(statements) > 1:
+        kinds = ", ".join(st.type.name for st in statements)
+        raise ValueError(
+            f"{where}: query must be one statement, a read; it has "
+            f"{len(statements)} ({kinds}). Nothing was run."
+        )
+    statement = statements[0]
+    text = _strip_trailing(statement.query)
+    kind = statement.type.name
+    if kind == _PIVOT_TYPE:
+        try:
+            wrapped = duckdb.extract_statements(f"SELECT * FROM (\n{text}\n)")
+        except duckdb.Error:
+            wrapped = []
+        if len(wrapped) == 1:
+            keyword = _write_keyword(text)
+            if keyword is None:
+                return text
+            raise ValueError(
+                f"{where}: a PIVOT query may not contain {keyword} (if it is a "
+                "column name, double-quote it). Nothing was run."
+            )
+    elif kind in _READ_TYPES:
+        node = _write_node(text)
+        if node is None:
+            return text
+        raise ValueError(
+            f"{where}: query must only read, but it holds {node} (a WITH "
+            "clause that writes runs even when nothing reads it). Nothing "
+            "was run."
+        )
+    got = "a statement that is not a query" if kind == _PIVOT_TYPE else kind
+    raise ValueError(
+        f"{where}: query must be a read (SELECT, WITH, FROM, VALUES, PIVOT, "
+        f"...); got {got}. Nothing was run."
+    )
+
+
+def _write_node(query: str) -> str | None:
+    """The statement a writing query node in `query` runs ("COPY",
+    "INSERT", ...), or None. Parses only: json_serialize_sql executes
+    nothing. A SELECT it cannot serialize falls back to the token check."""
+    import json
+
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        row = con.execute("SELECT json_serialize_sql(?)", [query]).fetchone()
+    finally:
+        con.close()
+    tree = json.loads(row[0]) if row else {"error": True}
+    if tree.get("error"):
+        return _write_keyword(query)
+    stack: list[Any] = [tree]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            kind = item.get("type")
+            if isinstance(kind, str) and kind.endswith(_WRITE_NODE_SUFFIX):
+                return kind.removesuffix(_WRITE_NODE_SUFFIX).replace("_", " ")
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return None
+
+
+def _write_keyword(query: str) -> str | None:
+    """The first keyword token in `query` that only a write or a change of
+    engine state uses, or None. Strings, comments and quoted identifiers
+    are separate tokens, so they never match."""
+    import duckdb
+
+    for offset, kind in duckdb.tokenize(query):
+        if kind != duckdb.token_type.keyword:
+            continue
+        end = offset
+        while end < len(query) and (query[end].isalnum() or query[end] == "_"):
+            end += 1
+        word = query[offset:end].upper()
+        if word in _WRITE_KEYWORDS:
+            return word
+    return None
+
+
+def _strip_trailing(query: str) -> str:
+    """Drop trailing semicolons and comments, using DuckDB's tokenizer so a
+    ';' inside a string or a comment is never mistaken for one."""
+    import duckdb
+
+    text = query
+    while True:
+        tokens = duckdb.tokenize(text)
+        while tokens and tokens[-1][1] == duckdb.token_type.comment:
+            text = text[: tokens[-1][0]]
+            tokens = tokens[:-1]
+        if (
+            tokens
+            and tokens[-1][1] == duckdb.token_type.operator
+            and text[tokens[-1][0] :].strip() == ";"
+        ):
+            text = text[: tokens[-1][0]]
+            continue
+        return text.rstrip()
 
 
 def source_extensions(pipeline_name: str, src_cfg: dict[str, Any]) -> list[str]:
@@ -278,7 +455,14 @@ def _table_resource(
         raise ValueError(
             f"Pipeline {pipeline_name!r}: tables entry missing required 'name'"
         )
-    base_query = table.get("query") or f"SELECT * FROM src.{_quote_ident(name)}"
+    base_query = read_query(
+        f"Pipeline {pipeline_name!r}: table {name!r}",
+        str(table.get("query") or f"SELECT * FROM src.{_quote_ident(name)}"),
+    )
+    # Always run nested: DuckDB's binder refuses a writing WITH clause below
+    # the top level, a second guard behind read_query's. Newlines: a query
+    # may end in a -- comment.
+    nested = f"SELECT * FROM (\n{base_query}\n) AS _q"
     cursor_column = table.get("cursor_column")
 
     hints: dict[str, Any] = {"name": name}
@@ -306,20 +490,17 @@ def _table_resource(
             # Push the cursor down into the query so the source only sends
             # new rows; dlt's own incremental filter stays as the state
             # keeper and the exact boundary arbiter.
-            query, params = base_query, []
+            query, params = nested, []
             last = incremental.last_value if incremental else None
             if last is not None:
-                query = (
-                    f"SELECT * FROM ({base_query}) AS _q "
-                    f"WHERE {_quote_ident(str(cursor_column))} > ?"
-                )
+                query = f"{nested} WHERE {_quote_ident(str(cursor_column))} > ?"
                 params = [last]
             yield from _stream_batches(con, query, params, batch_rows)
 
     else:
 
         def read() -> Iterator[Any]:
-            yield from _stream_batches(con, base_query, [], batch_rows)
+            yield from _stream_batches(con, nested, [], batch_rows)
 
     return dlt.resource(read, **hints)
 
@@ -360,6 +541,15 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
                     f"{table.get('name')!r} needs an explicit 'query' when "
                     "source_config has no 'attach'"
                 )
+
+    # Every table's query is checked before anything opens or runs: a
+    # refused query must not have loaded an extension or attached anything.
+    for table in tables:
+        if table.get("query"):
+            read_query(
+                f"Pipeline {cfg.name!r}: table {table.get('name')!r}",
+                str(table["query"]),
+            )
 
     con = _connect(cfg.id)
 

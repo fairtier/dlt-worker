@@ -70,6 +70,24 @@ class TestDuckDBProbe:
         assert report.status == "success"
         assert "no rows yet" in report.details[0]
 
+    def test_a_query_that_is_not_a_read_is_refused_unrun(self, tmp_path) -> None:
+        target = tmp_path / "out.csv"
+        report = probe_source(
+            _test(
+                source_config={
+                    "extension": "json",
+                    "tables": [
+                        {"name": "good", "query": "SELECT 1 AS id;"},
+                        {"name": "bad", "query": f"COPY (SELECT 1) TO '{target}'"},
+                    ],
+                }
+            )
+        )
+        assert report.status == "failed"
+        assert report.message.startswith("ValueError: bad: query must be a read")
+        assert "got COPY" in report.message
+        assert not target.exists()
+
     def test_one_bad_table_fails_the_test_but_reports_the_others(self) -> None:
         report = probe_source(
             _test(
