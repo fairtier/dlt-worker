@@ -401,6 +401,38 @@ class TestReadQuery:
             "SELECT * FROM json_execute_serialized_sql('{}')",
             "may not call json_execute_serialized_sql()",
         ),
+        "remove_file": ("SELECT remove_file('/etc/x')", "may not call remove_file()"),
+        "move_file": ("SELECT move_file('a', 'b')", "may not call move_file()"),
+        "pdf_split": (
+            "SELECT * FROM pdf_split('in.pdf', '/tmp/out')",
+            "may not call pdf_split()",
+        ),
+        "enable_logging": (
+            "FROM enable_logging(storage := 'file', storage_path := '/tmp/l')",
+            "may not call enable_logging()",
+        ),
+        "mysql_configure_pool": (
+            "FROM mysql_configure_pool(health_check_query := 'DROP TABLE t')",
+            "may not call mysql_configure_pool()",
+        ),
+        "duckdb_secrets": (
+            "SELECT * FROM duckdb_secrets(redact := false)",
+            "may not call duckdb_secrets()",
+        ),
+        "pivot_comment_before_paren": (
+            (
+                "PIVOT (SELECT write_blob/**/('f', 'x'::BLOB)::VARCHAR AS a, 1 AS b) "
+                "ON a USING sum(b)"
+            ),
+            "may not call write_blob()",
+        ),
+        "pivot_line_comment_before_paren": (
+            (
+                "PIVOT (SELECT write_blob\n-- c\n('f', 'x'::BLOB)::VARCHAR AS a, 1 AS b) "
+                "ON a USING sum(b)"
+            ),
+            "may not call write_blob()",
+        ),
         # A PIVOT without IN is checked on its tokens.
         "write_function_in_pivot": (
             "PIVOT (SELECT * FROM mssql_scan('src', 'x')) ON c USING sum(v)",
@@ -487,6 +519,14 @@ class TestReadQuery:
         with pytest.raises(Exception, match="top level"):
             list(resources[0])
         assert not target.exists()
+
+    def test_function_lists_do_not_overlap(self) -> None:
+        from dlt_worker.duckdb_source import (
+            _EXTENSION_READ_FUNCTIONS,
+            _WRITE_FUNCTIONS,
+        )
+
+        assert not _EXTENSION_READ_FUNCTIONS & _WRITE_FUNCTIONS
 
     def test_names_of_refused_functions_are_fine_as_columns_and_strings(
         self,

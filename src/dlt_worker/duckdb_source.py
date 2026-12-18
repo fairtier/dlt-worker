@@ -136,22 +136,22 @@ _PIVOT_TYPE = "MULTI"
 # SET_OPERATION_NODE, CTE_NODE and RECURSIVE_CTE_NODE.
 _WRITE_NODE_SUFFIX = "_QUERY_NODE"
 
-# Functions a SELECT can call that write, or that run SQL from a string the
-# parse check never sees. Tested against MySQL 8.4 and SQL Server 2022
-# attached READ_ONLY, as the worker attaches them:
-#   mssql_scan*        runs any T-SQL batch: an INSERT or CREATE TABLE in
-#                      front of its SELECT is committed despite READ_ONLY;
-#   mysql_query        preliminary_queries := ['COMMIT', <DDL>] ends the
-#                      read-only transaction and runs the DDL;
-#   write_blob         (gdrive) and write_pdf / pdf_rewrite (pdf) write
-#                      files, locally or to a remote filesystem;
-#   query, json_execute_serialized_sql
-#                      run SQL held in a string, past this check.
-# mysql_execute, mssql_exec, mssql_exec_params and mssql_dml refused to
-# write on a READ_ONLY attach, and are refused here too: writing is all
-# they are for.
+# Functions a SELECT can call that write, change engine state, hand out
+# secrets, or run SQL from a string the parse check never sees. Tested against
+# MySQL 8.4 and SQL Server 2022 attached READ_ONLY as the worker attaches
+# them: mssql_scan* committed an INSERT and a CREATE TABLE placed in front of
+# its SELECT; mysql_query's preliminary_queries := ['COMMIT', <DDL>] ran the
+# DDL; write_blob, write_pdf (and remove_file, move_file) wrote, deleted and
+# moved files in the image. The rest write by purpose (the other mssql_* and
+# mysql_* entry points, the pdf_* tools that take an output path) or change
+# the engine (logging, profiling, grammar, resources, checkpoints).
+# Every function the baked extensions add is either here or in
+# _EXTENSION_READ_FUNCTIONS: the image build fails on one that is in neither
+# (check_extension_functions), so a new extension version is classified
+# before it ships rather than read as harmless.
 _WRITE_FUNCTIONS = frozenset(
     {
+        # mssql
         "mssql_scan",
         "mssql_scan_unsafe",
         "mssql_scan_params",
@@ -159,15 +159,163 @@ _WRITE_FUNCTIONS = frozenset(
         "mssql_exec",
         "mssql_exec_params",
         "mssql_dml",
+        "mssql_catalog_scan",
+        "mssql_invalidate_cache",
+        "mssql_refresh_cache",
+        "mssql_preload_catalog",
+        "mssql_azure_auth_test",
+        "mssql_kerberos_auth_test",
+        "mssql_kerberos_auth_test_secret",
+        "mssql_winsspi_auth_test",
+        "mssql_winsspi_auth_test_spn",
+        # mysql
         "mysql_query",
         "mysql_execute",
+        "mysql_configure_pool",
+        "mysql_clear_cache",
+        "mysql_pin_connection",
+        "mysql_close_pinned_connection",
+        "mysql_bind_params",
+        "mysql_create_params",
+        # gdrive: a filesystem, so these reach local files and Drive alike
         "write_blob",
+        "remove_file",
+        "move_file",
+        "gdrive_reset_stats",
+        # pdf: everything that takes an output path
         "write_pdf",
+        "to_pdf",
         "pdf_rewrite",
+        "pdf_merge",
+        "pdf_ocr",
+        "pdf_pages",
+        "pdf_redact",
+        "pdf_redact_lateral",
+        "pdf_render",
+        "pdf_sign",
+        "pdf_split",
+        "pdf_stamp",
+        # webbed
+        "xml_oom_selftest",
+        # core: SQL from a string, engine state, secrets
         "query",
         "json_execute_serialized_sql",
+        "enable_logging",
+        "disable_logging",
+        "truncate_duckdb_logs",
+        "enable_profiling",
+        "disable_profiling",
+        "add_grammar_extension",
+        "remove_grammar_extension",
+        "create_external_resource",
+        "register_external_resource",
+        "register_external_resource_type",
+        "deregister_external_resource",
+        "destroy_external_resource",
+        "checkpoint",
+        "force_checkpoint",
+        "duckdb_secrets",
+        "which_secret",
     }
 )
+
+# What the baked extensions add that only reads (see _WRITE_FUNCTIONS).
+_EXTENSION_READ_FUNCTIONS = frozenset(
+    {
+        # gdrive
+        "read_gdrive_files",
+        "search_gdrive",
+        "read_sheet_range",
+        "gdrive_changes",
+        "gdrive_drives",
+        "gdrive_permissions",
+        "gdrive_versions",
+        "gdrive_stats",
+        "gdrive_version",
+        "file_size",
+        # pdf
+        "read_pdf",
+        "read_pdf_elements",
+        "read_pdf_words",
+        "pdf_info",
+        "pdf_objects",
+        "pdf_text",
+        "pdf_to_text",
+        "poppler_version",
+        "ocr_image",
+        "image_barcodes",
+        # mssql
+        "mssql_version",
+        "mssql_pool_stats",
+        # webbed
+        "read_html",
+        "read_html_blocks",
+        "read_html_objects",
+        "read_xml",
+        "read_xml_objects",
+        "parse_html",
+        "parse_html_blocks",
+        "parse_html_objects",
+        "parse_xml",
+        "parse_xml_objects",
+        "html_escape",
+        "html_unescape",
+        "html_extract_images",
+        "html_extract_links",
+        "html_extract_table_rows",
+        "html_extract_tables",
+        "html_extract_tables_json",
+        "html_extract_text",
+        "html_to_duck_blocks",
+        "duck_blocks_to_html",
+        "json_to_xml",
+        "to_xml",
+        "xml",
+        "xml_add_namespace_declarations",
+        "xml_common_namespaces",
+        "xml_detect_prefixes",
+        "xml_extract_all_text",
+        "xml_extract_attributes",
+        "xml_extract_cdata",
+        "xml_extract_comments",
+        "xml_extract_elements",
+        "xml_extract_elements_string",
+        "xml_extract_text",
+        "xml_extract_text_each",
+        "xml_find_undefined_prefixes",
+        "xml_libxml2_version",
+        "xml_lookup_namespace",
+        "xml_minify",
+        "xml_mock_namespaces",
+        "xml_namespaces",
+        "xml_pretty_print",
+        "xml_stats",
+        "xml_to_json",
+        "xml_valid",
+        "xml_validate_schema",
+        "xml_well_formed",
+        "xml_wrap_fragment",
+    }
+)
+
+
+def check_extension_functions(extension_directory: str) -> list[str]:
+    """Functions the baked extensions add that are in neither
+    _WRITE_FUNCTIONS nor _EXTENSION_READ_FUNCTIONS; the image build fails
+    unless this is empty."""
+    import duckdb
+
+    def names(con: Any) -> set[str]:
+        rows = con.sql("SELECT DISTINCT function_name FROM duckdb_functions()")
+        return {row[0] for row in rows.fetchall()}
+
+    core = names(duckdb.connect())
+    con = duckdb.connect(config={"extension_directory": extension_directory})
+    for name in SUPPORTED_DUCKDB_EXTENSIONS:
+        con.execute(f"LOAD {name}")
+    added = names(con) - core
+    return sorted(added - _WRITE_FUNCTIONS - _EXTENSION_READ_FUNCTIONS)
+
 
 # A MULTI (PIVOT without IN) cannot be serialized, and DuckDB runs the
 # statements it creates for the pivot's enum before anything binds the
@@ -304,7 +452,8 @@ def _write_keyword(query: str) -> str | None:
     match."""
     import duckdb
 
-    for offset, kind in duckdb.tokenize(query):
+    tokens = duckdb.tokenize(query)
+    for i, (offset, kind) in enumerate(tokens):
         if kind not in (duckdb.token_type.keyword, duckdb.token_type.identifier):
             continue
         start = offset + 1 if query[offset] == '"' else offset
@@ -314,10 +463,19 @@ def _write_keyword(query: str) -> str | None:
         word = query[start:end]
         if kind == duckdb.token_type.keyword and word.upper() in _WRITE_KEYWORDS:
             return word.upper()
-        called = query[end + (query[end : end + 1] == '"') :].lstrip()
-        if word.lower() in _WRITE_FUNCTIONS and called.startswith("("):
+        if word.lower() in _WRITE_FUNCTIONS and _next_code_is(tokens, i, query, "("):
             return f"{word.lower()}()"
     return None
+
+
+def _next_code_is(tokens: list[Any], i: int, query: str, text: str) -> bool:
+    """Whether the token after tokens[i], comments skipped, is `text`."""
+    import duckdb
+
+    for offset, kind in tokens[i + 1 :]:
+        if kind != duckdb.token_type.comment:
+            return query[offset:].startswith(text)
+    return False
 
 
 def _function_refusal(where: str, function: str) -> str:

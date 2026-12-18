@@ -34,6 +34,15 @@ con = duckdb.connect(config={'extension_directory': '/opt/duckdb-extensions'}); 
 [con.install_extension(name) if repo == 'core' else con.install_extension(name, repository=repo) \
  for name, repo in SUPPORTED_DUCKDB_EXTENSIONS.items()]"
 
+# Every function those extensions add must be classified as a read or a write
+# in duckdb_source.py (read_query refuses the writes): a new extension version
+# with a new function fails the build here instead of shipping unclassified.
+RUN /app/.venv/bin/python -c "\
+import sys; \
+from dlt_worker.duckdb_source import check_extension_functions; \
+new = check_extension_functions('/opt/duckdb-extensions'); \
+sys.exit(f'unclassified DuckDB extension functions: {new}' if new else 0)"
+
 ############################
 # STEP 1b: dbt-oss + the DuckDB driver it runs on
 ############################
