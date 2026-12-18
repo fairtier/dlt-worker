@@ -95,12 +95,35 @@ SUPPORTED_DUCKDB_EXTENSIONS: dict[str, str] = {
     # REFRESH_TOKEN, CLIENT_ID, CLIENT_SECRET} — the customer's own OAuth
     # client, the google_sheets precedent. Needs duckdb >= 1.5.5.
     "gdrive": "community",
-    # Helper: not a source by itself, but read_pdf('https://…') and friends
-    # autoload it for the http(s) protocol, and autoinstall cannot write
-    # into the read-only baked directory — so it must be baked. Also lets a
-    # query-only pipeline read remote csv/parquet/json directly.
+    # Helper: not a source by itself, but the transport for http(s) and
+    # object-store paths (read_pdf('https://…') and friends). Autoloading is
+    # off (lock_down), so every duckdb source LOADs it next to its own
+    # extensions. Also lets a query-only pipeline read remote csv/parquet/json.
     "httpfs": "core",
 }
+
+# The remote filesystems a duckdb source may read once the connection is
+# locked down: httpfs's schemes and gdrive's. No local path is among them,
+# so a query cannot read the worker's files, its /proc or its secrets; only
+# the run's own spill directory and the CA bundle httpfs verifies TLS with
+# stay reachable.
+_REMOTE_PREFIXES = (
+    "http://",
+    "https://",
+    "s3://",
+    "s3a://",
+    "s3n://",
+    "r2://",
+    "gcs://",
+    "gs://",
+    "hf://",
+    "gdrive://",
+)
+_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
 
 # An extension name is interpolated into LOAD/ATTACH statements, so it must
 # be a bare identifier — everything else is refused before touching SQL.
@@ -519,7 +542,8 @@ def source_extensions(pipeline_name: str, src_cfg: dict[str, Any]) -> list[str]:
     both loaded, ``read_pdf('gdrive://id:…')`` reaches the gdrive filesystem
     (it asks for the secret) where ``pdf`` alone reports "No such file or
     directory". Core extensions are the exception that hid this — httpfs
-    autoloads, so a PDF at an http(s) URL always worked.
+    autoloads, so a PDF at an http(s) URL always worked. Since 0.24.3 nothing
+    autoloads (lock_down); load_extensions LOADs httpfs for every source.
 
     Ordered rather than a set because the primary extension is what ATTACH
     names as its TYPE and what a CREATE SECRET defaults its type to.
@@ -610,7 +634,18 @@ def _connect(pipeline_id: str) -> Any:
     """
     import duckdb
 
-    ddb_config: dict[str, Any] = {}
+    spill = _spill_dir(pipeline_id)
+    # Extensions are loaded by name only (load_extensions): nothing installs
+    # or loads itself because a query called it. Persistent secrets live in
+    # the run's own (empty, wiped) spill directory rather than the worker's
+    # ~/.duckdb: the mysql scanner looks the secret storage up on ATTACH and
+    # fails without one (allow_persistent_secrets=false breaks it), and
+    # after lock_down the default directory is unreadable anyway.
+    ddb_config: dict[str, Any] = {
+        "autoinstall_known_extensions": False,
+        "autoload_known_extensions": False,
+        "secret_directory": os.path.join(spill, "secrets"),
+    }
     if config.DUCKDB_EXTENSION_DIR:
         ddb_config["extension_directory"] = config.DUCKDB_EXTENSION_DIR
     con = duckdb.connect(":memory:", config=ddb_config)
@@ -618,13 +653,69 @@ def _connect(pipeline_id: str) -> Any:
         con.execute(
             f"SET memory_limit = '{_sql_string(config.PIPELINE_DUCKDB_MEMORY_LIMIT)}'"
         )
-    con.execute(f"SET temp_directory = '{_sql_string(_spill_dir(pipeline_id))}'")
+    con.execute(f"SET temp_directory = '{_sql_string(spill)}'")
     if config.PIPELINE_DUCKDB_MAX_TEMP_SIZE:
         con.execute(
             "SET max_temp_directory_size = "
             f"'{_sql_string(config.PIPELINE_DUCKDB_MAX_TEMP_SIZE)}'"
         )
     return con
+
+
+def load_extensions(label: str, con: Any, extensions: list[str]) -> None:
+    """LOAD a source's extensions, plus httpfs when it is installed.
+
+    Only the baked set (SUPPORTED_DUCKDB_EXTENSIONS) and what is statically
+    linked into the duckdb wheel (json, parquet, icu, ...) may be named:
+    autoinstall is off, and an extension nobody classified could add
+    functions read_query does not know to refuse.
+    """
+    rows = con.execute(
+        "SELECT extension_name, install_mode = 'STATICALLY_LINKED', installed "
+        "FROM duckdb_extensions()"
+    ).fetchall()
+    builtin = {name for name, static, _ in rows if static}
+    installed = {name for name, _, inst in rows if inst}
+    for name in extensions:
+        if name not in SUPPORTED_DUCKDB_EXTENSIONS and name not in builtin:
+            raise ValueError(
+                f"Pipeline {label!r}: DuckDB extension {name!r} is not one this "
+                "worker ships; supported: "
+                + ", ".join(sorted(SUPPORTED_DUCKDB_EXTENSIONS))
+                + ". Nothing was run."
+            )
+    wanted = [n for n in extensions if n not in builtin]
+    # The image always bakes httpfs; a dev checkout without it simply has no
+    # remote reads.
+    if "httpfs" in installed:
+        wanted.append("httpfs")
+    for name in dict.fromkeys(wanted):
+        try:
+            con.execute(f"LOAD {name}")
+        except Exception as exc:
+            raise ValueError(
+                f"Pipeline {label!r}: failed to load DuckDB extension {name!r}: {exc}"
+            ) from exc
+
+
+def lock_down(con: Any) -> None:
+    """Close the connection to everything but the source and remote paths.
+
+    Runs after LOAD, SECRET and ATTACH and before any user query: local file
+    access is limited to the run's spill directory (and the CA bundle httpfs
+    needs), external access can no longer be widened, and the configuration
+    is locked so a query cannot undo any of it — not the extension settings
+    from _connect either. A query can then read the attached source and
+    remote paths, never the worker's own files or environment
+    (/proc/self/environ).
+    """
+    spill = con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0]
+    con.execute("SET allowed_directories = ?", [[spill, *_REMOTE_PREFIXES]])
+    con.execute(
+        "SET allowed_paths = ?", [[p for p in _CA_BUNDLES if os.path.exists(p)]]
+    )
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
 
 
 def _stream_batches(
@@ -725,20 +816,6 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
     extensions = source_extensions(cfg.name, src_cfg)
     # The one ATTACH names as its TYPE, and the default type of a secret.
     extension = extensions[0]
-    for name in extensions:
-        if name not in SUPPORTED_DUCKDB_EXTENSIONS:
-            # Not fatal on purpose: the image only *bakes* the supported set,
-            # but DuckDB can still autoinstall a signed extension over the
-            # box's open 443 — a self-hoster's escape hatch. The FairTier API
-            # enforces its own allowlist at save time.
-            logger.warning(
-                "Pipeline %s: extension %r is not in the baked set %s; "
-                "DuckDB will try to install it at run time",
-                cfg.name,
-                name,
-                sorted(SUPPORTED_DUCKDB_EXTENSIONS),
-            )
-
     tables = src_cfg.get("tables")
     if not tables:
         raise ValueError(
@@ -765,15 +842,7 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
             )
 
     con = _connect(cfg.id)
-
-    for name in extensions:
-        try:
-            con.execute(f"LOAD {name}")
-        except Exception as exc:
-            raise ValueError(
-                f"Pipeline {cfg.name!r}: failed to load DuckDB extension "
-                f"{name!r}: {exc}"
-            ) from exc
+    load_extensions(cfg.name, con, extensions)
 
     secret = cfg.source_credentials.get("secret")
     if secret:
@@ -794,6 +863,8 @@ def build_duckdb_source(cfg: PipelineConfig) -> Any:
         con.execute(
             f"ATTACH '{_sql_string(rendered)}' AS src (TYPE {extension}, READ_ONLY)"
         )
+
+    lock_down(con)
 
     batch_rows = config.DATA_WRITER_CHUNK_ROWS or _DEFAULT_BATCH_ROWS
     return [_table_resource(cfg.name, con, table, batch_rows) for table in tables]
