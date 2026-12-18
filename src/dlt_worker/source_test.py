@@ -131,7 +131,7 @@ def _probe_duckdb(test: SourceTest) -> tuple[str, list[str]]:
             name = str(table.get("name") or "")
             query = table.get("query") or f"SELECT * FROM src.{_quote_ident(name)}"
             try:
-                query = read_query(name, query)
+                query = read_query(name, str(query))
             except ValueError as exc:
                 ok, line = False, str(exc)
             else:

@@ -324,6 +324,38 @@ class TestReadQuery:
             "SELECT 1) AS x; DROP TABLE t; SELECT * FROM (SELECT 1",
             "does not parse",
         ),
+        # DuckDB runs a writing CTE even when nothing reads it.
+        "copy_cte": (
+            "WITH x AS (COPY (SELECT 1) TO 'out.csv') SELECT 1",
+            "holds COPY",
+        ),
+        "insert_cte": (
+            "WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x",
+            "holds INSERT",
+        ),
+        "delete_cte_in_subquery": (
+            "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x)",
+            "holds DELETE",
+        ),
+        "update_cte": (
+            "WITH x AS (UPDATE t SET id = 7 RETURNING *) SELECT * FROM x",
+            "holds UPDATE",
+        ),
+        "copy_cte_before_pivot_in": (
+            (
+                "WITH x AS (COPY (SELECT 1) TO 'out.csv') "
+                "PIVOT (SELECT 'a' AS c, 1 AS v) ON c IN ('a') USING sum(v)"
+            ),
+            "holds COPY",
+        ),
+        # A PIVOT without IN runs its enum statements before any binding.
+        "copy_cte_before_pivot": (
+            (
+                "WITH x AS (COPY (SELECT 1) TO 'out.csv') "
+                "PIVOT (SELECT 'a' AS c, 1 AS v) ON c USING sum(v)"
+            ),
+            "may not contain COPY",
+        ),
         "empty": ("  ;  -- nothing", "is empty"),
         "garbage": ("SELEC 1", "does not parse"),
     }
@@ -357,6 +389,62 @@ class TestReadQuery:
         msg = str(exc.value)
         assert msg.startswith("Pipeline 'duck-pipeline': table 'orders': ")
         assert "must be a read" in msg and "Nothing was run" in msg
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "WITH x AS (COPY (SELECT 1) TO '{f}') SELECT 1",
+            (
+                "WITH x AS (COPY (SELECT 1) TO '{f}') "
+                "PIVOT (SELECT 'a' AS c, 1 AS v) ON c USING sum(v)"
+            ),
+        ],
+        ids=["select", "pivot"],
+    )
+    def test_writing_cte_is_not_executed(self, tmp_path: Any, query: str) -> None:
+        target = tmp_path / "out.csv"
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [{"name": "t", "query": query.format(f=target)}],
+            }
+        )
+        with pytest.raises(ValueError, match="COPY"):
+            build_duckdb_source(cfg)
+        assert not target.exists()
+
+    def test_a_writing_cte_that_got_past_the_check_still_cannot_run(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        # The run nests every query, and DuckDB refuses a writing WITH
+        # clause below the top level: the second guard holds on its own.
+        import dlt_worker.duckdb_source as mod
+
+        target = tmp_path / "out.csv"
+        monkeypatch.setattr(mod, "_write_node", lambda _q: None)
+        cfg = _make_config(
+            source_config={
+                "extension": "json",
+                "tables": [
+                    {
+                        "name": "t",
+                        "query": f"WITH x AS (COPY (SELECT 1) TO '{target}') SELECT 1",
+                    }
+                ],
+            }
+        )
+        resources = build_duckdb_source(cfg)
+        with pytest.raises(Exception, match="top level"):
+            list(resources[0])
+        assert not target.exists()
+
+    def test_a_column_named_like_a_keyword_is_fine_in_a_select(self) -> None:
+        import duckdb
+
+        con = duckdb.connect()
+        con.sql("CREATE TABLE ev AS SELECT 1 AS load, 'delete' AS action")
+        text = read_query("t", "SELECT load, action FROM ev WHERE action = 'delete'")
+        assert con.sql(text).fetchall() == [(1, "delete")]
 
     def test_statement_is_not_executed(self, tmp_path: Any) -> None:
         # The old path ran the statement and loaded its Count row.
