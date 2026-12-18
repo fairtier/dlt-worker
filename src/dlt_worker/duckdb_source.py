@@ -245,11 +245,20 @@ def _stream_batches(
     A cursor per resource: dlt may pull resources from worker threads, and
     a duckdb cursor is a connection clone that is safe to drive
     independently of its siblings.
+
+    The reader comes from a relation (``cur.sql(...)``), not from
+    ``cur.execute(...)`` + ``cur.to_arrow_reader()``: on DuckDB 2.0 the
+    latter materialises the WHOLE result before the first batch (on 2.0.1,
+    20M synthetic rows, a 512MB memory_limit, this function's own cursor
+    and bound parameters: 1,709 MB peak RSS against 173 MB through the
+    relation), while a relation's reader streams. On 1.5.x the relation
+    path is the one that doesn't stream (16.5 GB on 1.5.6 in the same
+    probe), which is why pyproject pins duckdb to 2.x together with this. test_duckdb_source.TestStreaming fails if batches stop arriving
+    before the source is drained.
     """
     cur = con.cursor()
     try:
-        cur.execute(query, params or None)
-        reader = cur.to_arrow_reader(batch_rows)
+        reader = cur.sql(query, params=params or None).to_arrow_reader(batch_rows)
         while True:
             try:
                 batch = reader.read_next_batch()

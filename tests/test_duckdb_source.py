@@ -283,3 +283,97 @@ class TestSourceTypeDispatch:
         cfg = _make_config()
         resources = _build_source(cfg)
         assert resources[0].name == "t"
+
+
+class _CountingSource:
+    """A connection stand-in whose every cursor sees ``src``: a lazily
+    generated Arrow stream that counts how many batches DuckDB has pulled.
+
+    Registered per cursor because a registration is connection-local and
+    _stream_batches opens its own cursor — the same per-resource cursor the
+    real source uses, so this exercises that path, not the parent's.
+    """
+
+    def __init__(self, batches: int, rows_per_batch: int) -> None:
+        import duckdb
+
+        self.batches = batches
+        self.rows_per_batch = rows_per_batch
+        self.pulled = 0
+        self._con = duckdb.connect(":memory:")
+        # Fixed parallelism: how far DuckDB reads ahead of the consumer
+        # scales with its thread count, so the margin below must not
+        # depend on the CI machine's core count.
+        self._con.execute("SET threads = 2")
+
+    def _reader(self) -> Any:
+        import pyarrow as pa
+
+        schema = pa.schema([("id", pa.int64()), ("payload", pa.string())])
+
+        def gen() -> Any:
+            for i in range(self.batches):
+                self.pulled += 1
+                start = i * self.rows_per_batch
+                yield pa.record_batch(
+                    [
+                        pa.array(range(start, start + self.rows_per_batch)),
+                        pa.array(["x" * 32] * self.rows_per_batch),
+                    ],
+                    schema=schema,
+                )
+
+        return pa.RecordBatchReader.from_batches(schema, gen())
+
+    def cursor(self) -> Any:
+        cur = self._con.cursor()
+        cur.register("src", self._reader())
+        return cur
+
+
+class TestStreaming:
+    """Batches must leave DuckDB while the source is still being read.
+
+    DuckDB 2.0 regressed the execute()+to_arrow_reader() path into
+    materialising the whole result before the first batch (4.4 GB on
+    2.0.0 against 143 MB on 1.5.6, 20M rows); peak RSS is what that costs on a box, but RSS is a
+    noisy CI signal. What streaming *means* is observable exactly instead:
+    when the first batch reaches the consumer, DuckDB has pulled only a
+    read-ahead's worth of the source, not all of it. Materialising pulls
+    every batch first, so this fails deterministically, without a big
+    dataset or a memory threshold.
+    """
+
+    BATCHES = 1000
+    ROWS = 2048
+
+    def _first_batch_pull_fraction(self, table: dict[str, Any]) -> float:
+        from dlt_worker.duckdb_source import _table_resource
+
+        src = _CountingSource(self.BATCHES, self.ROWS)
+        resource = _table_resource("stream-test", src, table, self.ROWS)
+        it = iter(resource)
+        first = next(it)
+        pulled_at_first = src.pulled
+        rows = first.num_rows + sum(b.num_rows for b in it)
+        assert rows == self.BATCHES * self.ROWS  # and it still reads everything
+        return pulled_at_first / self.BATCHES
+
+    def test_full_table_streams(self) -> None:
+        frac = self._first_batch_pull_fraction(
+            {"name": "t", "query": "SELECT * FROM src"}
+        )
+        assert frac < 0.5, f"first batch arrived after {frac:.0%} of the source"
+
+    def test_incremental_pushdown_streams(self) -> None:
+        # The cursor path binds the last value as a parameter — a different
+        # code path in DuckDB's relation API, checked separately.
+        frac = self._first_batch_pull_fraction(
+            {
+                "name": "t",
+                "query": "SELECT * FROM src",
+                "cursor_column": "id",
+                "initial_value": -1,
+            }
+        )
+        assert frac < 0.5, f"first batch arrived after {frac:.0%} of the source"
