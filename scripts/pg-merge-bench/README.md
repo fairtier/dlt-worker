@@ -58,6 +58,13 @@ process may use, not from its CPU limit, and with all of a 12-thread host
 visible the same 1,000-row merge took ~60 MiB more and was OOM-killed. Two
 runs side by side want different pairs.
 
+`update` changes its rows one by one in random order, as an application's
+updates arrive. The order matters: the worker sets no `ORDER BY`, so the rows
+come back in the order they were written, and that is the order dlt cuts its
+1,000-row upsert batches in. Rows changed in key order (one `UPDATE` over a
+hash join does that) make each batch touch one or two files, the best case;
+random order makes each batch touch every file its rows can be in.
+
 The cost of a merge is in the load step, where dlt reads the whole load
 package into memory and calls PyIceberg's `upsert` once per 1,000 rows; each
 upsert rewrites every data file holding one of its rows. `STATS` is where
