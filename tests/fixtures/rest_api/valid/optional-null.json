@@ -1,0 +1,37 @@
+{
+  "description": "null where it differs from an absent key: page_number and offset paginators with total_path null (no total; stop at the first empty page).",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com"
+    },
+    "resources": [
+      {
+        "name": "pages",
+        "endpoint": {
+          "path": "pages",
+          "paginator": {
+            "type": "page_number",
+            "base_page": 1,
+            "page_param": "page",
+            "total_path": null,
+            "stop_after_empty_page": true
+          }
+        }
+      },
+      {
+        "name": "offsets",
+        "endpoint": {
+          "path": "offsets",
+          "paginator": {
+            "type": "offset",
+            "limit": 100,
+            "total_path": null,
+            "stop_after_empty_page": true
+          }
+        }
+      }
+    ]
+  }
+}

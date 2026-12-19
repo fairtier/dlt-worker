@@ -27,6 +27,7 @@ from typing import Any, LiteralString
 
 import psycopg
 from opentelemetry.trace import SpanKind
+from psycopg.types.json import Jsonb
 
 from dlt_worker import config, telemetry
 from dlt_worker.api_client import (
@@ -34,11 +35,28 @@ from dlt_worker.api_client import (
     TransformationRunReport,
     WorkflowRunReport,
     WorkflowStepRunReport,
+    run_warnings_json,
 )
 
 logger = logging.getLogger(__name__)
 
 _CONNECT_TIMEOUT_SECONDS = 10
+
+# Operations already logged as writing without a column the database lacks.
+_missing_column_logged: set[str] = set()
+
+
+def _log_missing_column_once(operation: str) -> None:
+    """Once per operation per process: the database's schema is older than
+    this worker (a workspace-api migration has not landed yet)."""
+    if operation in _missing_column_logged:
+        return
+    _missing_column_logged.add(operation)
+    logger.warning(
+        "Workspace DB has no column this worker writes (%s); writing without it"
+        " until the workspace-api migration lands",
+        operation,
+    )
 
 
 def from_env() -> WorkspaceRecorder | None:
@@ -71,13 +89,33 @@ class WorkspaceRecorder:
         params: tuple[Any, ...],
         desc: str,
         operation: str,
+        without_new_column: tuple[LiteralString, tuple[Any, ...]] | None = None,
     ) -> int | None:
         """Run one statement; returns the affected row count, None on error.
 
         ``desc`` identifies the individual write for the log (it carries the
         run id); ``operation`` is its low-cardinality kind, for the span and
-        the metric.
+        the metric. ``without_new_column`` is the same write without a column
+        a newer workspace-api migration adds: a worker can run against a
+        database that has not got it yet, and the run row must still land.
         """
+        if without_new_column is not None:
+            try:
+                return self._execute_once(query, params, desc, operation, retry=True)
+            except psycopg.errors.UndefinedColumn:
+                _log_missing_column_once(operation)
+                return self._execute(*without_new_column, desc, operation)
+        return self._execute_once(query, params, desc, operation, retry=False)
+
+    def _execute_once(
+        self,
+        query: LiteralString,
+        params: tuple[Any, ...],
+        desc: str,
+        operation: str,
+        *,
+        retry: bool,
+    ) -> int | None:
         with telemetry.tracer.start_as_current_span(
             "dlt_worker.workspace_db.write",
             kind=SpanKind.CLIENT,
@@ -96,6 +134,9 @@ class WorkspaceRecorder:
                 ) as conn:
                     rowcount = conn.execute(query, params).rowcount
             except Exception as exc:
+                if retry and isinstance(exc, psycopg.errors.UndefinedColumn):
+                    # The caller writes again without the column.
+                    raise
                 # Type only: a psycopg error quotes the failing statement,
                 # and these statements carry run parameters.
                 span.set_status(telemetry.error_status(type(exc).__name__))
@@ -132,6 +173,8 @@ class WorkspaceRecorder:
         # the whole statement with SQLSTATE 23502 — and _execute swallows
         # it, so the run would silently go unrecorded. completed_at is
         # nullable and genuinely means "not finished", so it stays NULL.
+        # warnings too: a retried row must not show the last attempt's
+        # warnings while it runs (or, if the end write is lost, after).
         self._execute(
             """
             INSERT INTO pipeline_runs (id, pipeline_id, status, started_at)
@@ -141,39 +184,72 @@ class WorkspaceRecorder:
                 started_at = EXCLUDED.started_at,
                 completed_at = NULL,
                 rows_loaded = DEFAULT,
-                error_message = DEFAULT
+                error_message = DEFAULT,
+                warnings = DEFAULT
             """,
             (run_id, pipeline_id, started_at),
             desc=f"pipeline run start {run_id}",
             operation="pipeline_run_start",
+            without_new_column=(
+                """
+                INSERT INTO pipeline_runs (id, pipeline_id, status, started_at)
+                VALUES (%s, %s, 'running', %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    status = 'running',
+                    started_at = EXCLUDED.started_at,
+                    completed_at = NULL,
+                    rows_loaded = DEFAULT,
+                    error_message = DEFAULT
+                """,
+                (run_id, pipeline_id, started_at),
+            ),
         )
 
     def record_pipeline_run_end(self, run_id: str, report: PipelineRunReport) -> None:
         # Upsert, not UPDATE: if the start write failed (db blip), the end
         # write alone still leaves a complete row behind.
+        values = (
+            run_id,
+            report.pipeline_id,
+            report.status,
+            _timestamp(report.started_at),
+            _timestamp(report.completed_at),
+            report.rows_loaded,
+            report.error_message,
+        )
+        # warnings is always written, [] included: a retried Run-now id
+        # reuses its row, and must not keep the last attempt's warnings.
+        warnings = Jsonb(run_warnings_json(report.warnings))
         self._execute(
             """
             INSERT INTO pipeline_runs
                 (id, pipeline_id, status, started_at, completed_at,
-                 rows_loaded, error_message)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                 rows_loaded, error_message, warnings)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
                 completed_at = EXCLUDED.completed_at,
                 rows_loaded = EXCLUDED.rows_loaded,
-                error_message = EXCLUDED.error_message
+                error_message = EXCLUDED.error_message,
+                warnings = EXCLUDED.warnings
             """,
-            (
-                run_id,
-                report.pipeline_id,
-                report.status,
-                _timestamp(report.started_at),
-                _timestamp(report.completed_at),
-                report.rows_loaded,
-                report.error_message,
-            ),
+            (*values, warnings),
             desc=f"pipeline run end {run_id}",
             operation="pipeline_run_end",
+            without_new_column=(
+                """
+                INSERT INTO pipeline_runs
+                    (id, pipeline_id, status, started_at, completed_at,
+                     rows_loaded, error_message)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    completed_at = EXCLUDED.completed_at,
+                    rows_loaded = EXCLUDED.rows_loaded,
+                    error_message = EXCLUDED.error_message
+                """,
+                values,
+            ),
         )
 
     def record_transformation_run_start(

@@ -47,7 +47,12 @@ src/dlt_worker/       # Application source
   scheduler_state.py  # Files mode: worker-owned last_run_at (scheduler.json)
   pipeline_runner.py  # dlt pipeline execution (child process only)
   iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back
-  nested_merge_guard.py   # Refuses a merge into nested tables that append or replace filled, before dlt reads the source
+  nested_merge_guard.py   # Refuses a merge into nested tables that append or replace filled, before dlt reads the source; checks only the resources that merge
+  rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")
+  schemas/            # rest_api_source_config.schema.json — generated, committed, vendored by workspace-api; a test fails when it drifts from the installed dlt
+  rest_api_config.py  # rest_api: old-format refusal, schema + rule checks, $secret resolution, origin binding, pipeline disposition injected as resource_defaults
+  paginator_fallback.py   # Notices per resource when dlt fell back to reading a single page (no paginator set); the run report carries it as a `paginator_fallback` warning
+  source_test.py      # "Test connection" probes (duckdb, sql_database, rest_api): read at most a row/page per table or resource, land nothing, scrubbed messages (README "Source tests")
   run_isolation.py    # Subprocess-per-run for pipelines AND dbt: releases post-run memory, contains OOM kills, keeps dlt out of the poll loop, and kills a run's whole process group at its deadline
   memory.py           # release_memory(): gc + Arrow pool + glibc malloc_trim. Three holders, three separate asks — freeing one does not free the others
   transformation_runner.py  # dbt transformation execution: clone, profile, allowlisted env, the dbt-oss binary as a subprocess (child process only)
@@ -59,9 +64,10 @@ src/dlt_worker/       # Application source
   dbt_macros/         # dbt-oss's duckdb__create_table_as + Iceberg write.parquet.row-group-size, written into the clone (DuckDB 2.0 buffers 128 MB row groups otherwise). Follows DBT_VERSION in the Dockerfile
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in
-  workspace_db.py     # Local-first run recording into the workspace Postgres database
+  workspace_db.py     # Local-first run recording into the workspace Postgres database; a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
+  fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
 ```
 

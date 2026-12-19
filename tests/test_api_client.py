@@ -14,9 +14,11 @@ import requests
 from dlt_worker.api_client import (
     APIClient,
     PipelineRunReport,
+    RunWarning,
     _parse_source_test,
     _parse_transformation_record,
     _parse_trigger_record,
+    run_warnings_json,
 )
 
 
@@ -171,6 +173,88 @@ class TestReportPipelineRun:
         assert payload["pipelineId"] == "p1"
         assert payload["status"] == "success"
         assert payload["rowsLoaded"] == 42
+
+    @staticmethod
+    def _warned_report() -> PipelineRunReport:
+        return PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+            rows_loaded=2,
+            warnings=[
+                RunWarning(
+                    code="paginator_fallback",
+                    message="resource 'orders': only the first page was read",
+                    params={"resource": "orders"},
+                )
+            ],
+        )
+
+    def test_warnings_are_sent(self) -> None:
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+
+        assert client.report_pipeline_run(self._warned_report()) is True
+        payload = client._session.post.call_args.kwargs["json"]
+        assert payload["warnings"] == [
+            {
+                "code": "paginator_fallback",
+                "message": "resource 'orders': only the first page was read",
+                "params": {"resource": "orders"},
+            }
+        ]
+
+    def test_no_warnings_no_field(self) -> None:
+        """proto3 JSON: an empty repeated field is left out."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        report.warnings = []
+        assert client.report_pipeline_run(report) is True
+        assert "warnings" not in client._session.post.call_args.kwargs["json"]
+
+    def test_warnings_only_add_a_field(self) -> None:
+        """The old fields are unchanged, so an API that discards the unknown
+        field (Connect JSON) reads the same run as before."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        client.report_pipeline_run(report)
+        with_warnings = client._session.post.call_args.kwargs["json"]
+        report.warnings = []
+        client.report_pipeline_run(report)
+        without = client._session.post.call_args.kwargs["json"]
+        assert {k: v for k, v in with_warnings.items() if k != "warnings"} == without
+
+    def test_warnings_are_normalized_as_workspace_api_stores_them(self) -> None:
+        """The same bounds as workspace-api's normalizeRunWarnings, so what
+        the worker writes locally is what the API would store."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        report.warnings = [
+            RunWarning(
+                code="paginator_fallback",
+                message="m" * 2001,
+                params={"rows": 3, "resource": "r" * 501},  # ty: ignore[invalid-argument-type]
+            ),
+            RunWarning(code="Not-Snake", message="dropped"),
+            *[RunWarning(code=f"w{i}", message="x") for i in range(120)],
+        ]
+        client.report_pipeline_run(report)
+        sent = client._session.post.call_args.kwargs["json"]["warnings"]
+        assert len(sent) == 100
+        assert sent[0] == {
+            "code": "paginator_fallback",
+            "message": "m" * 2000 + "\u2026",
+            "params": {"resource": "r" * 500 + "\u2026", "rows": "3"},
+        }
+        assert sent[1] == {"code": "w0", "message": "x"}  # no params: none sent
 
     def test_http_error_returns_false_and_unhealthy(self) -> None:
         client = _make_client()
@@ -1020,3 +1104,42 @@ class TestReportWorkflowRunErrors:
             )
         )
         assert result is ReportResult.TRANSIENT
+
+
+class TestRunWarningsJson:
+    """run_warnings_json against workspace-api's normalizeRunWarnings."""
+
+    def test_the_twenty_params_kept_are_the_first_in_key_order(self) -> None:
+        params = {f"k{i:02d}": "v" for i in range(25)}
+        (w,) = run_warnings_json([RunWarning(code="c", message="m", params=params)])
+        assert list(w["params"]) == [f"k{i:02d}" for i in range(20)]
+
+    def test_the_cap_counts_stored_keys_like_go(self) -> None:
+        """Two long keys cut to the same 500 characters store one key; Go
+        keeps taking keys until 20 are stored, so a 21st input survives."""
+        params = {"a" * 500 + "x": "1", "a" * 500 + "y": "2"}
+        params |= {f"b{i:02d}": "v" for i in range(19)}
+        (w,) = run_warnings_json([RunWarning(code="c", message="m", params=params)])
+        assert len(w["params"]) == 20
+        assert w["params"]["a" * 500 + "…"] == "2"  # the later key wins
+        assert "b18" in w["params"]
+
+    def test_limits_are_inclusive_and_count_characters(self) -> None:
+        exact = run_warnings_json(
+            [RunWarning(code="c", message="č" * 2000, params={"k" * 500: "v" * 500})]
+        )
+        assert exact == [
+            {"code": "c", "message": "č" * 2000, "params": {"k" * 500: "v" * 500}}
+        ]
+        (cut,) = run_warnings_json([RunWarning(code="c", message="č" * 2001)])
+        assert cut["message"] == "č" * 2000 + "…"
+
+    def test_codes_must_be_snake_case(self) -> None:
+        codes = ["ok_1", "Bad", "1bad", "bad-code", "a" * 64, "a" * 65, "x\n", ""]
+        kept = run_warnings_json([RunWarning(code=c, message="m") for c in codes])
+        assert [w["code"] for w in kept] == ["ok_1", "a" * 64]
+
+    def test_invalid_codes_do_not_count_toward_the_cap(self) -> None:
+        warnings = [RunWarning(code="Bad", message="m")] * 5
+        warnings += [RunWarning(code=f"w{i}", message="m") for i in range(100)]
+        assert len(run_warnings_json(warnings)) == 100

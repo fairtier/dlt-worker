@@ -1,0 +1,37 @@
+{
+  "description": "client.paginator takes no null (the overlay replaces dlt's Optional); leave the key out for no paginator.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com/v1/",
+      "auth": {
+        "type": "api_key",
+        "name": "X-API-Key",
+        "location": "header",
+        "api_key": {
+          "$secret": "api_key"
+        }
+      },
+      "paginator": null
+    },
+    "resources": [
+      {
+        "name": "orders",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "orders",
+          "data_selector": "data"
+        }
+      },
+      {
+        "name": "order_items",
+        "write_disposition": "append",
+        "endpoint": {
+          "path": "orders/{resources.orders.id}/items"
+        }
+      }
+    ]
+  },
+  "expect_field": "client.paginator"
+}

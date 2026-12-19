@@ -18,6 +18,7 @@ from __future__ import annotations
 import enum
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -89,6 +90,68 @@ class PipelineTrigger:
 
 
 @dataclass
+class RunWarning:
+    """Something a run that succeeded wants the user to know.
+
+    ``code`` is stable snake_case (the Console words known codes itself);
+    ``message`` is the English text shown for a code it does not know;
+    ``params`` are the values the wording needs (``{"resource": "orders"}``).
+    """
+
+    code: str
+    message: str
+    params: dict[str, str] = field(default_factory=dict)
+
+
+# workspace-api's normalizeRunWarnings (workspace/run_warnings.go), mirrored:
+# the worker writes pipeline_runs directly as well as through the API, and
+# both must hold the same thing.
+_MAX_RUN_WARNINGS = 100
+_MAX_RUN_WARNING_MESSAGE = 2000
+_MAX_RUN_WARNING_PARAMS = 20
+_MAX_RUN_WARNING_PARAM = 500
+_RUN_WARNING_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Go's truncateRunes: at most ``limit`` characters, then an ellipsis."""
+    return text if len(text) <= limit else text[:limit] + "\u2026"
+
+
+def run_warnings_json(warnings: list[RunWarning]) -> list[dict[str, Any]]:
+    """Warnings as stored and sent: a code that is not snake_case drops the
+    warning, every param becomes a string, the list (100), the params (20,
+    in key order), messages (2000) and param keys and values (500
+    characters) are bounded, and ``params`` is left out when empty."""
+    out: list[dict[str, Any]] = []
+    for w in warnings:
+        if len(out) == _MAX_RUN_WARNINGS:
+            break
+        code = w.code if isinstance(w.code, str) else str(w.code)
+        if not _RUN_WARNING_CODE.fullmatch(code):
+            continue
+        params = {str(k): v for k, v in w.params.items()}
+        # Go's loop: the cap counts stored keys, and two keys cut to the
+        # same 500 characters store one (the later wins).
+        bounded: dict[str, str] = {}
+        for k in sorted(params):
+            if len(bounded) == _MAX_RUN_WARNING_PARAMS:
+                break
+            v = params[k]
+            bounded[_truncate(k, _MAX_RUN_WARNING_PARAM)] = _truncate(
+                v if isinstance(v, str) else str(v), _MAX_RUN_WARNING_PARAM
+            )
+        entry: dict[str, Any] = {
+            "code": code,
+            "message": _truncate(str(w.message), _MAX_RUN_WARNING_MESSAGE),
+        }
+        if bounded:
+            entry["params"] = bounded
+        out.append(entry)
+    return out
+
+
+@dataclass
 class PipelineRunReport:
     pipeline_id: str
     status: str  # "running", "success", or "failed"
@@ -97,6 +160,7 @@ class PipelineRunReport:
     rows_loaded: int = 0
     error_message: str = ""
     run_id: str = ""
+    warnings: list[RunWarning] = field(default_factory=list)
 
 
 @dataclass
@@ -680,19 +744,22 @@ class APIClient:
         Returns True on success, False on failure.
         """
         url = f"{self.base_url}/pipeline.v1.PipelineService/ReportPipelineRun"
+        payload: dict[str, Any] = {
+            "pipelineId": report.pipeline_id,
+            "status": report.status,
+            "startedAt": report.started_at,
+            "completedAt": report.completed_at,
+            "rowsLoaded": report.rows_loaded,
+            "errorMessage": report.error_message,
+            "runId": report.run_id,
+        }
+        warnings = run_warnings_json(report.warnings)
+        if warnings:
+            payload["warnings"] = warnings
+        # An API older than the warnings field still takes the report: the
+        # Connect JSON codec discards unknown fields.
         try:
-            resp = self._post(
-                url,
-                {
-                    "pipelineId": report.pipeline_id,
-                    "status": report.status,
-                    "startedAt": report.started_at,
-                    "completedAt": report.completed_at,
-                    "rowsLoaded": report.rows_loaded,
-                    "errorMessage": report.error_message,
-                    "runId": report.run_id,
-                },
-            )
+            resp = self._post(url, payload)
             resp.raise_for_status()
             self._mark_healthy()
             return True

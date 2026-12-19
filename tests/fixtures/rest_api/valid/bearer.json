@@ -1,0 +1,21 @@
+{
+  "description": "Bearer auth with a secret token; a resource without endpoint uses its name as the path.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com",
+      "auth": {
+        "type": "bearer",
+        "token": {
+          "$secret": "token"
+        }
+      }
+    },
+    "resources": [
+      {
+        "name": "posts"
+      }
+    ]
+  }
+}

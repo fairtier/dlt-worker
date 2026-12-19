@@ -137,10 +137,103 @@ See [Observability](#observability) for what is emitted.
 The control plane provides pipeline configurations that specify one of these source types:
 
 - **`sql_database`** -- Reads from SQL databases (PostgreSQL, MySQL, etc.) via [dlt's sql_database source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/sql_database). Supports incremental loading with cursor-based tracking.
-- **`rest_api`** -- Reads from HTTP/REST APIs via [dlt's rest_api source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/rest_api). Supports pagination, auth (bearer, OAuth2, HTTP basic), and incremental loading.
+- **`rest_api`** -- Reads from HTTP/REST APIs via [dlt's rest_api source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/rest_api). `source_config` **is** a dlt `RESTAPIConfig` in JSON (`client`, `resources`, `resource_defaults`), handed to dlt whole; credentials are `{"secrets": {"<name>": "<value>"}}`, referenced from the config as `{"$secret": "<name>"}`. See [The rest_api format](#the-rest_api-format).
 - **`filesystem`** -- Reads files from S3-compatible storage via [dlt's filesystem source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/filesystem).
 - **`duckdb`** -- Reads through a [DuckDB extension](https://duckdb.org/docs/stable/core_extensions/overview) and streams Arrow batches into the normal dlt load path. Config: `extension` (the image bakes `mysql`, `mssql`, `pdf`, `webbed`, `gdrive` (a `gdrive://` virtual filesystem for the readers), and the `httpfs` helper, loaded for every source; besides those, only what the `duckdb` wheel links in statically (`json`, `parquet`, `icu`, `core_functions`). Any other name fails the run before anything connects: nothing is installed or autoloaded at run time) or `extensions` (a list, for when one extension's reader has to run over another's filesystem: `["gdrive", "pdf"]` reads a PDF in Google Drive, because DuckDB autoloads no community extension's functions — ordered, the first is the ATTACH `TYPE` and a secret's default type). Exactly one of the two, never both. `attach` (optional ATTACH template with `{placeholder}`s, attached read-only as `src`), `tables` (required; each with `name`, optional `query` defaulting to `SELECT * FROM src."<name>"` and refused before anything runs unless DuckDB parses it as one read (SELECT in any form: WITH, FROM-first, VALUES, PIVOT, ...; a trailing `;` or comment is fine; a `WITH` clause that writes, such as `COPY` or `INSERT`, is refused too, and so are functions that write, change the engine, hand out secrets or run SQL from a string (`mssql_scan*`, `mssql_exec*`, `mysql_query`, `mysql_execute`, `write_blob`, `remove_file`, `move_file`, the `pdf_*` tools that take an output path, `query`, `enable_logging`, `duckdb_secrets`, …; the list is `_WRITE_FUNCTIONS` in `duckdb_source.py`, and the image build fails if a baked extension adds a function that is classified neither as a read nor a write) — `mssql_scan` and `mysql_query` write even through the read-only `src`, so a source's tables are read as `src.<table>`), optional `cursor_column`/`initial_value` for incremental loading, optional `primary_key` for merge). Credentials: `attach_params` (fills the ATTACH `{placeholder}`s) and/or `secret` (rendered as a DuckDB `CREATE SECRET`, `type` defaulting to the extension name). Extensions open a file named in a secret or connection-string parameter themselves, before the lock below (gdrive's `KEY_FILE`, mssql's `krb5_*file`, mysql's `ssl_*`), so before anything connects the options known to read a file or start Kerberos are refused by name wherever they appear (mysql `ssl_*` and `socket`, mssql `krb5_*`, `authenticator`, integrated/trusted auth; `ssl_ca` may name the system CA bundle), and so is a local path as the value of any other parameter but the opaque credentials (`password`, `*_token`, `*_secret`, ...). Give a key's content, not a path to it. Extraction runs in a bounded in-memory DuckDB (`PIPELINE_DUCKDB_*` knobs) that spills to disk rather than growing. Once the extensions are loaded, the secret created and the source attached, that DuckDB is locked: no local file is readable but its own spill directory and the CA bundle (so not the worker's environment or files), remote reads go only through `http(s)://`, the object-store schemes and `gdrive://`, and a query cannot change a setting, load an extension or reopen external access. The worker's own storage keys, which httpfs picks up from `AWS_*`, are cleared before the lock: an object-store read is signed only with the keys the pipeline's own `secret` names. What stays open is the network: an `http(s)://` read reaches whatever the worker pod can reach. All of this keeps a query away from the worker's files and keys, not from the source: the checks are a guard, and the boundary is the database user in `attach_params`/`secret`. Give the source a user that can only read what the pipeline should load; with that user, a query that slips past the checks still cannot change the source. That DuckDB is the image's `duckdb` wheel, 2.x since 0.24.0, so a `query` is DuckDB 2.0 SQL: a few 1.5 expressions now mean something else or fail (`~`, `!`, `X'…'` literals, lambdas with `->`; the [migration guide](https://duckdb.org/docs/2.0/operations_manual/migration) has the list).
 - **`google_sheets`** -- Reads spreadsheet ranges via the [Google Sheets API v4](https://developers.google.com/sheets/api) (read-only scope). Config: `spreadsheet_url_or_id` (required), `range_names` (optional -- tab names, `Tab!A1:D` ranges, or named ranges; defaults to every tab). Credentials: exactly one of `oauth` (a `{client_id, client_secret, refresh_token}` delegated-user grant from the "Sign in with Google" flow — the FairTier API injects the central client pair before serving) or `service_account_key` (a GCP service-account key JSON; share the spreadsheet read-only with the key's `client_email`). The first row of each range is used as the header row; one table is loaded per range.
+
+## The rest_api format
+
+workspace-api owns the format: what a `rest_api` pipeline's `source_config` and
+credentials may contain, and why, is in its
+[`docs/pipeline-sources.md`](https://github.com/fairtier/workspace-api/blob/master/docs/pipeline-sources.md).
+In short: `source_config` is dlt's `RESTAPIConfig`
+(`dlt/sources/rest_api/typing.py`) as JSON, so anything dlt documents for
+`client`, `resources` and `resource_defaults` works, except what only Python can
+say (callables, sessions, `processing_steps`; `null` only in paginator configs, where `"total_path": null` means "no total") and what FairTier decides itself
+(`table_format`, `file_format`, `resource_defaults.write_disposition`, merge
+strategies other than `upsert` and `insert-only`). A credential is never written
+into the config: it is a `{"$secret": "<name>"}` reference, and the secret
+fields of every auth type and every header or param named like a credential
+must be one: `authorization`, `proxy-authorization` and `cookie` (the whole
+name), `*key*`, `*token*`, `*secret*`, `*password*` (anywhere in it), and
+`auth` as a name part of its own (`X-Auth`, `x_auth_token`, `authKey`, not
+`author`, `authority`, `oauth_callback` or `aUth`). Name parts are split on
+`-`, `_`, `.` and where a lowercase ASCII letter meets an uppercase one; a
+whole-name match ignores case. A header or param name with a control
+character in it is refused.
+The format before this one (top-level `base_url`, `auth_method`, `pagination`,
+...) is refused with a message that says what to move where; it is not migrated.
+
+What the worker owns:
+
+- **One schema, generated.** [`rest_api_schema.py`](./src/dlt_worker/rest_api_schema.py)
+  walks dlt's TypedDicts and `Literal`s from `RESTAPIConfig` and lays FairTier's
+  rules over them. The output is committed at
+  [`src/dlt_worker/schemas/rest_api_source_config.schema.json`](./src/dlt_worker/schemas/rest_api_source_config.schema.json)
+  (JSON Schema draft 2020-12, RE2-compatible patterns) and ships in the image.
+  workspace-api vendors it and validates saves with it in Go, so a save and a
+  run refuse the same configs.
+- **Regenerating it.** After a dlt bump, or a change to the overlay:
+  `uv run python -m dlt_worker.rest_api_schema`, commit the file, and move
+  workspace-api's `DLT_WORKER_VERSION` pin to that commit or tag.
+  `test_the_committed_schema_is_what_the_installed_dlt_generates` fails in CI
+  until you do; the generator itself fails when dlt adds a paginator, auth type
+  or merge strategy the overlay does not place yet.
+- **The shared corpus.** `tests/fixtures/rest_api/{valid,invalid}/*.json`
+  (`description`, `write_disposition`, `merge_strategy`, `source_config`, and
+  in an invalid case `expect_field`, the field the error must name). Both repos
+  run it; every valid case is also built by dlt's `rest_api_source` here and
+  each resource extracted against a stubbed API, so a config value that
+  crashes dlt is caught. That covers what the corpus covers, not every
+  combination dlt might refuse.
+- **Checks before a run or a probe** ([`rest_api_config.py`](./src/dlt_worker/rest_api_config.py)):
+  the schema; the rules a schema cannot state (a merging resource has a
+  `primary_key`, its own or `resource_defaults`'; resource names are unique;
+  `resolve` params and `{resources.X.field}` placeholders name a resource;
+  `client.base_url` is absolute http(s) with no user or password in it; every
+  path dlt will request (a bare-string resource, a resource's name, an
+  endpoint's path) stays on `base_url`'s origin if it is absolute, and none
+  starts with a placeholder or carries whitespace dlt would strip; an
+  endpoint's own OAuth `access_token_url` is on an origin the secrets were
+  entered for; the pipeline's `write_disposition` is append, replace or merge
+  and its `merge_strategy` upsert or insert-only); every referenced secret has
+  a string value; and the secrets are only sent where they were entered for.
+  workspace-api stores `origins` (the origins of `client.base_url` and of
+  `client.auth.access_token_url`) next to the secrets when they are saved, and
+  attaches them to a probe too (for secrets typed into the test, the config's
+  own); a config whose origins have moved is refused until the secrets are
+  entered again. A failed check is a failed run
+  whose message names the field; nothing was built or requested.
+- **Write disposition.** The pipeline's `write_disposition` / `merge_strategy`
+  is injected as `resource_defaults.write_disposition`, and `pipeline.run()` gets
+  none, so a resource's own `write_disposition` wins. The
+  [nested-merge guard](#switching-a-pipeline-with-nested-data-to-merge) runs
+  when any resource merges, and checks only those resources' tables.
+- **Error text** is scrubbed with the secrets, not with `origins`: those are
+  addresses, and scrubbing them would hide the base URL from every message.
+- **Single-page fallback.** With no paginator set, dlt guesses one and, when it
+  cannot, reads one page and only logs a warning. The worker notices this per
+  resource ([`paginator_fallback.py`](./src/dlt_worker/paginator_fallback.py))
+  and reports it as a run warning: the run still succeeds, and its report
+  carries `{"code": "paginator_fallback", "message": "<English text>",
+  "params": {"resource": "<name>"}}` to the API (`ReportPipelineRun.warnings`)
+  and to the workspace database (`pipeline_runs.warnings`); it is also logged
+  and put on the span. Codes are stable snake_case; `message` is what the
+  Console shows for a code it does not know. Warnings are bounded as
+  workspace-api stores them (a code that is not snake_case drops the
+  warning; params become strings; at most 100 warnings, 20 params each,
+  messages cut at 2000 characters and param keys and values at 500), the
+  same for the API report and the direct database write. They are scrubbed like error
+  messages. An API older than the field still takes the report (Connect's
+  JSON codec discards unknown fields); a workspace database older than
+  workspace-api migration 000011 gets the run row without them (logged once).
+
+Known limit: a paginator that follows next-page URLs from the response
+(`json_link`, `header_link`) can be sent to another host, and dlt's client sends
+its auth along. That cannot be checked before a run. The same holds for a
+`{resources.X.field}` value inside a path, which comes from a response; a path
+may not start with one, so the host is always the configured one.
 
 ## Merging into a table somebody deleted rows from
 
@@ -218,9 +311,17 @@ one statement, so two overlapping polls never probe the same source twice.
 
 A probe opens the source, reads **at most one row per table** (10 tables at
 most), lands nothing, and reports a line per table — "connected" and "connected,
-and the table you named is there" being different answers. `duckdb` and
-`sql_database` have probes; any other type reports that it cannot be tested
-here. Every message goes through the same credential scrubber a failed run does.
+and the table you named is there" being different answers. `duckdb`,
+`sql_database` and `rest_api` have probes; any other type reports that it cannot
+be tested here. Every message goes through the same credential scrubber a failed
+run does.
+
+A `rest_api` probe runs the same checks as a run, builds the source and reads
+**one page per resource** (a child resource reads for the parents on its
+parent's first page), outside any dlt pipeline, and reports the rows read per
+resource. A test has no pipeline disposition, so only a resource's own merge is
+checked for a primary key. The origin check applies as in a run: the probe's
+credentials must carry `origins`.
 
 ## Transformations (dbt)
 

@@ -1,0 +1,19 @@
+{
+  "description": "endpoint.path may not be null (dlt cannot build it); leave it out to use the resource name.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com"
+    },
+    "resources": [
+      {
+        "name": "posts",
+        "endpoint": {
+          "path": null
+        }
+      }
+    ]
+  },
+  "expect_field": "resources[0].endpoint.path"
+}

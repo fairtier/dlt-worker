@@ -381,3 +381,35 @@ def test_making_the_missing_column_optional_would_duplicate_rows(
     rows = lake.rows()
     assert len(rows["orders"]) == 12
     assert len(rows["orders__items"]) == 34  # 24 and the 10 old ones
+
+
+def test_merging_resources() -> None:
+    """Which resources the guard checks: all of them when run() is given the
+    pipeline's merge, only the merging ones when each keeps its own."""
+
+    def res(name: str, disposition: Any) -> Any:
+        return dlt.resource([{"id": 1}], name=name, write_disposition=disposition)
+
+    source = [
+        res("a", "append"),
+        res("m", "merge"),
+        res("u", {"disposition": "merge", "strategy": "upsert"}),
+        res("r", "replace"),
+    ]
+    names = lambda rs: [r.name for r in rs]
+    assert names(nested_merge_guard.merging_resources(source)) == ["m", "u"]
+    assert names(nested_merge_guard.merging_resources(source, "merge")) == [
+        "a",
+        "m",
+        "u",
+        "r",
+    ]
+    assert nested_merge_guard.merging_resources(source, "append") == []
+    assert (
+        len(
+            nested_merge_guard.merging_resources(
+                source, {"disposition": "merge", "strategy": "upsert"}
+            )
+        )
+        == 4
+    )

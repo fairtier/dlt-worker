@@ -1,0 +1,26 @@
+{
+  "description": "Demo 'incremental-posts': jsonplaceholder posts, incremental on id, replace.",
+  "write_disposition": "replace",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://jsonplaceholder.typicode.com",
+      "paginator": {
+        "type": "single_page"
+      }
+    },
+    "resources": [
+      {
+        "name": "posts",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "posts",
+          "incremental": {
+            "cursor_path": "id",
+            "initial_value": 0
+          }
+        }
+      }
+    ]
+  }
+}

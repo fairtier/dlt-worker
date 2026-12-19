@@ -51,6 +51,8 @@ def probe_source(test: SourceTest) -> SourceTestReport:
             message, details = _probe_duckdb(test)
         elif test.source_type == "sql_database":
             message, details = _probe_sql_database(test)
+        elif test.source_type == "rest_api":
+            message, details = _probe_rest_api(test)
         else:
             return _failed(
                 test, f"testing a {test.source_type!r} source is not supported here"
@@ -66,16 +68,26 @@ def probe_source(test: SourceTest) -> SourceTestReport:
         logger.info(
             "Source test %s failed: %s",
             test.id,
-            scrub.scrub_credentials(text, test.source_credentials),
+            scrub.scrub_credentials(text, _scrub_set(test)),
         )
         return _failed(test, text)
+
+
+def _scrub_set(test: SourceTest) -> dict[str, Any]:
+    # A rest_api pipeline's origins are addresses, not secrets (see
+    # rest_api_config.scrubbable).
+    if test.source_type == "rest_api":
+        from dlt_worker.rest_api_config import scrubbable
+
+        return scrubbable(test.source_credentials)
+    return test.source_credentials
 
 
 def _failed(test: SourceTest, message: str) -> SourceTestReport:
     return SourceTestReport(
         id=test.id,
         status="failed",
-        message=scrub.scrub_credentials(message, test.source_credentials),
+        message=scrub.scrub_credentials(message, _scrub_set(test)),
         details=[],
     )
 
@@ -225,3 +237,62 @@ def _probe_sql_database(test: SourceTest) -> tuple[str, list[str]]:
     if not wanted:
         return f"Connected. {len(existing)} tables visible", details
     return f"Connected. All {len(wanted)} configured table(s) found", details
+
+
+def _probe_rest_api(test: SourceTest) -> tuple[str, list[str]]:
+    """Check the config as a run would, then read one page per resource.
+
+    Nothing lands: the resources are iterated outside any dlt pipeline. A
+    child resource reads from the one page its parent read. The pipeline's
+    write disposition is not part of a test, so only a resource's own merge
+    is checked for a primary key here; the save checks the rest.
+    """
+    from dlt.sources.rest_api import rest_api_source
+
+    from dlt_worker import rest_api_config
+
+    creds = test.source_credentials
+    prepared = rest_api_config.prepare(
+        test.source_config,
+        creds,
+        # As a run: the sender attaches the origins the secrets were entered
+        # for (for secrets typed into this test, the config's own).
+    )
+    source = rest_api_source(prepared)  # ty: ignore[invalid-argument-type]
+    names = list(source.resources)
+    details: list[str] = []
+    failures: list[str] = []
+    for name in names[:MAX_PROBED_TABLES]:
+        try:
+            rows = _first_page_rows(source.resources[name])
+        except Exception as exc:  # noqa: BLE001 — reported, not raised
+            line = f"{name}: {_root_text(exc)}"
+            failures.append(line)
+        else:
+            line = f"{name}: {rows} row(s) read, first page only"
+        details.append(line)
+    if len(names) > MAX_PROBED_TABLES:
+        details.append(f"({len(names) - MAX_PROBED_TABLES} more resources not checked)")
+    if failures:
+        raise ValueError("; ".join(failures))
+    return f"Read the first page of {len(details)} resource(s)", details
+
+
+def _first_page_rows(resource: Any) -> int:
+    """Rows in one page of ``resource``; a child resource reads for the
+    parents on its parent's first page."""
+    rows = 0
+    for item in resource.add_limit(1):
+        rows += len(item) if isinstance(item, list) else 1
+    return rows
+
+
+def _root_text(exc: BaseException) -> str:
+    """dlt wraps a request's error (ResourceExtractionError around the
+    HTTPError); the cause is the part worth reading."""
+    seen: set[int] = set()
+    current: BaseException = exc
+    while current.__cause__ is not None and id(current) not in seen:
+        seen.add(id(current))
+        current = current.__cause__
+    return f"{type(current).__name__}: {current}"

@@ -1,0 +1,18 @@
+{
+  "description": "dlt's bearer shorthand: a token without a type.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com",
+      "auth": {
+        "token": {
+          "$secret": "token"
+        }
+      }
+    },
+    "resources": [
+      "posts"
+    ]
+  }
+}

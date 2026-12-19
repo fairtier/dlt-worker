@@ -1,0 +1,25 @@
+{
+  "description": "No client.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "resources": [
+      {
+        "name": "orders",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "orders",
+          "data_selector": "data"
+        }
+      },
+      {
+        "name": "order_items",
+        "write_disposition": "append",
+        "endpoint": {
+          "path": "orders/{resources.orders.id}/items"
+        }
+      }
+    ]
+  },
+  "expect_field": "client"
+}

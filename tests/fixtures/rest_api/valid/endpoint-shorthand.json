@@ -1,0 +1,16 @@
+{
+  "description": "An endpoint given as a path string.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com"
+    },
+    "resources": [
+      {
+        "name": "posts",
+        "endpoint": "posts"
+      }
+    ]
+  }
+}
