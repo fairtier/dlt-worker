@@ -519,7 +519,9 @@ def check_credentials(
     problems: list[Problem] = []
     secrets: dict[str, str] = {}
     for name, value in raw.items():
-        if isinstance(value, str):
+        if isinstance(value, str) and not value:
+            problems.append(Problem(f"secrets.{name}", "is empty"))
+        elif isinstance(value, str):
             secrets[name] = value
         elif isinstance(value, dict) and "connection_id" in value:
             problems.append(

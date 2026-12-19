@@ -97,6 +97,11 @@ class TestCredentials:
         with pytest.raises(rc.RestApiConfigError, match="not supported yet"):
             rc.check_credentials(_config(), creds)
 
+    def test_an_empty_secret_is_refused(self) -> None:
+        with pytest.raises(rc.RestApiConfigError) as err:
+            rc.check_credentials(_config(), _creds(token=""))
+        assert [str(p) for p in err.value.problems] == ["secrets.token: is empty"]
+
     def test_a_non_string_secret_is_refused(self) -> None:
         with pytest.raises(rc.RestApiConfigError, match="must be a string"):
             rc.check_credentials(_config(), _creds(token=42))
