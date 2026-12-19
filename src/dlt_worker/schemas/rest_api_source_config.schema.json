@@ -605,8 +605,13 @@
     },
     "Headers": {
       "type": "object",
+      "propertyNames": {
+        "not": {
+          "pattern": "[\\x00-\\x1f\\x7f]"
+        }
+      },
       "patternProperties": {
-        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])[Aa][Uu][Tt][Hh]($|[-_.])|(^|[-_.])[Aa][Uu][Tt]h[A-Z]|[a-z]A[Uu][Tt][Hh]($|[-_.])|[a-z]A[Uu][Tt]h[A-Z]": {
+        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])(AUTH|AUTh|AUth|Auth|auth)($|[-_.])|(^|[-_.])(AUTh|AUth|Auth|auth)[A-Z]|[a-z]A(UTH|UTh|Uth|uth)($|[-_.])|[a-z]A(UTh|Uth|uth)[A-Z]": {
           "$ref": "#/$defs/SecretRef"
         }
       },
@@ -1369,8 +1374,13 @@
     },
     "Params": {
       "type": "object",
+      "propertyNames": {
+        "not": {
+          "pattern": "[\\x00-\\x1f\\x7f]"
+        }
+      },
       "patternProperties": {
-        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])[Aa][Uu][Tt][Hh]($|[-_.])|(^|[-_.])[Aa][Uu][Tt]h[A-Z]|[a-z]A[Uu][Tt][Hh]($|[-_.])|[a-z]A[Uu][Tt]h[A-Z]": {
+        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])(AUTH|AUTh|AUth|Auth|auth)($|[-_.])|(^|[-_.])(AUTh|AUth|Auth|auth)[A-Z]|[a-z]A(UTH|UTh|Uth|uth)($|[-_.])|[a-z]A(UTh|Uth|uth)[A-Z]": {
           "if": {
             "type": "object",
             "properties": {

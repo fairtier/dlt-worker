@@ -64,21 +64,28 @@ SECRET_NAME_PATTERN = "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
 # - key, token, secret, password: anywhere in the name;
 # - auth as a name part of its own: X-Auth, x_auth_token, x.auth, authKey,
 #   AuthToken, myAuth — not author, authority, oauth_callback, OAuth, XAuth.
-#   Name parts are split on "-", "_", "." and where a lowercase letter is
-#   followed by an uppercase one. With no lookaround (RE2), the boundary
-#   characters are matched themselves, which a search allows:
+#   Name parts are split on "-", "_", "." and where a lowercase ASCII letter
+#   is followed by an uppercase one, so the part is spelled with no
+#   lower-to-upper step inside it (auth, Auth, AUth, AUTh, AUTH; not aUth).
+#   With no lookaround (RE2), the boundary characters are matched
+#   themselves, which a search allows:
 #     start: ^ or [-_.] before it, or a lowercase letter before an uppercase A
 #     end:   $ or [-_.] after it, or an uppercase letter after a lowercase h
-#   giving the four start/end combinations below.
-_AUTH = "[Uu][Tt]"
+#   giving the four start/end combinations below. $ means the end of the name
+#   in every engine because names with control characters are refused
+#   (CONTROL_CHAR_PATTERN; Python's $ would also match before a final newline).
+_AUTH_ANY_END = "(AUTH|AUTh|AUth|Auth|auth)"
+_AUTH_LOWER_H = "(AUTh|AUth|Auth|auth)"
 _AUTH_PART = "|".join(
     [
-        f"(^|[-_.])[Aa]{_AUTH}[Hh]($|[-_.])",
-        f"(^|[-_.])[Aa]{_AUTH}h[A-Z]",
-        f"[a-z]A{_AUTH}[Hh]($|[-_.])",
-        f"[a-z]A{_AUTH}h[A-Z]",
+        f"(^|[-_.]){_AUTH_ANY_END}($|[-_.])",
+        f"(^|[-_.]){_AUTH_LOWER_H}[A-Z]",
+        "[a-z]A(UTH|UTh|Uth|uth)($|[-_.])",
+        "[a-z]A(UTh|Uth|uth)[A-Z]",
     ]
 )
+# What a header or param name must not contain: a control character.
+CONTROL_CHAR_PATTERN = "[\\x00-\\x1f\\x7f]"
 SENSITIVE_NAME_PATTERN = (
     "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"
     "|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"
@@ -424,6 +431,7 @@ class _Generator:
         }
         self.defs["Headers"] = {
             "type": "object",
+            "propertyNames": {"not": {"pattern": CONTROL_CHAR_PATTERN}},
             "patternProperties": {SENSITIVE_NAME_PATTERN: _ref("SecretRef")},
             "additionalProperties": _ref("StringOrSecret"),
         }
@@ -572,6 +580,7 @@ class _Generator:
         self.defs["ParamBinding"] = binding
         self.defs["Params"] = {
             "type": "object",
+            "propertyNames": {"not": {"pattern": CONTROL_CHAR_PATTERN}},
             "patternProperties": {
                 SENSITIVE_NAME_PATTERN: {
                     "if": is_binding,

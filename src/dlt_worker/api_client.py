@@ -131,13 +131,16 @@ def run_warnings_json(warnings: list[RunWarning]) -> list[dict[str, Any]]:
         if not _RUN_WARNING_CODE.fullmatch(code):
             continue
         params = {str(k): v for k, v in w.params.items()}
-        bounded = {
-            _truncate(k, _MAX_RUN_WARNING_PARAM): _truncate(
-                params[k] if isinstance(params[k], str) else str(params[k]),
-                _MAX_RUN_WARNING_PARAM,
+        # Go's loop: the cap counts stored keys, and two keys cut to the
+        # same 500 characters store one (the later wins).
+        bounded: dict[str, str] = {}
+        for k in sorted(params):
+            if len(bounded) == _MAX_RUN_WARNING_PARAMS:
+                break
+            v = params[k]
+            bounded[_truncate(k, _MAX_RUN_WARNING_PARAM)] = _truncate(
+                v if isinstance(v, str) else str(v), _MAX_RUN_WARNING_PARAM
             )
-            for k in sorted(params)[:_MAX_RUN_WARNING_PARAMS]
-        }
         entry: dict[str, Any] = {
             "code": code,
             "message": _truncate(str(w.message), _MAX_RUN_WARNING_MESSAGE),

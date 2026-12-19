@@ -169,6 +169,9 @@ _SECRET_ONLY_NAMES = [
     "AUTH",
     "x.auth",
     "myAuth",
+    "AUth-x",
+    "x_AUTH",
+    "authorAuth",
     "X-API-Key",
     "access_token",
     "client_secret",
@@ -186,6 +189,10 @@ _PLAIN_NAMES = [
     "Accept",
     "page",
     "Set-Cookie-Policy",
+    "aUth",
+    "auTH",
+    "AuTh",
+    "AUTHToday",
 ]
 
 

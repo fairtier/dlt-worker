@@ -158,8 +158,10 @@ fields of every auth type and every header or param named like a credential
 must be one: `authorization`, `proxy-authorization` and `cookie` (the whole
 name), `*key*`, `*token*`, `*secret*`, `*password*` (anywhere in it), and
 `auth` as a name part of its own (`X-Auth`, `x_auth_token`, `authKey`, not
-`author`, `authority` or `oauth_callback`). Name parts are split on `-`, `_`,
-`.` and where a lowercase letter meets an uppercase one; case is ignored.
+`author`, `authority`, `oauth_callback` or `aUth`). Name parts are split on
+`-`, `_`, `.` and where a lowercase ASCII letter meets an uppercase one; a
+whole-name match ignores case. A header or param name with a control
+character in it is refused.
 The format before this one (top-level `base_url`, `auth_method`, `pagination`,
 ...) is refused with a message that says what to move where; it is not migrated.
 

@@ -18,6 +18,7 @@ from dlt_worker.api_client import (
     _parse_source_test,
     _parse_transformation_record,
     _parse_trigger_record,
+    run_warnings_json,
 )
 
 
@@ -1103,3 +1104,42 @@ class TestReportWorkflowRunErrors:
             )
         )
         assert result is ReportResult.TRANSIENT
+
+
+class TestRunWarningsJson:
+    """run_warnings_json against workspace-api's normalizeRunWarnings."""
+
+    def test_the_twenty_params_kept_are_the_first_in_key_order(self) -> None:
+        params = {f"k{i:02d}": "v" for i in range(25)}
+        (w,) = run_warnings_json([RunWarning(code="c", message="m", params=params)])
+        assert list(w["params"]) == [f"k{i:02d}" for i in range(20)]
+
+    def test_the_cap_counts_stored_keys_like_go(self) -> None:
+        """Two long keys cut to the same 500 characters store one key; Go
+        keeps taking keys until 20 are stored, so a 21st input survives."""
+        params = {"a" * 500 + "x": "1", "a" * 500 + "y": "2"}
+        params |= {f"b{i:02d}": "v" for i in range(19)}
+        (w,) = run_warnings_json([RunWarning(code="c", message="m", params=params)])
+        assert len(w["params"]) == 20
+        assert w["params"]["a" * 500 + "…"] == "2"  # the later key wins
+        assert "b18" in w["params"]
+
+    def test_limits_are_inclusive_and_count_characters(self) -> None:
+        exact = run_warnings_json(
+            [RunWarning(code="c", message="č" * 2000, params={"k" * 500: "v" * 500})]
+        )
+        assert exact == [
+            {"code": "c", "message": "č" * 2000, "params": {"k" * 500: "v" * 500}}
+        ]
+        (cut,) = run_warnings_json([RunWarning(code="c", message="č" * 2001)])
+        assert cut["message"] == "č" * 2000 + "…"
+
+    def test_codes_must_be_snake_case(self) -> None:
+        codes = ["ok_1", "Bad", "1bad", "bad-code", "a" * 64, "a" * 65, "x\n", ""]
+        kept = run_warnings_json([RunWarning(code=c, message="m") for c in codes])
+        assert [w["code"] for w in kept] == ["ok_1", "a" * 64]
+
+    def test_invalid_codes_do_not_count_toward_the_cap(self) -> None:
+        warnings = [RunWarning(code="Bad", message="m")] * 5
+        warnings += [RunWarning(code=f"w{i}", message="m") for i in range(100)]
+        assert len(run_warnings_json(warnings)) == 100
