@@ -1,2 +1,0 @@
-BENCH {"disposition": "merge", "backend": "sqlalchemy", "status": "success", "rows": 100000, "seconds": 684.7, "peak_anon_mib": 407, "peak_rss_sum_mib": 512, "cgroup_peak_mib": 535, "limit_mib": 640, "oom_kills": 0, "error": ""}
-STATS {"snapshots": 100, "added-data-files": 100, "deleted-data-files": 0, "added-records": 100000, "deleted-records": 0, "added-files-size": 5686042, "removed-files-size": 0, "total-data-files": 100, "total-records": 100000, "total-files-size": 5686042}
