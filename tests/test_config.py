@@ -144,7 +144,9 @@ def test_malformed_int_env_var_exits_cleanly(
     assert "sixty" in err
 
 
-def test_load_takes_pg_env_out_of_the_environment(clean_env: None) -> None:
+def test_load_takes_pg_env_out_of_the_environment(
+    clean_env: None, capsys: pytest.CaptureFixture[str]
+) -> None:
     """libpq fills a missing password from PGPASSWORD in every process that
     inherits it, so a user's sql_database connection string without one
     would get the worker's own database password. load() keeps the values
@@ -159,6 +161,10 @@ def test_load_takes_pg_env_out_of_the_environment(clean_env: None) -> None:
     config.load()
 
     assert not [k for k in os.environ if k.startswith("PG")]
+    # An unmapped one is named on the way out, never its value.
+    err = capsys.readouterr().err
+    assert "PGSOMETHING_UNKNOWN" in err
+    assert "worker-db-secret" not in err
     assert config.WORKSPACE_DB_PG_PARAMS == {
         "password": "worker-db-secret",
         "user": "dlt_worker",

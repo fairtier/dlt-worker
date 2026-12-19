@@ -18,15 +18,28 @@ def test_normalized_connection_string_is_scrubbed() -> None:
     assert "reader" not in out
 
 
-def test_password_and_username_alone_are_scrubbed() -> None:
+def test_password_alone_is_scrubbed() -> None:
     creds = {"connection_string": "postgresql://reader:p%40ss%2Fword@db.example/shop"}
-    text = 'password authentication failed for user "reader" (p@ss/word, p%40ss%2Fword)'
+    text = "auth failed (p@ss/word, p%40ss%2Fword) for reader@db.example"
 
     out = scrub_credentials(text, creds)
 
-    assert "reader" not in out
     assert "p@ss/word" not in out
     assert "p%40ss%2Fword" not in out
+    assert "reader@" not in out
+
+
+def test_username_is_scrubbed_only_where_a_url_shows_it() -> None:
+    """A username like "postgres" is an ordinary word in a driver's error;
+    replacing every occurrence would make the message unreadable."""
+    creds = {"connection_string": "postgres://postgres:s3cretpw@db.example/shop"}
+    text = 'FATAL: role "postgres" does not exist; tried postgres:s3cretpw@db.example'
+
+    out = scrub_credentials(text, creds)
+
+    assert out.startswith('FATAL: role "postgres" does not exist')
+    assert "s3cretpw" not in out
+    assert "postgres:" not in out
 
 
 def test_short_or_non_url_values_unchanged() -> None:

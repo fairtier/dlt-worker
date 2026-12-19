@@ -44,20 +44,24 @@ def _url_parts(value: str) -> list[str]:
     """What a source can print of a URL credential instead of the URL itself.
 
     A connection string is used in its normalized form (pgurl), and drivers
-    quote host and user with the password, or the password alone, often
-    percent-decoded. Each of those has to be scrubbed on its own.
+    quote the password alone, often percent-decoded: each is scrubbed on its
+    own. The username is not a secret and a common one ("postgres", "admin")
+    is an ordinary word too, so it is scrubbed only where a URL shows it,
+    as "user:" or "user@", not wherever the word appears.
     """
     if "://" not in value:
         return []
     parts = [normalize_pg_connection_string(value)]
     try:
         split = urlsplit(value)
-        userinfo = (split.username, split.password)
+        username, password = split.username, split.password
     except ValueError:
         return parts
-    for part in userinfo:
-        if part:
-            parts.extend((part, unquote(part)))
+    if password:
+        parts.extend((password, unquote(password)))
+    if username:
+        for user in {username, unquote(username)}:
+            parts.extend((f"{user}:", f"{user}@"))
     return [p for p in parts if p != value and len(p) >= MIN_SCRUB_LENGTH]
 
 

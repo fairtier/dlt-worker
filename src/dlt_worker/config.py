@@ -338,10 +338,20 @@ def take_pg_env() -> dict[str, str]:
     and no run child, probe or subprocess ever sees them.
     """
     params: dict[str, str] = {}
+    dropped: list[str] = []
     for name in [n for n in os.environ if n.startswith("PG")]:
         value = os.environ.pop(name)
         if param := _LIBPQ_ENV.get(name):
             params[param] = value
+        else:
+            dropped.append(name)
+    if dropped:
+        # Names only: the values may be credentials.
+        print(
+            f"WARNING: removed {', '.join(sorted(dropped))} from the environment;"
+            " the worker's database connection does not use them",
+            file=sys.stderr,
+        )
     return params
 
 
