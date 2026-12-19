@@ -36,16 +36,41 @@ class NestedMergeError(Exception):
     """The run was not started, because merge would duplicate nested rows."""
 
 
-def check(pipeline: Any, source: Any) -> None:
-    """Raise if merging ``source`` would hit nested rows merge can't find."""
+def merging_resources(source: Any, pipeline_disposition: Any = None) -> list[Any]:
+    """The resources of ``source`` that will merge.
+
+    ``pipeline_disposition`` is what ``pipeline.run(write_disposition=...)``
+    is given, which overrides every resource's own; ``None`` when run() gets
+    none and each resource keeps its own (rest_api, where the pipeline's
+    disposition is a resource default and a resource may override it).
+    """
+    resources = _resources(source)
+    if pipeline_disposition is not None:
+        disposition = (
+            pipeline_disposition["disposition"]
+            if isinstance(pipeline_disposition, dict)
+            else pipeline_disposition
+        )
+        return resources if disposition == "merge" else []
+    return [r for r in resources if r.write_disposition_shorthand == "merge"]
+
+
+def check(pipeline: Any, resources: list[Any]) -> None:
+    """Raise if merging ``resources`` would hit nested rows merge can't find.
+
+    Only the tables of the given resources are checked: a resource that
+    appends next to one that merges may fill its nested tables as it likes.
+    """
     from pyiceberg.exceptions import NoSuchNamespaceError
 
+    named = [r for r in resources if isinstance(r.table_name, str)]
+    if not named:
+        return
     client = pipeline.destination_client()
     naming = client.schema.naming
     prefixes = tuple(
         f"{naming.normalize_table_identifier(resource.table_name)}{naming.PATH_SEPARATOR}"
-        for resource in _resources(source)
-        if isinstance(resource.table_name, str)
+        for resource in named
     )
     catalog = client.get_open_table_catalog("iceberg")
     try:

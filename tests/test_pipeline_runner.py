@@ -811,253 +811,153 @@ class TestBuildFilesystemTables:
         mock_read_csv.assert_not_called()
 
 
+_REST_CONFIG: dict[str, Any] = {
+    "client": {
+        "base_url": "https://api.example.com/v1/",
+        "auth": {
+            "type": "api_key",
+            "name": "X-API-Key",
+            "location": "header",
+            "api_key": {"$secret": "api_key"},
+        },
+        "paginator": {
+            "type": "cursor",
+            "cursor_path": "data[-1].id",
+            "cursor_param": "starting_after",
+        },
+    },
+    "resources": [
+        {
+            "name": "orders",
+            "primary_key": "id",
+            "endpoint": {"path": "orders", "data_selector": "data"},
+        },
+        {
+            "name": "order_items",
+            "write_disposition": "append",
+            "endpoint": {"path": "orders/{resources.orders.id}/items"},
+        },
+    ],
+}
+_REST_CREDENTIALS: dict[str, Any] = {
+    "secrets": {"api_key": "k3y-value-123"},
+    "origins": ["https://api.example.com"],
+}
+
+
+def _rest_cfg(**overrides: Any) -> PipelineConfig:
+    import copy
+
+    values: dict[str, Any] = {
+        "source_type": "rest_api",
+        "source_config": copy.deepcopy(_REST_CONFIG),
+        "source_credentials": copy.deepcopy(_REST_CREDENTIALS),
+        "write_disposition": "merge",
+        "merge_strategy": "upsert",
+    }
+    values.update(overrides)
+    return _make_config(**values)
+
+
 @patch("dlt.sources.rest_api.rest_api_source")
 class TestBuildRestApiSource:
-    """Tests for _build_rest_api_source."""
+    """source_config is handed to dlt whole: checked, secrets in, disposition
+    injected."""
 
-    def _rest_cfg(self, **resource_overrides: Any) -> PipelineConfig:
-        resource: dict[str, Any] = {
-            "name": "users",
-            "endpoint": "/users",
+    def test_the_whole_config_reaches_dlt(self, mock_rest: MagicMock) -> None:
+        _build_rest_api_source(_rest_cfg())
+        given = mock_rest.call_args[0][0]
+        assert given["client"]["paginator"] == _REST_CONFIG["client"]["paginator"]
+        assert given["resources"][0]["endpoint"]["data_selector"] == "data"
+        assert given["resources"][1]["endpoint"]["path"] == (
+            "orders/{resources.orders.id}/items"
+        )
+
+    def test_secrets_are_resolved(self, mock_rest: MagicMock) -> None:
+        _build_rest_api_source(_rest_cfg())
+        auth = mock_rest.call_args[0][0]["client"]["auth"]
+        assert auth["api_key"] == "k3y-value-123"
+
+    def test_pipeline_disposition_is_a_resource_default(
+        self, mock_rest: MagicMock
+    ) -> None:
+        _build_rest_api_source(_rest_cfg())
+        given = mock_rest.call_args[0][0]
+        assert given["resource_defaults"]["write_disposition"] == {
+            "disposition": "merge",
+            "strategy": "upsert",
         }
-        resource.update(resource_overrides)
-        return _make_config(
-            source_type="rest_api",
+        assert given["resources"][1]["write_disposition"] == "append"
+
+    def test_the_old_format_is_refused(self, mock_rest: MagicMock) -> None:
+        cfg = _rest_cfg(
             source_config={
                 "base_url": "https://api.example.com",
-                "resources": [resource],
+                "resources": [{"name": "users", "endpoint": "/users"}],
             },
-            source_credentials={},
+            source_credentials={"api_key": "abc12345"},
         )
+        with pytest.raises(ValueError, match="old source_config format"):
+            _build_rest_api_source(cfg)
+        mock_rest.assert_not_called()
 
-    def test_paginator_string_shorthand(self, mock_rest: MagicMock) -> None:
-        """String paginator shorthand is passed through."""
-        cfg = self._rest_cfg(paginator="header_link")
-
-        _build_rest_api_source(cfg)
-
-        call_config = mock_rest.call_args[0][0]
-        endpoint = call_config["resources"][0]["endpoint"]
-        assert endpoint["paginator"] == "header_link"
-
-    def test_paginator_dict_form(self, mock_rest: MagicMock) -> None:
-        """Dict paginator config is passed through."""
-        paginator = {"type": "offset", "limit": 100}
-        cfg = self._rest_cfg(paginator=paginator)
-
-        _build_rest_api_source(cfg)
-
-        call_config = mock_rest.call_args[0][0]
-        endpoint = call_config["resources"][0]["endpoint"]
-        assert endpoint["paginator"] == {"type": "offset", "limit": 100}
-
-    def test_no_paginator_defaults_to_auto(self, mock_rest: MagicMock) -> None:
-        """Without paginator field, endpoint has no paginator key (auto-detection)."""
-        cfg = self._rest_cfg()
-
-        _build_rest_api_source(cfg)
-
-        call_config = mock_rest.call_args[0][0]
-        endpoint = call_config["resources"][0]["endpoint"]
-        assert "paginator" not in endpoint
-
-    def test_no_incremental(self, mock_rest: MagicMock) -> None:
-        """Without any incremental config, the endpoint carries no incremental key."""
-        cfg = self._rest_cfg()
-
-        _build_rest_api_source(cfg)
-
-        resource = mock_rest.call_args[0][0]["resources"][0]
-        assert "incremental" not in resource
-        assert "incremental" not in resource["endpoint"]
-
-    def test_source_level_incremental_applies_to_all_resources(
-        self, mock_rest: MagicMock
-    ) -> None:
-        """A top-level source_config.incremental (platform_api's shape) is applied
-        to every resource, as a config dict UNDER endpoint (dlt's shape)."""
-        cfg = _make_config(
-            source_type="rest_api",
-            source_config={
-                "base_url": "https://api.example.com",
-                "resources": [
-                    {"name": "posts", "endpoint": "/posts"},
-                    {"name": "users", "endpoint": "/users"},
-                ],
-                "incremental": {"cursor_path": "id", "initial_value": 10},
-            },
-            source_credentials={},
-        )
-
-        _build_rest_api_source(cfg)
-
-        resources = mock_rest.call_args[0][0]["resources"]
-        for r in resources:
-            # Incremental lives under endpoint, not at the resource level.
-            assert "incremental" not in r
-            assert r["endpoint"]["incremental"] == {
-                "cursor_path": "id",
-                "initial_value": 10,
-            }
-
-    def test_incremental_omits_initial_value_when_absent(
-        self, mock_rest: MagicMock
-    ) -> None:
-        """Without initial_value the config dict carries only cursor_path."""
-        cfg = self._rest_cfg(incremental={"cursor_path": "id"})
-
-        _build_rest_api_source(cfg)
-
-        endpoint = mock_rest.call_args[0][0]["resources"][0]["endpoint"]
-        assert endpoint["incremental"] == {"cursor_path": "id"}
-
-    def test_resource_incremental_overrides_source_level(
-        self, mock_rest: MagicMock
-    ) -> None:
-        """A per-resource incremental wins over the source-level default."""
-        cfg = _make_config(
-            source_type="rest_api",
-            source_config={
-                "base_url": "https://api.example.com",
-                "resources": [
-                    {
-                        "name": "posts",
-                        "endpoint": "/posts",
-                        "incremental": {"cursor_path": "updated_at"},
-                    },
-                    {"name": "users", "endpoint": "/users"},
-                ],
-                "incremental": {"cursor_path": "id"},
-            },
-            source_credentials={},
-        )
-
-        _build_rest_api_source(cfg)
-
-        resources = mock_rest.call_args[0][0]["resources"]
-        assert resources[0]["endpoint"]["incremental"]["cursor_path"] == "updated_at"
-        assert resources[1]["endpoint"]["incremental"]["cursor_path"] == "id"
+    def test_old_credentials_are_refused(self, mock_rest: MagicMock) -> None:
+        cfg = _rest_cfg(source_credentials={"api_key": "abc12345"})
+        with pytest.raises(ValueError, match=r'credentials must be \{"secrets"'):
+            _build_rest_api_source(cfg)
+        mock_rest.assert_not_called()
 
 
 class TestBuildRestApiSourceReal:
-    """Unmocked construction tests — exercise dlt's own config validation, which
-    the mocked TestBuildRestApiSource cannot (a mocked rest_api_source validates
-    nothing, so a bad config shape passes there but fails at runtime)."""
+    """Against real dlt: what the checks let through, dlt builds."""
 
-    def test_source_level_incremental_is_accepted_by_dlt(self) -> None:
-        """A source-level incremental must build a real rest_api_source without
-        raising — guards the resource-level placement dlt rejects with
-        'received unexpected fields {incremental}' (found live on fokume)."""
-        cfg = _make_config(
-            source_type="rest_api",
-            source_config={
-                "base_url": "https://api.example.com",
-                "resources": [{"name": "posts", "endpoint": "/posts"}],
-                "incremental": {"cursor_path": "id"},
-            },
-            source_credentials={},
-        )
-
-        source = _build_rest_api_source(cfg)
-        assert source is not None
-
-    def test_plain_rest_api_source_builds(self) -> None:
-        """Sanity: a no-incremental config also builds."""
-        cfg = _make_config(
-            source_type="rest_api",
-            source_config={
-                "base_url": "https://api.example.com",
-                "resources": [{"name": "posts", "endpoint": "/posts"}],
-            },
-            source_credentials={},
-        )
-
-        assert _build_rest_api_source(cfg) is not None
-
-
-@patch("dlt.sources.rest_api.rest_api_source")
-class TestBuildRestApiSourceAuth:
-    """Tests for _build_rest_api_source auth handling."""
-
-    def _rest_config(self, **overrides: Any) -> PipelineConfig:
-        defaults: dict[str, Any] = {
-            "id": "p1",
-            "name": "test-rest-pipeline",
-            "source_type": "rest_api",
-            "source_config": {
-                "base_url": "https://api.example.com",
-                "resources": [{"name": "items", "endpoint": "/items"}],
-            },
-            "source_credentials": {},
-            "dataset_name": "raw",
-            "schedule": None,
-            "write_disposition": "append",
-            "enabled": True,
+    def test_the_contract_example_builds(self) -> None:
+        source = _build_rest_api_source(_rest_cfg())
+        assert set(source.resources) == {"orders", "order_items"}
+        assert source.resources["orders"].write_disposition == {
+            "disposition": "merge",
+            "strategy": "upsert",
         }
-        defaults.update(overrides)
-        return PipelineConfig(**defaults)
+        assert source.resources["order_items"].write_disposition == "append"
 
-    def test_bearer_via_api_key(self, mock_rest: MagicMock) -> None:
-        """Backwards compat: api_key becomes bearer auth dict."""
-        cfg = self._rest_config(source_credentials={"api_key": "tok123"})
 
-        _build_rest_api_source(cfg)
+class TestRunPipelineRestApiRefusal:
+    """A refused config fails the run before anything is built."""
 
-        client = mock_rest.call_args[0][0]["client"]
-        assert client["auth"] == {"type": "bearer", "token": "tok123"}
-        assert "headers" not in client
+    @patch("dlt_worker.pipeline_runner.dlt.pipeline")
+    def test_refused_before_the_pipeline_is_made(
+        self, mock_pipeline: MagicMock
+    ) -> None:
+        cfg = _rest_cfg()
+        cfg.source_config["resources"][0].pop("primary_key")
+        report = run_pipeline(cfg)
+        assert report.status == "failed"
+        assert "resources[0].primary_key" in report.error_message
+        mock_pipeline.assert_not_called()
 
-    def test_explicit_auth_dict(self, mock_rest: MagicMock) -> None:
-        """Explicit auth dict is passed through as-is."""
-        auth_cfg = {
-            "type": "oauth2_client_credentials",
-            "access_token_url": "https://auth.example.com/token",
-            "client_id": "cid",
-            "client_secret": "csec",
-        }
-        cfg = self._rest_config(source_credentials={"auth": auth_cfg})
+    @patch("dlt_worker.pipeline_runner.dlt.pipeline")
+    def test_a_moved_base_url_is_refused(self, mock_pipeline: MagicMock) -> None:
+        cfg = _rest_cfg()
+        cfg.source_config["client"]["base_url"] = "https://elsewhere.example.net/"
+        report = run_pipeline(cfg)
+        assert report.status == "failed"
+        assert "https://elsewhere.example.net" in report.error_message
+        assert "Re-enter the secrets" in report.error_message
+        mock_pipeline.assert_not_called()
 
-        _build_rest_api_source(cfg)
-
-        client = mock_rest.call_args[0][0]["client"]
-        assert client["auth"] is auth_cfg
-
-    def test_auth_takes_precedence_over_api_key(self, mock_rest: MagicMock) -> None:
-        """When both auth and api_key are present, auth wins."""
-        auth_cfg = {"type": "http_basic", "username": "u", "password": "p"}
-        cfg = self._rest_config(
-            source_credentials={"auth": auth_cfg, "api_key": "ignored"},
+    @patch("dlt_worker.pipeline_runner._build_source")
+    @patch("dlt_worker.pipeline_runner.dlt.pipeline")
+    def test_errors_keep_the_base_url_and_lose_the_secret(
+        self, mock_pipeline: MagicMock, mock_build_source: MagicMock
+    ) -> None:
+        """origins are not secrets: scrubbing them would hide the URL."""
+        mock_build_source.side_effect = RuntimeError(
+            "401 for https://api.example.com/v1/orders?key=k3y-value-123"
         )
-
-        _build_rest_api_source(cfg)
-
-        client = mock_rest.call_args[0][0]["client"]
-        assert client["auth"] is auth_cfg
-
-    def test_headers_alongside_auth(self, mock_rest: MagicMock) -> None:
-        """Custom headers work alongside any auth method."""
-        cfg = self._rest_config(
-            source_credentials={
-                "api_key": "tok",
-                "headers": {"X-Custom": "val"},
-            },
-        )
-
-        _build_rest_api_source(cfg)
-
-        client = mock_rest.call_args[0][0]["client"]
-        assert client["auth"] == {"type": "bearer", "token": "tok"}
-        assert client["headers"] == {"X-Custom": "val"}
-
-    def test_no_auth(self, mock_rest: MagicMock) -> None:
-        """No auth or api_key — no auth key in client config."""
-        cfg = self._rest_config(source_credentials={})
-
-        _build_rest_api_source(cfg)
-
-        client = mock_rest.call_args[0][0]["client"]
-        assert "auth" not in client
-        assert "headers" not in client
+        report = run_pipeline(_rest_cfg())
+        assert report.status == "failed"
+        assert "https://api.example.com/v1/orders" in report.error_message
+        assert "k3y-value-123" not in report.error_message
 
 
 def _table_metrics(items_count: Any) -> MagicMock:

@@ -8,6 +8,7 @@ needs a live PostgreSQL, which the run path's own tests do not have either.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from dlt_worker import config
 from dlt_worker.api_client import SourceTest
 from dlt_worker.source_test import MAX_PROBED_TABLES, probe_source
+from tests import rest_api_fixture_server as fixture_server
 
 
 def _test(**overrides: Any) -> SourceTest:
@@ -158,6 +160,79 @@ class TestDuckDBProbe:
 
 class TestUnsupported:
     def test_a_type_without_a_probe_says_so(self) -> None:
-        report = probe_source(_test(source_type="rest_api"))
+        report = probe_source(_test(source_type="filesystem"))
         assert report.status == "failed"
         assert "not supported" in report.message
+
+
+@pytest.fixture
+def api() -> Iterator[fixture_server.FixtureAPI]:
+    with fixture_server.serve() as api:
+        for i in range(1, 6):
+            api.put_order(i, "v1", updated_at=i)
+        yield api
+
+
+def _rest_test(api: fixture_server.FixtureAPI, **credentials: Any) -> SourceTest:
+    creds = fixture_server.credentials(api)
+    creds.update(credentials)
+    return _test(
+        source_type="rest_api",
+        source_config=fixture_server.config(api),
+        source_credentials=creds,
+    )
+
+
+class TestRestApiProbe:
+    def test_one_page_per_resource_and_nothing_more(
+        self, api: fixture_server.FixtureAPI
+    ) -> None:
+        report = probe_source(_rest_test(api))
+        assert report.status == "success", report.message
+        assert report.details == [
+            "orders: 2 row(s) read, first page only",
+            "order_items: 4 row(s) read, first page only",
+        ]
+        # One page of orders, and the items of the orders on it: bounded no
+        # matter how large the API is.
+        assert all("starting_after" not in r for r in api.requests)
+        assert sorted(r for r in api.requests if r.endswith("/items")) == [
+            "/orders/1/items",
+            "/orders/2/items",
+        ]
+
+    def test_secrets_typed_for_the_test_need_no_origins(
+        self, api: fixture_server.FixtureAPI
+    ) -> None:
+        test = _rest_test(api)
+        del test.source_credentials["origins"]
+        assert probe_source(test).status == "success"
+
+    def test_stored_origins_are_still_enforced(
+        self, api: fixture_server.FixtureAPI
+    ) -> None:
+        report = probe_source(_rest_test(api, origins=["https://api.example.com"]))
+        assert report.status == "failed"
+        assert "Re-enter the secrets" in report.message
+        assert api.requests == []
+
+    def test_a_wrong_key_is_reported_and_scrubbed(
+        self, api: fixture_server.FixtureAPI
+    ) -> None:
+        wrong = "wrong-key-that-leaks-9137"
+        report = probe_source(_rest_test(api, secrets={"api_key": wrong}))
+        assert report.status == "failed"
+        assert "401" in report.message
+        assert wrong not in report.message
+        assert "127.0.0.1" in report.message
+
+    def test_an_invalid_config_is_refused_before_any_request(
+        self, api: fixture_server.FixtureAPI
+    ) -> None:
+        test = _rest_test(api)
+        test.source_config["client"]["auth"]["api_key"] = "plain-key-1234"
+        report = probe_source(test)
+        assert report.status == "failed"
+        assert "client.auth.api_key" in report.message
+        assert "plain-key-1234" not in report.message
+        assert api.requests == []

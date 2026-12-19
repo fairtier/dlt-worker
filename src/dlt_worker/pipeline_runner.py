@@ -6,13 +6,22 @@ import json
 import logging
 import re
 import traceback
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import dlt
 from dlt.common.schema.typing import TMergeDispositionDict, TWriteDispositionConfig
 
-from dlt_worker import config, nested_merge_guard, pgurl, scrub, telemetry
+from dlt_worker import (
+    config,
+    nested_merge_guard,
+    paginator_fallback,
+    pgurl,
+    rest_api_config,
+    scrub,
+    telemetry,
+)
 from dlt_worker.api_client import PipelineConfig, PipelineRunReport
 from dlt_worker.snapshot import trigger_snapshot
 
@@ -115,20 +124,25 @@ def _extracted(pipeline: Any, prior_trace_id: str | None) -> bool:
 
 
 def _run_once(
-    pipeline: Any, source: Any, write_disp: TWriteDispositionConfig
+    pipeline: Any, source: Any, write_disp: TWriteDispositionConfig | None
 ) -> tuple[int, bool]:
-    """One dlt ``run()``: returns (rows loaded, whether it extracted)."""
-    disposition = (
-        write_disp["disposition"] if isinstance(write_disp, dict) else write_disp
-    )
-    if disposition == "merge":
+    """One dlt ``run()``: returns (rows loaded, whether it extracted).
+
+    ``write_disp`` None: run() gets no disposition and each resource keeps its
+    own (rest_api, whose pipeline disposition is a resource default).
+    """
+    merging = nested_merge_guard.merging_resources(source, write_disp)
+    if merging:
         # Before every run(): one that resumed an append can have just created
         # the tables.
-        nested_merge_guard.check(pipeline, source)
+        nested_merge_guard.check(pipeline, merging)
 
     prior = pipeline.last_trace
     prior_trace_id = prior.transaction_id if prior else None
-    pipeline.run(source, write_disposition=write_disp, table_format="iceberg")
+    if write_disp is None:
+        pipeline.run(source, table_format="iceberg")
+    else:
+        pipeline.run(source, write_disposition=write_disp, table_format="iceberg")
 
     # dlt types last_trace as Optional (dlt 1.31); a completed run()
     # always leaves one, but a missing trace still just counts zero.
@@ -165,6 +179,12 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
         set_status_on_exception=False,
     ) as span:
         try:
+            fallbacks: paginator_fallback.FallbackWatch | None = None
+            if cfg.source_type == "rest_api":
+                # Refused before anything is built: no dlt pipeline, no state,
+                # no request. The message says what to change.
+                fallbacks = paginator_fallback.FallbackWatch(_prepare_rest_api(cfg))
+
             # destination="filesystem" writes Iceberg files to S3; unrelated to
             # source_type="filesystem" which *reads* files from S3.
             pipeline = dlt.pipeline(
@@ -184,8 +204,12 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
 
             # Apply merge strategy when write_disposition is "merge" and
             # strategy is set
-            write_disp: TWriteDispositionConfig = cfg.write_disposition
-            if cfg.write_disposition == "merge" and cfg.merge_strategy:
+            write_disp: TWriteDispositionConfig | None = cfg.write_disposition
+            if cfg.source_type == "rest_api":
+                # Already in the source as resource_defaults.write_disposition:
+                # run() must not override what a resource sets for itself.
+                write_disp = None
+            elif cfg.write_disposition == "merge" and cfg.merge_strategy:
                 write_disp = TMergeDispositionDict(
                     disposition="merge",
                     strategy=cfg.merge_strategy,  # ty: ignore[invalid-argument-type]
@@ -193,11 +217,14 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
 
             # dlt's own extract/normalize/load stages live under this span;
             # it is where a run spends essentially all of its time.
-            with telemetry.tracer.start_as_current_span(
-                "dlt_worker.dlt.run",
-                attributes={telemetry.ATTR_PIPELINE_NAME: cfg.name},
-                record_exception=False,
-                set_status_on_exception=False,
+            with (
+                _observe(fallbacks),
+                telemetry.tracer.start_as_current_span(
+                    "dlt_worker.dlt.run",
+                    attributes={telemetry.ATTR_PIPELINE_NAME: cfg.name},
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ),
             ):
                 rows_loaded, extracted = _run_once(pipeline, source, write_disp)
 
@@ -221,14 +248,17 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                     "pipeline.resumed_pending",
                     {telemetry.ATTR_ROWS: resumed_rows},
                 )
-                with telemetry.tracer.start_as_current_span(
-                    "dlt_worker.dlt.run",
-                    attributes={
-                        telemetry.ATTR_PIPELINE_NAME: cfg.name,
-                        "dlt_worker.run.after_resume": True,
-                    },
-                    record_exception=False,
-                    set_status_on_exception=False,
+                with (
+                    _observe(fallbacks),
+                    telemetry.tracer.start_as_current_span(
+                        "dlt_worker.dlt.run",
+                        attributes={
+                            telemetry.ATTR_PIPELINE_NAME: cfg.name,
+                            "dlt_worker.run.after_resume": True,
+                        },
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ),
                 ):
                     fresh_rows, extracted = _run_once(pipeline, source, write_disp)
                 rows_loaded += fresh_rows
@@ -254,6 +284,9 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                     rows_loaded - resumed_rows,
                 )
 
+            if fallbacks is not None:
+                _report_fallbacks(cfg.name, fallbacks.warnings())
+
             span.set_attribute(telemetry.ATTR_ROWS, rows_loaded)
             span.set_attribute(telemetry.ATTR_STATUS, "success")
             # What the run left resident is the number that decides whether
@@ -275,12 +308,13 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
         # back as a failed run report rather than a dead process.
         except Exception as exc:  # noqa: BLE001
             # Scrub the log too — the traceback quotes the same exception text.
+            scrub_with = _scrub_set(cfg)
             logger.error(
                 "Pipeline %s failed:\n%s",
                 cfg.name,
-                _scrub_credentials(traceback.format_exc(), cfg.source_credentials),
+                _scrub_credentials(traceback.format_exc(), scrub_with),
             )
-            error_message = _scrub_credentials(_error_text(exc), cfg.source_credentials)
+            error_message = _scrub_credentials(_error_text(exc), scrub_with)
             if resumed_rows is not None:
                 # The resumed packages ARE loaded (dlt marked them so); only
                 # this run's own data failed. Say so, count what landed, and
@@ -303,6 +337,29 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                 rows_loaded=rows_loaded,
                 error_message=error_message,
             )
+
+
+def _scrub_set(cfg: PipelineConfig) -> dict[str, Any]:
+    """The credential values to scrub error text with. A rest_api pipeline's
+    ``origins`` are addresses, not secrets: scrubbing them would hide the base
+    URL from every one of its error messages."""
+    if cfg.source_type == "rest_api":
+        return rest_api_config.scrubbable(cfg.source_credentials)
+    return cfg.source_credentials
+
+
+def _observe(watch: paginator_fallback.FallbackWatch | None) -> Any:
+    return nullcontext() if watch is None else paginator_fallback.observe(watch)
+
+
+def _report_fallbacks(pipeline_name: str, warnings: list[str]) -> None:
+    """Single-page fallbacks: logged and put on the span. The run report has
+    no warnings field yet; these strings are what it will carry."""
+    for warning in warnings:
+        logger.warning("Pipeline %s: %s", pipeline_name, warning)
+        telemetry.add_event(
+            "pipeline.paginator_fallback", {"dlt_worker.warning": warning}
+        )
 
 
 def _error_text(exc: BaseException) -> str:
@@ -366,68 +423,23 @@ def _build_source(cfg: PipelineConfig) -> Any:
     raise ValueError(f"Unsupported source type: {cfg.source_type}")
 
 
+def _prepare_rest_api(cfg: PipelineConfig) -> dict[str, Any]:
+    """The checked RESTAPIConfig with secrets resolved and the pipeline's
+    disposition injected (rest_api_config); raises RestApiConfigError."""
+    return rest_api_config.prepare(
+        cfg.source_config,
+        cfg.source_credentials,
+        cfg.write_disposition,
+        cfg.merge_strategy,
+    )
+
+
 def _build_rest_api_source(cfg: PipelineConfig) -> Any:
+    """source_config IS a dlt RESTAPIConfig: checked, then handed over whole."""
     from dlt.sources.rest_api import rest_api_source
     from dlt.sources.rest_api.typing import RESTAPIConfig
 
-    client_config: dict[str, Any] = {
-        "base_url": cfg.source_config["base_url"],
-    }
-
-    # Inject auth from credentials
-    auth = None
-    if "auth" in cfg.source_credentials:
-        auth = cfg.source_credentials["auth"]  # pass through to dlt as-is
-    elif "api_key" in cfg.source_credentials:
-        # Backwards-compatible: simple bearer token
-        auth = {"type": "bearer", "token": cfg.source_credentials["api_key"]}
-
-    if auth:
-        client_config["auth"] = auth
-    if "headers" in cfg.source_credentials:
-        client_config.setdefault("headers", {}).update(
-            cfg.source_credentials["headers"]
-        )
-
-    # A source-level `incremental` (the shape platform_api validates and the
-    # Console emits — a single top-level object, not per-endpoint) applies to
-    # every resource; a per-resource `incremental` overrides it for that
-    # resource. A fresh dlt.sources.incremental is built per resource below so
-    # they never share cursor state.
-    source_incremental = cfg.source_config.get("incremental")
-
-    # Build resource definitions
-    resources = []
-    for res_cfg in cfg.source_config.get("resources", []):
-        resource_def: dict[str, Any] = {
-            "name": res_cfg["name"],
-            "endpoint": {
-                "path": res_cfg["endpoint"],
-            },
-        }
-        if "params" in res_cfg:
-            resource_def["endpoint"]["params"] = res_cfg["params"]
-        if "paginator" in res_cfg:
-            resource_def["endpoint"]["paginator"] = res_cfg["paginator"]
-        if "primary_key" in res_cfg:
-            resource_def["primary_key"] = res_cfg["primary_key"]
-        if "write_disposition" in res_cfg:
-            resource_def["write_disposition"] = res_cfg["write_disposition"]
-        inc = res_cfg.get("incremental", source_incremental)
-        if inc:
-            # dlt rest_api takes incremental as a config dict UNDER `endpoint`
-            # (Endpoint.incremental: IncrementalConfig) — an Incremental object,
-            # or `incremental` at the resource level, is rejected by
-            # EndpointResource validation ("received unexpected fields").
-            inc_cfg: dict[str, Any] = {"cursor_path": inc["cursor_path"]}
-            if inc.get("initial_value") is not None:
-                inc_cfg["initial_value"] = inc["initial_value"]
-            resource_def["endpoint"]["incremental"] = inc_cfg
-        resources.append(resource_def)
-
-    return rest_api_source(
-        cast(RESTAPIConfig, {"client": client_config, "resources": resources})
-    )
+    return rest_api_source(cast(RESTAPIConfig, _prepare_rest_api(cfg)))
 
 
 # Moved to dlt_worker.pgurl so the source-test probe can normalize a URL
