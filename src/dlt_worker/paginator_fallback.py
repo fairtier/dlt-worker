@@ -9,9 +9,9 @@ can still leave the paginator out.
 
 :func:`observe` records that fallback per resource into a
 :class:`FallbackWatch` during a run, and :meth:`FallbackWatch.warnings`
-returns what to tell the user. The run report
-has no warnings field yet, so the runner logs them and adds a span event; a
-later wire change can carry the same strings.
+returns them as run warnings (code ``paginator_fallback``): the runner puts
+them in the run report, which carries them to the Console, logs them and adds
+a span event.
 """
 
 from __future__ import annotations
@@ -21,6 +21,11 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlsplit
+
+from dlt_worker.api_client import RunWarning
+
+# The run warning's code: stable, the Console words it itself.
+CODE = "paginator_fallback"
 
 _PLACEHOLDER = re.compile(r"\{[^}]*\}")
 
@@ -67,8 +72,17 @@ class FallbackWatch:
     def resources(self) -> list[str]:
         return list(self._resources)
 
-    def warnings(self) -> list[str]:
-        return [fallback_warning(name) for name in self._resources]
+    def warnings(self) -> list[RunWarning]:
+        """One run warning per resource that fell back, code
+        ``paginator_fallback``, the resource name in ``params``."""
+        return [
+            RunWarning(
+                code=CODE,
+                message=fallback_warning(name),
+                params={"resource": name},
+            )
+            for name in self._resources
+        ]
 
 
 def _name_and_path(resource: Any) -> tuple[str, str]:

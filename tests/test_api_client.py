@@ -14,6 +14,7 @@ import requests
 from dlt_worker.api_client import (
     APIClient,
     PipelineRunReport,
+    RunWarning,
     _parse_source_test,
     _parse_transformation_record,
     _parse_trigger_record,
@@ -171,6 +172,63 @@ class TestReportPipelineRun:
         assert payload["pipelineId"] == "p1"
         assert payload["status"] == "success"
         assert payload["rowsLoaded"] == 42
+
+    @staticmethod
+    def _warned_report() -> PipelineRunReport:
+        return PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+            rows_loaded=2,
+            warnings=[
+                RunWarning(
+                    code="paginator_fallback",
+                    message="resource 'orders': only the first page was read",
+                    params={"resource": "orders"},
+                )
+            ],
+        )
+
+    def test_warnings_are_sent(self) -> None:
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+
+        assert client.report_pipeline_run(self._warned_report()) is True
+        payload = client._session.post.call_args.kwargs["json"]
+        assert payload["warnings"] == [
+            {
+                "code": "paginator_fallback",
+                "message": "resource 'orders': only the first page was read",
+                "params": {"resource": "orders"},
+            }
+        ]
+
+    def test_no_warnings_no_field(self) -> None:
+        """proto3 JSON: an empty repeated field is left out."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        report.warnings = []
+        assert client.report_pipeline_run(report) is True
+        assert "warnings" not in client._session.post.call_args.kwargs["json"]
+
+    def test_an_api_without_warnings_still_gets_the_run(self) -> None:
+        """An older API refuses the unknown field (400): the run is reported
+        again without its warnings rather than lost."""
+        client = _make_client()
+        client._session = MagicMock()
+        refused = MagicMock(status_code=400)
+        refused.raise_for_status.side_effect = requests.HTTPError("400")
+        client._session.post.side_effect = [refused, MagicMock(status_code=200)]
+
+        assert client.report_pipeline_run(self._warned_report()) is True
+        first, second = (c.kwargs["json"] for c in client._session.post.call_args_list)
+        assert "warnings" in first
+        assert "warnings" not in second
+        assert second["rowsLoaded"] == 2
 
     def test_http_error_returns_false_and_unhealthy(self) -> None:
         client = _make_client()

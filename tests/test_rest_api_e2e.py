@@ -166,3 +166,62 @@ def test_a_wrong_key_fails_the_run_and_the_key_is_scrubbed(
     assert wrong not in report.error_message
     # origins are not scrubbed: the address the run failed on stays readable.
     assert "127.0.0.1" in report.error_message
+
+
+def test_a_fallback_warning_crosses_the_process_boundary(
+    api: fixture_server.FixtureAPI,
+    catalog_config: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real run child (spawned, as the worker runs every pipeline): a
+    resource with no paginator over a bare list falls back to one page, and
+    the warning comes back in the run report the parent gets."""
+    from dlt_worker.api_client import RunWarning
+    from dlt_worker.paginator_fallback import fallback_warning
+    from dlt_worker.run_isolation import run_pipeline_isolated
+
+    # What the spawned child's config.load() requires; nothing here is
+    # reached (the destination and catalog are the local ones set above).
+    for key, value in {
+        "CUSTOMER_SLUG": "test",
+        "LAKEKEEPER_URL": "http://127.0.0.1:9",
+        "FAIRTIER_API_URL": "http://127.0.0.1:9",
+        "PIPELINES_DIR": str(tmp_path / "pipelines"),
+        "DLT_STATE_DIR": str(tmp_path / "state"),
+        "AWS_ACCESS_KEY_ID": "unused",
+        "AWS_SECRET_ACCESS_KEY": "unused",
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_REGION": "unused",
+        "S3_BUCKET": "unused",
+        "WORKSPACE_DB_URL": "",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(config, "PIPELINE_SUBPROCESS", True)
+
+    source_config = fixture_server.config(api)
+    source_config["client"].pop("paginator")
+    source_config["resources"] = [{"name": "plain", "endpoint": {"path": "plain"}}]
+    report = run_pipeline_isolated(
+        PipelineConfig(
+            id="p2",
+            name="plain",
+            source_type="rest_api",
+            source_config=source_config,
+            source_credentials=fixture_server.credentials(api),
+            dataset_name="shop",
+            schedule=None,
+            write_disposition="append",
+            enabled=True,
+        )
+    )
+    assert report.status == "success", report.error_message
+    assert report.rows_loaded == 2
+    assert report.warnings == [
+        RunWarning(
+            code="paginator_fallback",
+            message=fallback_warning("plain"),
+            params={"resource": "plain"},
+        )
+    ]

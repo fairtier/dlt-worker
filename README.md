@@ -209,8 +209,14 @@ What the worker owns:
 - **Single-page fallback.** With no paginator set, dlt guesses one and, when it
   cannot, reads one page and only logs a warning. The worker notices this per
   resource ([`paginator_fallback.py`](./src/dlt_worker/paginator_fallback.py))
-  and logs a warning plus a `pipeline.paginator_fallback` span event. The run
-  report has no field for warnings yet, so the run still reports plain success.
+  and reports it as a run warning: the run still succeeds, and its report
+  carries `{"code": "paginator_fallback", "message": "<English text>",
+  "params": {"resource": "<name>"}}` to the API (`ReportPipelineRun.warnings`)
+  and to the workspace database (`pipeline_runs.warnings`); it is also logged
+  and put on the span. Codes are stable snake_case; `message` is what the
+  Console shows for a code it does not know. Against an API or a database
+  older than the warnings field, the run is reported and recorded without
+  them (logged once), never lost.
 
 Known limit: a paginator that follows next-page URLs from the response
 (`json_link`, `header_link`) can be sent to another host, and dlt's client sends

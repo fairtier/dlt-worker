@@ -22,7 +22,7 @@ from dlt_worker import (
     scrub,
     telemetry,
 )
-from dlt_worker.api_client import PipelineConfig, PipelineRunReport
+from dlt_worker.api_client import PipelineConfig, PipelineRunReport, RunWarning
 from dlt_worker.snapshot import trigger_snapshot
 
 logger = logging.getLogger(__name__)
@@ -284,8 +284,8 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                     rows_loaded - resumed_rows,
                 )
 
-            if fallbacks is not None:
-                _report_fallbacks(cfg.name, fallbacks.warnings())
+            warnings = fallbacks.warnings() if fallbacks is not None else []
+            _report_warnings(cfg.name, warnings)
 
             span.set_attribute(telemetry.ATTR_ROWS, rows_loaded)
             span.set_attribute(telemetry.ATTR_STATUS, "success")
@@ -301,6 +301,7 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                 started_at=started_at.isoformat(),
                 completed_at=datetime.now(UTC).isoformat(),
                 rows_loaded=rows_loaded,
+                warnings=warnings,
             )
 
         # Deliberately blind (BLE001): this is the child's outer boundary, and
@@ -352,13 +353,12 @@ def _observe(watch: paginator_fallback.FallbackWatch | None) -> Any:
     return nullcontext() if watch is None else paginator_fallback.observe(watch)
 
 
-def _report_fallbacks(pipeline_name: str, warnings: list[str]) -> None:
-    """Single-page fallbacks: logged and put on the span. The run report has
-    no warnings field yet; these strings are what it will carry."""
+def _report_warnings(pipeline_name: str, warnings: list[RunWarning]) -> None:
+    """A run's warnings, besides the run report: logged and put on the span."""
     for warning in warnings:
-        logger.warning("Pipeline %s: %s", pipeline_name, warning)
+        logger.warning("Pipeline %s: %s", pipeline_name, warning.message)
         telemetry.add_event(
-            "pipeline.paginator_fallback", {"dlt_worker.warning": warning}
+            f"pipeline.{warning.code}", {"dlt_worker.warning": warning.message}
         )
 
 

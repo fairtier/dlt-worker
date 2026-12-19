@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import pickle
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import pytest
 from dlt.sources.rest_api import rest_api_source
 
 from dlt_worker import config, paginator_fallback, rest_api_config
-from dlt_worker.api_client import PipelineConfig
+from dlt_worker.api_client import PipelineConfig, RunWarning
 from dlt_worker.pipeline_runner import run_pipeline
 from tests import rest_api_fixture_server as fixture_server
 
@@ -54,7 +55,9 @@ def _config(api: fixture_server.FixtureAPI, paginator: Any = None) -> dict[str, 
     }
 
 
-def _read(api: fixture_server.FixtureAPI, source_config: dict[str, Any]) -> list[str]:
+def _read(
+    api: fixture_server.FixtureAPI, source_config: dict[str, Any]
+) -> list[RunWarning]:
     prepared = rest_api_config.prepare(
         source_config, fixture_server.credentials(api), "append"
     )
@@ -68,7 +71,13 @@ def _read(api: fixture_server.FixtureAPI, source_config: dict[str, Any]) -> list
 def test_a_resource_without_a_paginator_is_named(
     api: fixture_server.FixtureAPI,
 ) -> None:
-    assert _read(api, _config(api)) == [paginator_fallback.fallback_warning("plain")]
+    assert _read(api, _config(api)) == [
+        RunWarning(
+            code="paginator_fallback",
+            message=paginator_fallback.fallback_warning("plain"),
+            params={"resource": "plain"},
+        )
+    ]
 
 
 @pytest.mark.parametrize("paginator", ["single_page", {"type": "single_page"}])
@@ -135,6 +144,16 @@ def test_a_run_logs_the_fallback(
     with caplog.at_level(logging.WARNING, logger="dlt_worker.pipeline_runner"):
         report = run_pipeline(cfg)
     assert report.status == "success", report.error_message
+    # The warning travels in the run report (to the API and the workspace
+    # database) — and through the process boundary a real run crosses.
+    assert report.warnings == [
+        RunWarning(
+            code="paginator_fallback",
+            message=paginator_fallback.fallback_warning("plain"),
+            params={"resource": "plain"},
+        )
+    ]
+    assert pickle.loads(pickle.dumps(report)) == report
     assert any(
         "resource 'plain': no paginator is set" in r.getMessage()
         for r in caplog.records

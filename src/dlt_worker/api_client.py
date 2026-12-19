@@ -89,6 +89,20 @@ class PipelineTrigger:
 
 
 @dataclass
+class RunWarning:
+    """Something a run that succeeded wants the user to know.
+
+    ``code`` is stable snake_case (the Console words known codes itself);
+    ``message`` is the English text shown for a code it does not know;
+    ``params`` are the values the wording needs (``{"resource": "orders"}``).
+    """
+
+    code: str
+    message: str
+    params: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class PipelineRunReport:
     pipeline_id: str
     status: str  # "running", "success", or "failed"
@@ -97,6 +111,7 @@ class PipelineRunReport:
     rows_loaded: int = 0
     error_message: str = ""
     run_id: str = ""
+    warnings: list[RunWarning] = field(default_factory=list)
 
 
 @dataclass
@@ -680,19 +695,34 @@ class APIClient:
         Returns True on success, False on failure.
         """
         url = f"{self.base_url}/pipeline.v1.PipelineService/ReportPipelineRun"
+        payload: dict[str, Any] = {
+            "pipelineId": report.pipeline_id,
+            "status": report.status,
+            "startedAt": report.started_at,
+            "completedAt": report.completed_at,
+            "rowsLoaded": report.rows_loaded,
+            "errorMessage": report.error_message,
+            "runId": report.run_id,
+        }
+        if report.warnings:
+            payload["warnings"] = [
+                {"code": w.code, "message": w.message, "params": dict(w.params)}
+                for w in report.warnings
+            ]
         try:
-            resp = self._post(
-                url,
-                {
-                    "pipelineId": report.pipeline_id,
-                    "status": report.status,
-                    "startedAt": report.started_at,
-                    "completedAt": report.completed_at,
-                    "rowsLoaded": report.rows_loaded,
-                    "errorMessage": report.error_message,
-                    "runId": report.run_id,
-                },
-            )
+            resp = self._post(url, payload)
+            if resp.status_code == 400 and "warnings" in payload:
+                # An API older than the warnings field refuses the unknown
+                # field, and with it the whole report: the run matters more
+                # than its warnings.
+                logger.warning(
+                    "Pipeline %s: the API refused the run report with warnings;"
+                    " reporting it without them",
+                    report.pipeline_id,
+                )
+                resp = self._post(
+                    url, {k: v for k, v in payload.items() if k != "warnings"}
+                )
             resp.raise_for_status()
             self._mark_healthy()
             return True

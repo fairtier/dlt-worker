@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
 from dlt_worker import config, workspace_db
-from dlt_worker.api_client import PipelineRunReport, TransformationRunReport
+from dlt_worker.api_client import (
+    PipelineRunReport,
+    RunWarning,
+    TransformationRunReport,
+)
 from dlt_worker.workspace_db import WorkspaceRecorder, _timestamp
 
 
@@ -26,6 +35,18 @@ class FakeConnection:
 
     def execute(self, query: str, params: tuple[Any, ...]) -> MagicMock:
         self.executed.append((query, params))
+        cur = MagicMock()
+        cur.rowcount = self.rowcount
+        return cur
+
+
+class OldSchemaConnection(FakeConnection):
+    """A pipeline_runs table from before migration 000011 (no warnings)."""
+
+    def execute(self, query: str, params: tuple[Any, ...]) -> MagicMock:
+        self.executed.append((query, params))
+        if "warnings" in query:
+            raise psycopg.errors.UndefinedColumn('column "warnings" does not exist')
         cur = MagicMock()
         cur.rowcount = self.rowcount
         return cur
@@ -123,6 +144,71 @@ class TestWrites:
         assert params[3] == datetime(2026, 1, 1, tzinfo=UTC)
         assert params[5] == 42
         assert params[6] == "boom"
+
+    def test_pipeline_run_end_writes_warnings(self) -> None:
+        report = _pipeline_report()
+        report.warnings = [
+            RunWarning(
+                code="paginator_fallback",
+                message="resource 'orders': only the first page was read",
+                params={"resource": "orders"},
+            )
+        ]
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_pipeline_run_end("run-1", report)
+
+        query, params = self._executed()
+        assert "warnings = EXCLUDED.warnings" in query
+        assert isinstance(params[7], Jsonb)
+        assert params[7].obj == [
+            {
+                "code": "paginator_fallback",
+                "message": "resource 'orders': only the first page was read",
+                "params": {"resource": "orders"},
+            }
+        ]
+
+    def test_no_warnings_are_written_as_an_empty_list(self) -> None:
+        """A retried Run-now id reuses its row: [] clears the last attempt's."""
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+        _, params = self._executed()
+        assert params[7].obj == []
+
+    def test_a_database_without_the_warnings_column_still_gets_the_run(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Migration 000011 may not have landed where this worker runs."""
+        conn = OldSchemaConnection()
+        workspace_db._missing_column_logged.clear()
+        report = _pipeline_report()
+        report.warnings = [RunWarning(code="paginator_fallback", message="m")]
+        with (
+            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
+            caplog.at_level(logging.WARNING, logger="dlt_worker.workspace_db"),
+        ):
+            self.recorder.record_pipeline_run_end("run-1", report)
+            self.recorder.record_pipeline_run_end("run-2", report)
+
+        written = [params for query, params in conn.executed if "warnings" not in query]
+        assert [p[0] for p in written] == ["run-1", "run-2"]
+        assert all(len(p) == 7 for p in written)
+        assert sum("no column" in r.getMessage() for r in caplog.records) == 1
+        # Not an error: the run is recorded in full apart from its warnings.
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+    def test_other_errors_are_not_retried(self) -> None:
+        conn = FakeConnection()
+        calls = []
+
+        def broken(query: str, params: tuple[Any, ...]) -> Any:
+            calls.append(query)
+            raise psycopg.errors.UndefinedTable("relation does not exist")
+
+        conn.execute = broken
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+        assert len(calls) == 1
 
     def test_transformation_run_end_writes_all_columns(self) -> None:
         report = _transformation_report()
