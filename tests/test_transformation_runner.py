@@ -80,6 +80,41 @@ def test_resolve_repo_hosted_falls_back_to_env(monkeypatch: pytest.MonkeyPatch) 
     assert token == "hostedtok"
 
 
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "file:///pipelines",
+        "/pipelines",
+        "--upload-pack=touch /tmp/pwned",
+        "http://github.com/acme/dbt.git",
+        "ssh://git@github.com/acme/dbt.git",
+        "git@github.com:acme/dbt.git",
+        "ext::sh -c id",
+        "https:///etc",
+    ],
+)
+def test_resolve_repo_refuses_non_https(
+    monkeypatch: pytest.MonkeyPatch, repo_url: str
+) -> None:
+    monkeypatch.setattr(
+        config,
+        "TRANSFORM_REPO_URL",
+        "http://gitea:3000/fairtier-admin/transformations.git",
+    )
+    with pytest.raises(ValueError, match="must be an https:// URL"):
+        _resolve_repo(_make_config(repo_url=repo_url))
+
+
+def test_resolve_repo_accepts_the_hosted_url_as_repo_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The box's own repo is plain http in-cluster; naming it stays allowed."""
+    hosted = "http://gitea:3000/fairtier-admin/transformations.git"
+    monkeypatch.setattr(config, "TRANSFORM_REPO_URL", hosted)
+    url, _, _ = _resolve_repo(_make_config(repo_url=hosted))
+    assert url == hosted
+
+
 def test_resolve_repo_unconfigured_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "TRANSFORM_REPO_URL", "")
     with pytest.raises(ValueError, match="no repo_url"):
@@ -126,6 +161,8 @@ def test_clone_repo_keeps_token_out_of_argv() -> None:
     clone_argv, clone_kwargs = calls[0]
     assert all("s3cret" not in arg for arg in clone_argv)
     assert "https://gitea/acme/dbt.git" in clone_argv
+    # "--" ends the options, so the url can never be read as one.
+    assert clone_argv.index("--") == clone_argv.index("https://gitea/acme/dbt.git") - 1
     env = clone_kwargs["env"]
     assert env["GIT_CONFIG_KEY_0"] == "http.extraheader"
 

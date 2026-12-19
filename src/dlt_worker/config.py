@@ -213,6 +213,11 @@ DUCKDB_EXTENSION_DIR: str = ""
 # off (central-only reporting, pre-0.4.0 behavior). This is the rollback
 # lever.
 WORKSPACE_DB_URL: str = ""
+# libpq connection parameters the worker's environment gave through PG*
+# variables (the chart sets PGPASSWORD), taken out of os.environ by load().
+# workspace_db applies them where WORKSPACE_DB_URL leaves a parameter out,
+# which is what libpq did with the variables themselves.
+WORKSPACE_DB_PG_PARAMS: dict[str, str] = {}
 # Rows per parquet row group for dlt's intermediate extract/normalize files.
 # Bounds the worker's peak memory *before* the load stage: normalize rewrites
 # one row group at a time, so an uncapped row group (dlt lets pyarrow default
@@ -297,8 +302,57 @@ def _check_run_pod() -> None:
         )
 
 
+# libpq reads these when a connection string leaves the parameter out:
+# environment variable → connection parameter.
+_LIBPQ_ENV = {
+    "PGHOST": "host",
+    "PGHOSTADDR": "hostaddr",
+    "PGPORT": "port",
+    "PGDATABASE": "dbname",
+    "PGUSER": "user",
+    "PGPASSWORD": "password",
+    "PGPASSFILE": "passfile",
+    "PGSERVICE": "service",
+    "PGSERVICEFILE": "servicefile",
+    "PGOPTIONS": "options",
+    "PGAPPNAME": "application_name",
+    "PGSSLMODE": "sslmode",
+    "PGSSLCERT": "sslcert",
+    "PGSSLKEY": "sslkey",
+    "PGSSLROOTCERT": "sslrootcert",
+    "PGSSLCRL": "sslcrl",
+    "PGCONNECT_TIMEOUT": "connect_timeout",
+    "PGTARGETSESSIONATTRS": "target_session_attrs",
+}
+
+
+def take_pg_env() -> dict[str, str]:
+    """Remove every PG* variable from os.environ; return what libpq would use.
+
+    libpq fills a parameter a connection string leaves out from these
+    variables, in every process that inherits them. A user's sql_database
+    pipeline or source test whose connection string names a host but no
+    password would then send the worker's own database password, to the
+    worker's database or to any host that asks for it in cleartext. So the
+    worker keeps them in its config for its own connection (workspace_db)
+    and no run child, probe or subprocess ever sees them.
+    """
+    params: dict[str, str] = {}
+    for name in [n for n in os.environ if n.startswith("PG")]:
+        value = os.environ.pop(name)
+        if param := _LIBPQ_ENV.get(name):
+            params[param] = value
+    return params
+
+
 def load() -> None:
     """Read env vars and set module-level config. Also injects dlt env vars."""
+    global WORKSPACE_DB_PG_PARAMS
+    # First, before anything can start a child: a spawned run child calls
+    # load() again and finds them already gone, which keeps what it took.
+    if taken := take_pg_env():
+        WORKSPACE_DB_PG_PARAMS = taken
+
     load_dbt()
 
     global CUSTOMER_SLUG, FAIRTIER_API_URL

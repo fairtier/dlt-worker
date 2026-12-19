@@ -23,10 +23,16 @@ from dlt_worker.api_client import (
 from dlt_worker.main import _should_run
 from dlt_worker.scheduler_state import SchedulerState
 
+# Pipeline ids: workspace-api writes UUIDs only, and the worker skips a
+# definition file whose id is not one.
+P0 = "00000000-0000-4000-8000-000000000000"
+P1 = "00000000-0000-4000-8000-000000000001"
+P2 = "00000000-0000-4000-8000-000000000002"
+
 
 def _make_config(**overrides: Any) -> PipelineConfig:
     defaults: dict[str, Any] = {
-        "id": "p1",
+        "id": P1,
         "name": "test-pipeline",
         "source_type": "sql_database",
         "source_config": {"tables": ["orders"]},
@@ -124,11 +130,11 @@ def test_should_run_backs_off_after_failure() -> None:
     main._last_failure_at.clear()
     try:
         # Failure at 12:01:30 → next slot 12:05 → not due at 12:02:30.
-        main._last_failure_at["p1"] = now - timedelta(minutes=1)
+        main._last_failure_at[P1] = now - timedelta(minutes=1)
         assert _should_run(cfg, now) is False
 
         # Failure at 11:56:30 → next slot 12:00 → due again.
-        main._last_failure_at["p1"] = now - timedelta(minutes=6)
+        main._last_failure_at[P1] = now - timedelta(minutes=6)
         assert _should_run(cfg, now) is True
     finally:
         main._last_failure_at.clear()
@@ -138,7 +144,7 @@ def test_should_run_trigger_now_bypasses_failure_backoff() -> None:
     """An explicit Run-now must fire even during failure backoff."""
     now = datetime.now(UTC)
     cfg = _make_config(trigger_now=True, schedule="*/5 * * * *")
-    main._last_failure_at["p1"] = now
+    main._last_failure_at[P1] = now
     try:
         assert _should_run(cfg, now) is True
     finally:
@@ -367,8 +373,8 @@ class TestRefreshBetweenRetries:
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
         """The fix that lands mid-run reaches the next attempt."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", dataset_name="typo")
-        cfg = _make_config(id="p1", dataset_name="typo")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dataset_name="typo")
+        cfg = _make_config(id=P1, dataset_name="typo")
         seen: list[str] = []
 
         def attempt(c: PipelineConfig) -> PipelineRunReport:
@@ -376,7 +382,7 @@ class TestRefreshBetweenRetries:
             if len(seen) == 1:
                 # The sync window lands the corrected definition.
                 _write_pipeline_yaml(
-                    self.checkout, "orders.yaml", "p1", dataset_name="raw"
+                    self.checkout, "orders.yaml", P1, dataset_name="raw"
                 )
                 return _failure_report(c)
             return _success_report(c)
@@ -394,11 +400,11 @@ class TestRefreshBetweenRetries:
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
         """A reconnected credential self-heals the run that raced it."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
-        cfg = _make_config(id="p1", source_credentials={"token": "expired"})
-        client = self._client([_make_trigger(id="p1")])
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
+        cfg = _make_config(id=P1, source_credentials={"token": "expired"})
+        client = self._client([_make_trigger(id=P1)])
         client.try_get_pipeline_triggers.return_value = [
-            _make_trigger(id="p1", source_credentials={"token": "fresh"})
+            _make_trigger(id=P1, source_credentials={"token": "fresh"})
         ]
         seen: list[dict[str, Any]] = []
 
@@ -412,7 +418,7 @@ class TestRefreshBetweenRetries:
 
         assert seen == [{"token": "expired"}, {"token": "fresh"}]
         # The re-poll also warms the outage cache, same as a tick's poll.
-        assert main._creds_cache["p1"] == {"token": "fresh"}
+        assert main._creds_cache[P1] == {"token": "fresh"}
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -421,8 +427,8 @@ class TestRefreshBetweenRetries:
     ) -> None:
         """A poll that does not answer is not evidence anything changed —
         blanking the credentials would guarantee the retry fails."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
-        cfg = _make_config(id="p1", source_credentials={"token": "t"})
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
+        cfg = _make_config(id=P1, source_credentials={"token": "t"})
         seen: list[dict[str, Any]] = []
 
         def attempt(c: PipelineConfig) -> PipelineRunReport:
@@ -442,8 +448,8 @@ class TestRefreshBetweenRetries:
     ) -> None:
         """Deleted centrally mid-run: finish the run that started rather
         than attempt it with empty credentials."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
-        cfg = _make_config(id="p1", source_credentials={"token": "t"})
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
+        cfg = _make_config(id=P1, source_credentials={"token": "t"})
         seen: list[dict[str, Any]] = []
 
         def attempt(c: PipelineConfig) -> PipelineRunReport:
@@ -462,14 +468,14 @@ class TestRefreshBetweenRetries:
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
         """Git truth wins outright on a retry too — the poll isn't asked."""
-        cfg = _make_config(id="p1", source_credentials={"token": "file"})
+        cfg = _make_config(id=P1, source_credentials={"token": "file"})
         client = self._client(
-            [_make_trigger(id="p1", source_credentials={"token": "poll"})]
+            [_make_trigger(id=P1, source_credentials={"token": "poll"})]
         )
         mock_run.side_effect = lambda c: _failure_report(c)
 
         from_file = _make_config(
-            id="p1",
+            id=P1,
             source_credentials={"token": "file"},
             has_file_credentials=True,
         )
@@ -486,7 +492,7 @@ class TestRefreshBetweenRetries:
     ) -> None:
         """No file (deleted, or a broken checkout) degrades to the old
         behaviour — the run still finishes and is still reported."""
-        cfg = _make_config(id="p1", dataset_name="raw")
+        cfg = _make_config(id=P1, dataset_name="raw")
         mock_run.side_effect = lambda c: _failure_report(c)
         client = self._client([])
 
@@ -504,7 +510,7 @@ class TestRefreshBetweenRetries:
     ) -> None:
         """An exception in the re-read must not escape into the retry loop
         — that would abandon the run unreported."""
-        cfg = _make_config(id="p1")
+        cfg = _make_config(id=P1)
         mock_run.side_effect = lambda c: _failure_report(c)
         client = self._client([])
 
@@ -522,10 +528,10 @@ class TestRefreshBetweenRetries:
         """The checkout carries no trigger or watermark, so the re-read
         must not reset the ones the tick admitted the run with — that
         would re-arm a Run-now that already fired."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", dataset_name="typo")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dataset_name="typo")
         last_run = datetime(2026, 8, 22, 4, 0, tzinfo=UTC)
         cfg = _make_config(
-            id="p1",
+            id=P1,
             dataset_name="typo",
             trigger_now=True,
             pending_run_id="run-9",
@@ -533,7 +539,7 @@ class TestRefreshBetweenRetries:
         )
 
         def attempt(c: PipelineConfig) -> PipelineRunReport:
-            _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", dataset_name="raw")
+            _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dataset_name="raw")
             return _failure_report(c)
 
         mock_run.side_effect = attempt
@@ -551,7 +557,7 @@ class TestRefreshBetweenRetries:
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
         """The common path pays nothing: no reload, no extra poll."""
-        cfg = _make_config(id="p1")
+        cfg = _make_config(id=P1)
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client([])
 
@@ -570,7 +576,7 @@ def _make_trigger(**overrides: Any) -> PipelineTrigger:
     a schedule, a source config, an `enabled` flag. Since the Phase 2.5
     shrink those are not on the wire at all, so "the poll cannot overrule
     the file" is a property of the type rather than of the worker."""
-    defaults: dict[str, Any] = {"id": "p1"}
+    defaults: dict[str, Any] = {"id": P1}
     defaults.update(overrides)
     return PipelineTrigger(**defaults)
 
@@ -639,7 +645,7 @@ class TestRunDuePipelinesFiles:
         """Definitions come from the checkout and the poll is consulted
         once, for triggers. There is no longer a full-truth accessor to
         avoid — the poll cannot serve a definition at all."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=None)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
         client = self._client([])
 
         main._run_due_pipelines(client)
@@ -653,23 +659,23 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         """The Phase 2 acceptance property: a due run fires during a
         central outage using in-memory-cached credentials."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
-        cfg = _make_config(id="p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
+        cfg = _make_config(id=P1)
         mock_run.return_value = _success_report(cfg)
 
         # First tick: central up, credentials get cached, run fires.
-        api_cfg = _make_trigger(id="p1", source_credentials={"key": "s3cr3t"})
+        api_cfg = _make_trigger(id=P1, source_credentials={"key": "s3cr3t"})
         client = self._client([api_cfg])
         succeeded = main._run_due_pipelines(client)
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
 
         # Second tick: central down, schedule due again after 6 minutes.
         state = SchedulerState.load(str(self.state_dir))
-        state.record("p1", datetime.now(UTC) - timedelta(minutes=6))
+        state.record(P1, datetime.now(UTC) - timedelta(minutes=6))
         down = self._client(None)
         succeeded = main._run_due_pipelines(down)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"key": "s3cr3t"}
 
@@ -678,7 +684,7 @@ class TestRunDuePipelinesFiles:
     def test_central_down_no_cached_creds_skips_gracefully(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         client = self._client(None)
 
         succeeded = main._run_due_pipelines(client)
@@ -686,22 +692,22 @@ class TestRunDuePipelinesFiles:
         assert succeeded == set()
         mock_run.assert_not_called()
         # Not recorded — the run retries as soon as credentials appear.
-        assert SchedulerState.load(str(self.state_dir)).get("p1") is None
+        assert SchedulerState.load(str(self.state_dir)).get(P1) is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
     def test_trigger_now_joined_by_id(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=None)
-        cfg = _make_config(id="p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        cfg = _make_config(id=P1)
         mock_run.return_value = _success_report(cfg)
-        api_cfg = _make_trigger(id="p1", trigger_now=True, pending_run_id="run-9")
+        api_cfg = _make_trigger(id=P1, trigger_now=True, pending_run_id="run-9")
         client = self._client([api_cfg])
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         # The pending run id flows into the "running" report.
         running = client.report_pipeline_run.call_args_list[0][0][0]
         assert running.status == "running"
@@ -720,8 +726,8 @@ class TestRunDuePipelinesFiles:
 
         Deliberately not asserted here: a *trigger*, which does fire on a
         file-disabled pipeline (test_trigger_runs_a_file_disabled_pipeline)."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", enabled=False)
-        api_cfg = _make_trigger(id="p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, enabled=False)
+        api_cfg = _make_trigger(id=P1)
         client = self._client([api_cfg])
 
         succeeded = main._run_due_pipelines(client)
@@ -737,14 +743,14 @@ class TestRunDuePipelinesFiles:
         """A Run-now on a disabled pipeline fires in files mode too. The
         server hands out the pending run (`enabled = true OR pr.id IS NOT
         NULL`); refusing it here is what left the run pending forever."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", enabled=False)
-        api_cfg = _make_trigger(id="p1", trigger_now=True)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, enabled=False)
+        api_cfg = _make_trigger(id=P1, trigger_now=True)
         client = self._client([api_cfg])
         mock_run.return_value = _success_report(api_cfg)
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         mock_run.assert_called_once()
 
     @patch("dlt_worker.main.trigger_snapshot")
@@ -761,9 +767,9 @@ class TestRunDuePipelinesFiles:
         # schedule anchored ~30 minutes away from "now" cannot come due.
         now = datetime.now(UTC)
         schedule = f"{(now.minute + 30) % 60} * * * *"
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=schedule)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=schedule)
         recent = now - timedelta(minutes=1)
-        api_cfg = _make_trigger(id="p1", last_run_at=recent)
+        api_cfg = _make_trigger(id=P1, last_run_at=recent)
         client = self._client([api_cfg])
 
         succeeded = main._run_due_pipelines(client)
@@ -771,7 +777,7 @@ class TestRunDuePipelinesFiles:
         # Ran 1 minute ago, next fire ~30 minutes out — not due, now seeded.
         assert succeeded == set()
         mock_run.assert_not_called()
-        assert SchedulerState.load(str(self.state_dir)).get("p1") == recent
+        assert SchedulerState.load(str(self.state_dir)).get(P1) == recent
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -784,11 +790,11 @@ class TestRunDuePipelinesFiles:
         # genuinely due right after every 5-minute wall-clock boundary.
         now = datetime.now(UTC)
         schedule = f"{(now.minute + 30) % 60} * * * *"
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=schedule)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=schedule)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("p1", now - timedelta(minutes=1))
+        state.record(P1, now - timedelta(minutes=1))
         stale = now - timedelta(hours=2)
-        client = self._client([_make_trigger(id="p1", last_run_at=stale)])
+        client = self._client([_make_trigger(id=P1, last_run_at=stale)])
 
         succeeded = main._run_due_pipelines(client)
 
@@ -801,26 +807,26 @@ class TestRunDuePipelinesFiles:
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
         config.PIPELINE_MAX_RETRIES = 0
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=None)
-        _write_pipeline_yaml(self.checkout, "sales.yaml", "p2", schedule=None)
-        ok = _make_config(id="p1")
-        bad = _make_config(id="p2")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        _write_pipeline_yaml(self.checkout, "sales.yaml", P2, schedule=None)
+        ok = _make_config(id=P1)
+        bad = _make_config(id=P2)
         mock_run.side_effect = lambda cfg: (
-            _success_report(ok) if cfg.id == "p1" else _failure_report(bad)
+            _success_report(ok) if cfg.id == P1 else _failure_report(bad)
         )
         client = self._client(
             [
-                _make_trigger(id="p1", trigger_now=True),
-                _make_trigger(id="p2", trigger_now=True),
+                _make_trigger(id=P1, trigger_now=True),
+                _make_trigger(id=P2, trigger_now=True),
             ]
         )
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("p1") is not None
-        assert state.get("p2") is None  # failure re-fires, like legacy mode
+        assert state.get(P1) is not None
+        assert state.get(P2) is None  # failure re-fires, like legacy mode
         mock_snapshot.assert_called_once()  # only for the success
 
     # --- age credential files (Phase 3) ---
@@ -851,16 +857,16 @@ class TestRunDuePipelinesFiles:
         """The Phase 3 acceptance property: a fresh worker process (empty
         credential cache) fires a due run during a central outage using
         credentials decrypted from the checkout."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         self._age_key({"orders": {"password": "fr0m-f1le"}})
-        cfg = _make_config(id="p1")
+        cfg = _make_config(id=P1)
         mock_run.return_value = _success_report(cfg)
         assert main._creds_cache == {}  # fresh process, nothing cached
         client = self._client(None)  # central down
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"password": "fr0m-f1le"}
 
@@ -871,18 +877,18 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         """Git truth wins: polled/cached credentials are not consulted for
         a pipeline whose credential file decrypted."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=None)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
         self._age_key({"orders": {"password": "fr0m-f1le"}})
-        cfg = _make_config(id="p1")
+        cfg = _make_config(id=P1)
         mock_run.return_value = _success_report(cfg)
         api_cfg = _make_trigger(
-            id="p1", trigger_now=True, source_credentials={"password": "stale"}
+            id=P1, trigger_now=True, source_credentials={"password": "stale"}
         )
         client = self._client([api_cfg])
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"password": "fr0m-f1le"}
 
@@ -893,35 +899,35 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         """A pipeline without a credential file keeps the 0.1.0 behavior:
         cached credentials during an outage, skip when nothing is known."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
-        _write_pipeline_yaml(self.checkout, "sales.yaml", "p2")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
+        _write_pipeline_yaml(self.checkout, "sales.yaml", P2)
         self._age_key({"orders": {"password": "fr0m-f1le"}})  # p1 only
-        ok1, ok2 = _make_config(id="p1"), _make_config(id="p2")
+        ok1, ok2 = _make_config(id=P1), _make_config(id=P2)
         mock_run.side_effect = lambda cfg: (
-            _success_report(ok1) if cfg.id == "p1" else _success_report(ok2)
+            _success_report(ok1) if cfg.id == P1 else _success_report(ok2)
         )
         client = self._client(None)  # central down, empty cache
 
         succeeded = main._run_due_pipelines(client)
 
         # p1 runs from its file; p2 has no file, no cache → skipped.
-        assert succeeded == {"p1"}
+        assert succeeded == {P1}
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
     def test_prune_on_file_removal(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("p1", datetime.now(UTC))
+        state.record(P1, datetime.now(UTC))
         state.record("gone", datetime.now(UTC))
         client = self._client([])
 
         main._run_due_pipelines(client)
 
         reloaded = SchedulerState.load(str(self.state_dir))
-        assert reloaded.get("p1") is not None
+        assert reloaded.get(P1) is not None
         assert reloaded.get("gone") is None
 
     @patch("dlt_worker.main.trigger_snapshot")
@@ -947,21 +953,21 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         """B2b: an exception escaping one pipeline's processing is isolated
         to that pipeline — later pipelines in the same tick still run."""
-        _write_pipeline_yaml(self.checkout, "a.yaml", "p1", trigger_now=None)
-        _write_pipeline_yaml(self.checkout, "b.yaml", "p2", trigger_now=None)
-        ok = _make_config(id="p2")
+        _write_pipeline_yaml(self.checkout, "a.yaml", P1, trigger_now=None)
+        _write_pipeline_yaml(self.checkout, "b.yaml", P2, trigger_now=None)
+        ok = _make_config(id=P2)
 
         def run(cfg: PipelineConfig) -> PipelineRunReport:
-            if cfg.id == "p1":
+            if cfg.id == P1:
                 raise RuntimeError("boom")
             return _success_report(ok)
 
         mock_run.side_effect = run
-        client = self._client([_make_trigger(id="p1"), _make_trigger(id="p2")])
+        client = self._client([_make_trigger(id=P1), _make_trigger(id=P2)])
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"p2"}
+        assert succeeded == {P2}
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.trigger_snapshot")
@@ -974,10 +980,10 @@ class TestRunDuePipelinesFiles:
 
         Daily schedule so no cron boundary can fall between the two ticks.
         """
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule="0 0 * * *")
-        cfg = _make_config(id="p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule="0 0 * * *")
+        cfg = _make_config(id=P1)
         mock_run.return_value = _failure_report(cfg)
-        client = self._client([_make_trigger(id="p1")])
+        client = self._client([_make_trigger(id=P1)])
 
         main._run_due_pipelines(client)  # never-run → fires, fails
         assert mock_run.call_count > 0
@@ -987,7 +993,7 @@ class TestRunDuePipelinesFiles:
         assert mock_run.call_count == calls_after_first_tick
 
         # A cron slot later the pipeline is due again.
-        main._last_failure_at["p1"] = datetime.now(UTC) - timedelta(hours=25)
+        main._last_failure_at[P1] = datetime.now(UTC) - timedelta(hours=25)
         main._run_due_pipelines(client)
         assert mock_run.call_count > calls_after_first_tick
 
@@ -999,7 +1005,7 @@ class TestRunDuePipelinesFiles:
         """B6: central answered but omitted the pipeline (deleted centrally,
         mirror lag on delete); with no credential file and no cache the run
         must be skipped, not fired with empty credentials."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1")
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         client = self._client([])  # successful poll, pipeline absent
 
         succeeded = main._run_due_pipelines(client)
@@ -1007,7 +1013,7 @@ class TestRunDuePipelinesFiles:
         assert succeeded == set()
         mock_run.assert_not_called()
         # Not recorded — the run retries once credentials appear.
-        assert SchedulerState.load(str(self.state_dir)).get("p1") is None
+        assert SchedulerState.load(str(self.state_dir)).get(P1) is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1018,26 +1024,26 @@ class TestRunDuePipelinesFiles:
         for the process lifetime — evicted once the id is gone from both a
         successful poll and an error-free file set. Absence from just the
         poll keeps the entry (outage resilience)."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", "p1", schedule=None)
-        _write_pipeline_yaml(self.checkout, "sales.yaml", "p2", schedule=None)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        _write_pipeline_yaml(self.checkout, "sales.yaml", P2, schedule=None)
         client = self._client(
             [
-                _make_trigger(id="p1", source_credentials={"k": "1"}),
-                _make_trigger(id="p2", source_credentials={"k": "2"}),
+                _make_trigger(id=P1, source_credentials={"k": "1"}),
+                _make_trigger(id=P2, source_credentials={"k": "2"}),
             ]
         )
         main._run_due_pipelines(client)
-        assert set(main._creds_cache) == {"p1", "p2"}
+        assert set(main._creds_cache) == {P1, P2}
 
         # p2 absent from the poll but its file remains: entry kept.
-        client = self._client([_make_trigger(id="p1", source_credentials={"k": "1"})])
+        client = self._client([_make_trigger(id=P1, source_credentials={"k": "1"})])
         main._run_due_pipelines(client)
-        assert set(main._creds_cache) == {"p1", "p2"}
+        assert set(main._creds_cache) == {P1, P2}
 
         # p2 deleted from files too: entry evicted.
         (self.checkout / "pipelines" / "sales.yaml").unlink()
         main._run_due_pipelines(client)
-        assert set(main._creds_cache) == {"p1"}
+        assert set(main._creds_cache) == {P1}
 
 
 # --- transformation scheduling ---
@@ -1073,20 +1079,20 @@ class TestRunDueTransformations:
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_chained_after_pipeline_success(self, mock_run: MagicMock) -> None:
-        cfg = _make_tconfig(trigger_after_pipeline_id="p1")
+        cfg = _make_tconfig(trigger_after_pipeline_id=P1)
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
         client.report_transformation_run.return_value = True
         mock_run.return_value = _transformation_report()
 
-        main._run_due_transformations(client, succeeded_pipelines={"p1"})
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_called_once_with(cfg)
         client.report_transformation_run.assert_called_once()
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_not_chained_without_pipeline_success(self, mock_run: MagicMock) -> None:
-        cfg = _make_tconfig(trigger_after_pipeline_id="p1")
+        cfg = _make_tconfig(trigger_after_pipeline_id=P1)
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
 
@@ -1096,25 +1102,25 @@ class TestRunDueTransformations:
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_trigger_now_and_chained_runs_once(self, mock_run: MagicMock) -> None:
-        cfg = _make_tconfig(trigger_after_pipeline_id="p1", trigger_now=True)
+        cfg = _make_tconfig(trigger_after_pipeline_id=P1, trigger_now=True)
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
         client.report_transformation_run.return_value = True
         mock_run.return_value = _transformation_report()
 
-        main._run_due_transformations(client, succeeded_pipelines={"p1"})
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_called_once()
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_disabled_never_runs(self, mock_run: MagicMock) -> None:
         cfg = _make_tconfig(
-            enabled=False, trigger_after_pipeline_id="p1", trigger_now=True
+            enabled=False, trigger_after_pipeline_id=P1, trigger_now=True
         )
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
 
-        main._run_due_transformations(client, succeeded_pipelines={"p1"})
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_not_called()
 
@@ -1353,14 +1359,14 @@ class TestRunStartedAt:
     def test_queued_run_stamps_its_own_start(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        _write_pipeline_yaml(self.checkout, "a_long.yaml", "p1", schedule=None)
-        _write_pipeline_yaml(self.checkout, "b_short.yaml", "p2", schedule=None)
-        durations = {"p1": 20, "p2": 1}
+        _write_pipeline_yaml(self.checkout, "a_long.yaml", P1, schedule=None)
+        _write_pipeline_yaml(self.checkout, "b_short.yaml", P2, schedule=None)
+        durations = {P1: 20, P2: 1}
         mock_run.side_effect = lambda cfg: self.clock.run_for(cfg, durations[cfg.id])
         client = self._client(
             [
-                _make_trigger(id="p1", trigger_now=True, pending_run_id="r1"),
-                _make_trigger(id="p2", trigger_now=True, pending_run_id="r2"),
+                _make_trigger(id=P1, trigger_now=True, pending_run_id="r1"),
+                _make_trigger(id=P2, trigger_now=True, pending_run_id="r2"),
             ]
         )
 
@@ -1371,8 +1377,8 @@ class TestRunStartedAt:
         starts = self._starts(client)
         # Local start row, central "running" mark and central final report
         # all carry the same, real start time.
-        assert starts["p1"] == {"local": tick, "running": tick, "success": tick}
-        assert starts["p2"] == {
+        assert starts[P1] == {"local": tick, "running": tick, "success": tick}
+        assert starts[P2] == {
             "local": after_long,
             "running": after_long,
             "success": after_long,
@@ -1392,7 +1398,7 @@ class TestRunStartedAt:
         stores disagree about the same run."""
         config.PIPELINE_MAX_RETRIES = 1
         monkeypatch.setattr(config, "PIPELINE_RETRY_BASE_DELAY", 0)
-        _write_pipeline_yaml(self.checkout, "a.yaml", "p1", schedule=None)
+        _write_pipeline_yaml(self.checkout, "a.yaml", P1, schedule=None)
         attempts = iter(["failed", "success"])
 
         def attempt(cfg: PipelineConfig) -> PipelineRunReport:
@@ -1401,7 +1407,7 @@ class TestRunStartedAt:
             return report
 
         mock_run.side_effect = attempt
-        client = self._client([_make_trigger(id="p1", trigger_now=True)])
+        client = self._client([_make_trigger(id=P1, trigger_now=True)])
 
         with patch("dlt_worker.main._refresh_config", return_value=True):
             main._run_due_pipelines(client)
@@ -1419,20 +1425,20 @@ class TestRunStartedAt:
         """An hourly pipeline queued behind a 20-minute one keeps firing on
         the hour: its last_run_at is the tick that admitted it, not the
         moment it got its turn."""
-        _write_pipeline_yaml(self.checkout, "a_long.yaml", "p1", schedule="0 * * * *")
-        _write_pipeline_yaml(self.checkout, "b_hourly.yaml", "p2", schedule="0 * * * *")
+        _write_pipeline_yaml(self.checkout, "a_long.yaml", P1, schedule="0 * * * *")
+        _write_pipeline_yaml(self.checkout, "b_hourly.yaml", P2, schedule="0 * * * *")
         state = SchedulerState.load(str(self.state_dir))
-        state.record("p1", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
-        state.record("p2", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
-        durations = {"p1": 20, "p2": 1}
+        state.record(P1, datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
+        state.record(P2, datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
+        durations = {P1: 20, P2: 1}
         mock_run.side_effect = lambda cfg: self.clock.run_for(cfg, durations[cfg.id])
-        client = self._client([_make_trigger(id="p1"), _make_trigger(id="p2")])
+        client = self._client([_make_trigger(id=P1), _make_trigger(id=P2)])
 
         main._run_due_pipelines(client)  # 10:00:05 tick: both fire
 
         tick = datetime(2026, 1, 1, 10, 0, 5, tzinfo=UTC)
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("p2") == tick
+        assert state.get(P2) == tick
         # ...while the run itself records its real start.
         assert self.recorder.record_pipeline_run_start.call_args_list[1][0][
             2
@@ -1445,7 +1451,7 @@ class TestRunStartedAt:
         mock_run.assert_not_called()
 
         self.clock.at = datetime(2026, 1, 1, 11, 0, 10, tzinfo=UTC)
-        assert main._run_due_pipelines(client) == {"p1", "p2"}
+        assert main._run_due_pipelines(client) == {P1, P2}
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_transformation_stamps_its_own_start(self, mock_run: MagicMock) -> None:
@@ -1590,7 +1596,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         return (
             [
                 PipelineRunReport(
-                    pipeline_id="p1",
+                    pipeline_id=P1,
                     status="failed",
                     started_at="2026-01-01T00:00:00+00:00",
                     completed_at="2026-01-01T00:10:00+00:00",

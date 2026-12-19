@@ -16,7 +16,9 @@ that has no reason to pull in ~115 MB of dlt to scrub a string.
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
+
+from dlt_worker.pgurl import normalize_pg_connection_string
 
 # Credential values shorter than this are not scrubbed: replacing every
 # occurrence of a 1-3 char string would mangle unrelated message text.
@@ -34,7 +36,29 @@ def credential_values(obj: Any) -> list[str]:
             values.extend(credential_values(item))
     elif isinstance(obj, str) and len(obj) >= MIN_SCRUB_LENGTH:
         values.append(obj)
+        values.extend(_url_parts(obj))
     return values
+
+
+def _url_parts(value: str) -> list[str]:
+    """What a source can print of a URL credential instead of the URL itself.
+
+    A connection string is used in its normalized form (pgurl), and drivers
+    quote host and user with the password, or the password alone, often
+    percent-decoded. Each of those has to be scrubbed on its own.
+    """
+    if "://" not in value:
+        return []
+    parts = [normalize_pg_connection_string(value)]
+    try:
+        split = urlsplit(value)
+        userinfo = (split.username, split.password)
+    except ValueError:
+        return parts
+    for part in userinfo:
+        if part:
+            parts.extend((part, unquote(part)))
+    return [p for p in parts if p != value and len(p) >= MIN_SCRUB_LENGTH]
 
 
 def scrub_credentials(text: str, credentials: dict[str, Any]) -> str:

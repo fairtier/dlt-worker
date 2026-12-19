@@ -282,3 +282,44 @@ def test_macro_replaces_a_link_instead_of_writing_through_it(tmp_path: Path) -> 
     prepare_project(str(p))
     assert outside.read_text() == "keep"
     assert not (p / "macros" / "_dlt_worker_create_table_as.sql").is_symlink()
+
+
+@pytest.mark.parametrize("name", ["dbt_project.yml", "catalogs.yml"])
+def test_file_linked_outside_the_clone_is_refused(tmp_path: Path, name: str) -> None:
+    """A repo can commit either file as a link; through it the worker would
+    read and then overwrite a file of its own."""
+    outside = tmp_path / "outside.yml"
+    outside.write_text(yaml.safe_dump(STARTER, sort_keys=False))
+    p = tmp_path / "repo"
+    p.mkdir()
+    if name == "catalogs.yml":
+        _project(p, STARTER)
+    (p / name).symlink_to(outside)
+
+    with pytest.raises(RuntimeError, match="link to outside the repository"):
+        prepare_project(str(p))
+    assert _load(outside) == STARTER
+
+
+@pytest.mark.parametrize("name", ["dbt_project.yml", "catalogs.yml"])
+def test_file_linked_inside_is_read_and_replaced(tmp_path: Path, name: str) -> None:
+    p = tmp_path / "repo"
+    p.mkdir()
+    real = p / "real.yml"
+    if name == "dbt_project.yml":
+        real.write_text(yaml.safe_dump(STARTER, sort_keys=False))
+    else:
+        _project(p, STARTER)
+        real.write_text(yaml.safe_dump({"catalogs": [{"name": "other"}]}))
+    (p / name).symlink_to(real)
+
+    prepare_project(str(p))
+
+    assert not (p / name).is_symlink()
+    if name == "dbt_project.yml":
+        assert _load(real) == STARTER
+        assert _load(p / name)["name"] == "fairtier"
+    else:
+        names = [c["name"] for c in _load(p / name)["catalogs"]]
+        assert "other" in names
+        assert len(names) == 2

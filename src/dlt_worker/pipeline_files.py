@@ -28,7 +28,9 @@ import glob
 import json
 import logging
 import os
+import uuid
 from dataclasses import dataclass
+from typing import Any
 
 import pyrage
 import yaml
@@ -198,6 +200,14 @@ def _load_one(path: str) -> PipelineConfig | None:
             logger.warning("Skipping pipeline file %s: missing %s", path, required)
             return None
 
+    # The id names the pipeline's run history, its scheduler state and its
+    # trigger: an id that is not a UUID (the only kind workspace-api writes)
+    # is a hand-edited file, and one carrying "/" or ".." must not reach
+    # anything keyed by it.
+    if not _is_uuid(data["id"]):
+        logger.warning("Skipping pipeline file %s: id is not a UUID", path)
+        return None
+
     source_config = data.get("source_config") or {}
     if not isinstance(source_config, dict):
         logger.warning("Skipping pipeline file %s: source_config not a mapping", path)
@@ -231,6 +241,21 @@ def _load_one(path: str) -> PipelineConfig | None:
         merge_strategy=str(data.get("merge_strategy") or ""),
         enabled=bool(data.get("enabled", True)),
     )
+
+
+def _is_uuid(value: Any) -> bool:
+    """True for a string that parses as a UUID.
+
+    As lenient as workspace-api's own check on an imported file (braces and
+    urn:uuid: forms pass), so a file it imported is never skipped here.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _file_stem(path: str) -> str:

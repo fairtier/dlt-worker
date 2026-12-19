@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 
 from dlt_worker import config, workspace_db
@@ -431,3 +432,60 @@ class TestWrites:
             side_effect=RuntimeError("connection refused"),
         ):
             assert self.recorder._workflow_tables_present() is False
+
+
+# --- PG* fallback (config.load() removed the variables from the env) ---
+
+
+def _connect_params(recorder: WorkspaceRecorder) -> dict[str, Any]:
+    """The connection parameters the recorder hands psycopg."""
+    with patch(
+        "dlt_worker.workspace_db.psycopg.connect", return_value=FakeConnection()
+    ) as connect:
+        recorder.record_pipeline_run_start(
+            "run-1", "p1", datetime(2026, 1, 1, tzinfo=UTC)
+        )
+    return {**conninfo_to_dict(connect.call_args.args[0]), **connect.call_args.kwargs}
+
+
+def test_env_password_fills_a_dsn_without_one() -> None:
+    recorder = WorkspaceRecorder(
+        "postgres://dlt_worker@db:5432/workspace", {"password": "from-env"}
+    )
+    params = _connect_params(recorder)
+    assert params["password"] == "from-env"
+    assert params["user"] == "dlt_worker"
+    assert params["host"] == "db"
+
+
+def test_dsn_parameters_win_over_env() -> None:
+    recorder = WorkspaceRecorder(
+        "postgres://dlt_worker:in-url@db:5432/workspace?sslmode=disable",
+        {"password": "from-env", "user": "other", "sslmode": "require"},
+    )
+    params = _connect_params(recorder)
+    assert params["password"] == "in-url"
+    assert params["user"] == "dlt_worker"
+    assert params["sslmode"] == "disable"
+
+
+def test_explicit_connect_timeout_wins_over_env() -> None:
+    recorder = WorkspaceRecorder(
+        "postgres://db/workspace", {"connect_timeout": "300", "password": "p"}
+    )
+    with patch(
+        "dlt_worker.workspace_db.psycopg.connect", return_value=FakeConnection()
+    ) as connect:
+        recorder.record_pipeline_run_start(
+            "run-1", "p1", datetime(2026, 1, 1, tzinfo=UTC)
+        )
+    assert connect.call_args.kwargs["connect_timeout"] == 10
+    assert conninfo_to_dict(connect.call_args.args[0])["password"] == "p"
+
+
+def test_from_env_passes_the_taken_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "WORKSPACE_DB_URL", "postgres://u@db/workspace")
+    monkeypatch.setattr(config, "WORKSPACE_DB_PG_PARAMS", {"password": "pw"})
+    recorder = workspace_db.from_env()
+    assert recorder is not None
+    assert _connect_params(recorder)["password"] == "pw"

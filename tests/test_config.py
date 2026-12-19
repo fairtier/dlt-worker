@@ -142,3 +142,36 @@ def test_malformed_int_env_var_exits_cleanly(
     assert "FATAL" in err
     assert "POLL_INTERVAL_SECONDS" in err
     assert "sixty" in err
+
+
+def test_load_takes_pg_env_out_of_the_environment(clean_env: None) -> None:
+    """libpq fills a missing password from PGPASSWORD in every process that
+    inherits it, so a user's sql_database connection string without one
+    would get the worker's own database password. load() keeps the values
+    for workspace_db and removes every PG* variable before anything runs."""
+    import subprocess
+    import sys
+
+    os.environ["PGPASSWORD"] = "worker-db-secret"
+    os.environ["PGUSER"] = "dlt_worker"
+    os.environ["PGSOMETHING_UNKNOWN"] = "x"
+
+    config.load()
+
+    assert not [k for k in os.environ if k.startswith("PG")]
+    assert config.WORKSPACE_DB_PG_PARAMS == {
+        "password": "worker-db-secret",
+        "user": "dlt_worker",
+    }
+    child = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.environ.get('PGPASSWORD', ''))"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert child.stdout.strip() == ""
+
+    # A spawned run child calls load() again with nothing left to take; the
+    # values already taken stay.
+    config.load()
+    assert config.WORKSPACE_DB_PG_PARAMS["password"] == "worker-db-secret"

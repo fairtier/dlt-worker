@@ -22,11 +22,13 @@ off entirely.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, LiteralString
 
 import psycopg
 from opentelemetry.trace import SpanKind
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
 from dlt_worker import config, telemetry
@@ -63,7 +65,26 @@ def from_env() -> WorkspaceRecorder | None:
     """Build a recorder from config, or None when the feature is off."""
     if not config.WORKSPACE_DB_URL:
         return None
-    return WorkspaceRecorder(config.WORKSPACE_DB_URL)
+    return WorkspaceRecorder(config.WORKSPACE_DB_URL, config.WORKSPACE_DB_PG_PARAMS)
+
+
+def _with_env_fallback(dsn: str, env_params: Mapping[str, str]) -> str:
+    """The DSN with the PG* parameters it leaves out, as libpq's env lookup did.
+
+    config.load() takes the PG* variables out of the environment so that no
+    user connection inherits them; this gives the worker's own connection
+    the same fallback libpq would have read from them. A DSN that does not
+    parse is returned as it is: connecting then fails and is logged like any
+    error.
+    """
+    if not env_params:
+        return dsn
+    try:
+        given = {k for k, v in conninfo_to_dict(dsn).items() if v not in (None, "")}
+        missing = {k: v for k, v in env_params.items() if k not in given}
+        return make_conninfo(dsn, **missing) if missing else dsn
+    except psycopg.Error:
+        return dsn
 
 
 def _timestamp(value: str) -> datetime | None:
@@ -80,8 +101,15 @@ class WorkspaceRecorder:
     statement beats keeping (and re-establishing) a long-lived one.
     """
 
-    def __init__(self, dsn: str) -> None:
-        self._dsn = dsn
+    def __init__(self, dsn: str, env_params: Mapping[str, str] | None = None) -> None:
+        self._dsn = _with_env_fallback(dsn, env_params or {})
+
+    def _connect(self) -> psycopg.Connection[Any]:
+        # The explicit timeout wins over PGCONNECT_TIMEOUT, as it did when
+        # libpq read the variable itself.
+        return psycopg.connect(
+            self._dsn, autocommit=True, connect_timeout=_CONNECT_TIMEOUT_SECONDS
+        )
 
     def _execute(
         self,
@@ -127,11 +155,7 @@ class WorkspaceRecorder:
             set_status_on_exception=False,
         ) as span:
             try:
-                with psycopg.connect(
-                    self._dsn,
-                    autocommit=True,
-                    connect_timeout=_CONNECT_TIMEOUT_SECONDS,
-                ) as conn:
+                with self._connect() as conn:
                     rowcount = conn.execute(query, params).rowcount
             except Exception as exc:
                 if retry and isinstance(exc, psycopg.errors.UndefinedColumn):
@@ -427,9 +451,7 @@ class WorkspaceRecorder:
         periodic sweep fails the rows once they are 2 hours old.
         """
         try:
-            with psycopg.connect(
-                self._dsn, autocommit=True, connect_timeout=_CONNECT_TIMEOUT_SECONDS
-            ) as conn:
+            with self._connect() as conn:
                 pipeline_rows = conn.execute(
                     """
                     UPDATE pipeline_runs
@@ -515,9 +537,7 @@ class WorkspaceRecorder:
         keeps the startup orphan check from logging a failed SELECT.
         """
         try:
-            with psycopg.connect(
-                self._dsn, autocommit=True, connect_timeout=_CONNECT_TIMEOUT_SECONDS
-            ) as conn:
+            with self._connect() as conn:
                 row = conn.execute(
                     "SELECT to_regclass('workflow_runs') IS NOT NULL"
                     " AND to_regclass('workflow_step_runs') IS NOT NULL",
@@ -551,9 +571,7 @@ class WorkspaceRecorder:
         if not self._workflow_tables_present():
             return []
         try:
-            with psycopg.connect(
-                self._dsn, autocommit=True, connect_timeout=_CONNECT_TIMEOUT_SECONDS
-            ) as conn:
+            with self._connect() as conn:
                 runs = conn.execute(
                     """
                     SELECT id::text, workflow_id::text, trigger, started_at
