@@ -158,3 +158,30 @@ def test_a_run_logs_the_fallback(
         "resource 'plain': no paginator is set" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_warnings_are_scrubbed_like_error_messages(
+    api: fixture_server.FixtureAPI,
+) -> None:
+    """Warnings leave the box: a credential value in one is masked."""
+    from dlt_worker import pipeline_runner
+
+    cfg = PipelineConfig(
+        id="p1",
+        name="fallback",
+        source_type="rest_api",
+        source_config=_config(api),
+        source_credentials=fixture_server.credentials(api),
+        dataset_name="raw",
+        schedule=None,
+        write_disposition="append",
+        enabled=True,
+    )
+    key = fixture_server.API_KEY
+    (scrubbed,) = pipeline_runner._scrubbed(
+        [RunWarning(code="c", message=f"saw {key}", params={"resource": key})], cfg
+    )
+    assert key not in scrubbed.message
+    assert key not in scrubbed.params["resource"]
+    assert scrubbed.code == "c"
+    assert pipeline_runner._scrubbed([], cfg) == []

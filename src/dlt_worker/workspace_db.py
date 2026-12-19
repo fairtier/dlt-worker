@@ -172,6 +172,8 @@ class WorkspaceRecorder:
         # the whole statement with SQLSTATE 23502 — and _execute swallows
         # it, so the run would silently go unrecorded. completed_at is
         # nullable and genuinely means "not finished", so it stays NULL.
+        # warnings too: a retried row must not show the last attempt's
+        # warnings while it runs (or, if the end write is lost, after).
         self._execute(
             """
             INSERT INTO pipeline_runs (id, pipeline_id, status, started_at)
@@ -181,11 +183,25 @@ class WorkspaceRecorder:
                 started_at = EXCLUDED.started_at,
                 completed_at = NULL,
                 rows_loaded = DEFAULT,
-                error_message = DEFAULT
+                error_message = DEFAULT,
+                warnings = DEFAULT
             """,
             (run_id, pipeline_id, started_at),
             desc=f"pipeline run start {run_id}",
             operation="pipeline_run_start",
+            without_new_column=(
+                """
+                INSERT INTO pipeline_runs (id, pipeline_id, status, started_at)
+                VALUES (%s, %s, 'running', %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    status = 'running',
+                    started_at = EXCLUDED.started_at,
+                    completed_at = NULL,
+                    rows_loaded = DEFAULT,
+                    error_message = DEFAULT
+                """,
+                (run_id, pipeline_id, started_at),
+            ),
         )
 
     def record_pipeline_run_end(self, run_id: str, report: PipelineRunReport) -> None:

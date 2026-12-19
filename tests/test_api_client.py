@@ -215,20 +215,19 @@ class TestReportPipelineRun:
         assert client.report_pipeline_run(report) is True
         assert "warnings" not in client._session.post.call_args.kwargs["json"]
 
-    def test_an_api_without_warnings_still_gets_the_run(self) -> None:
-        """An older API refuses the unknown field (400): the run is reported
-        again without its warnings rather than lost."""
+    def test_warnings_only_add_a_field(self) -> None:
+        """The old fields are unchanged, so an API that discards the unknown
+        field (Connect JSON) reads the same run as before."""
         client = _make_client()
         client._session = MagicMock()
-        refused = MagicMock(status_code=400)
-        refused.raise_for_status.side_effect = requests.HTTPError("400")
-        client._session.post.side_effect = [refused, MagicMock(status_code=200)]
-
-        assert client.report_pipeline_run(self._warned_report()) is True
-        first, second = (c.kwargs["json"] for c in client._session.post.call_args_list)
-        assert "warnings" in first
-        assert "warnings" not in second
-        assert second["rowsLoaded"] == 2
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        client.report_pipeline_run(report)
+        with_warnings = client._session.post.call_args.kwargs["json"]
+        report.warnings = []
+        client.report_pipeline_run(report)
+        without = client._session.post.call_args.kwargs["json"]
+        assert {k: v for k, v in with_warnings.items() if k != "warnings"} == without
 
     def test_http_error_returns_false_and_unhealthy(self) -> None:
         client = _make_client()

@@ -128,6 +128,16 @@ class TestWrites:
         assert "'running'" in query
         assert "ON CONFLICT (id) DO UPDATE" in query  # Run-now crash retry
         assert params == ("run-1", "p1", started)
+        assert "warnings = DEFAULT" in query  # a retried row drops old warnings
+
+    def test_pipeline_run_start_without_the_warnings_column(self) -> None:
+        conn = OldSchemaConnection()
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            self.recorder.record_pipeline_run_start("run-1", "p1", started)
+        ((query, params),) = [e for e in conn.executed if "warnings" not in e[0]]
+        assert "INSERT INTO pipeline_runs" in query
+        assert params == ("run-1", "p1", started)
 
     def test_pipeline_run_end_upserts_full_row(self) -> None:
         report = _pipeline_report("failed")

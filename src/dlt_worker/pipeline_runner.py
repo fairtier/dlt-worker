@@ -284,7 +284,9 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                     rows_loaded - resumed_rows,
                 )
 
-            warnings = fallbacks.warnings() if fallbacks is not None else []
+            warnings = _scrubbed(
+                fallbacks.warnings() if fallbacks is not None else [], cfg
+            )
             _report_warnings(cfg.name, warnings)
 
             span.set_attribute(telemetry.ATTR_ROWS, rows_loaded)
@@ -351,6 +353,23 @@ def _scrub_set(cfg: PipelineConfig) -> dict[str, Any]:
 
 def _observe(watch: paginator_fallback.FallbackWatch | None) -> Any:
     return nullcontext() if watch is None else paginator_fallback.observe(watch)
+
+
+def _scrubbed(warnings: list[RunWarning], cfg: PipelineConfig) -> list[RunWarning]:
+    """Warnings leave the box (API, workspace DB, Console) like an error
+    message does, so they get the same scrub. Only built when there are any:
+    the scrub set prepares a rest_api config again."""
+    if not warnings:
+        return warnings
+    secrets = _scrub_set(cfg)
+    return [
+        RunWarning(
+            code=w.code,
+            message=_scrub_credentials(w.message, secrets),
+            params={k: _scrub_credentials(v, secrets) for k, v in w.params.items()},
+        )
+        for w in warnings
+    ]
 
 
 def _report_warnings(pipeline_name: str, warnings: list[RunWarning]) -> None:

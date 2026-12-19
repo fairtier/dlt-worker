@@ -709,20 +709,10 @@ class APIClient:
                 {"code": w.code, "message": w.message, "params": dict(w.params)}
                 for w in report.warnings
             ]
+        # An API older than the warnings field still takes the report: the
+        # Connect JSON codec discards unknown fields.
         try:
             resp = self._post(url, payload)
-            if resp.status_code == 400 and "warnings" in payload:
-                # An API older than the warnings field refuses the unknown
-                # field, and with it the whole report: the run matters more
-                # than its warnings.
-                logger.warning(
-                    "Pipeline %s: the API refused the run report with warnings;"
-                    " reporting it without them",
-                    report.pipeline_id,
-                )
-                resp = self._post(
-                    url, {k: v for k, v in payload.items() if k != "warnings"}
-                )
             resp.raise_for_status()
             self._mark_healthy()
             return True

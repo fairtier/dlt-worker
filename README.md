@@ -214,9 +214,10 @@ What the worker owns:
   "params": {"resource": "<name>"}}` to the API (`ReportPipelineRun.warnings`)
   and to the workspace database (`pipeline_runs.warnings`); it is also logged
   and put on the span. Codes are stable snake_case; `message` is what the
-  Console shows for a code it does not know. Against an API or a database
-  older than the warnings field, the run is reported and recorded without
-  them (logged once), never lost.
+  Console shows for a code it does not know. Warnings are scrubbed like error
+  messages. An API older than the field still takes the report (Connect's
+  JSON codec discards unknown fields); a workspace database older than
+  workspace-api migration 000011 gets the run row without them (logged once).
 
 Known limit: a paginator that follows next-page URLs from the response
 (`json_link`, `header_link`) can be sent to another host, and dlt's client sends
