@@ -46,8 +46,10 @@ def _url_parts(value: str) -> list[str]:
     A connection string is used in its normalized form (pgurl), and drivers
     quote the password alone, often percent-decoded: each is scrubbed on its
     own. The username is not a secret and a common one ("postgres", "admin")
-    is an ordinary word too, so it is scrubbed only where a URL shows it,
-    as "user:" or "user@", not wherever the word appears.
+    is an ordinary word too, so next to a password it is scrubbed only where
+    a URL shows it, as "user:" or "user@" (which also catches a three-letter
+    name). Without a password the username is the credential, and goes
+    everywhere.
     """
     if "://" not in value:
         return []
@@ -61,7 +63,12 @@ def _url_parts(value: str) -> list[str]:
         parts.extend((password, unquote(password)))
     if username:
         for user in {username, unquote(username)}:
-            parts.extend((f"{user}:", f"{user}@"))
+            if password:
+                parts.extend((f"{user}:", f"{user}@"))
+            else:
+                # No password: the username is the credential (a token in
+                # https://<token>@host), so it goes wherever it appears.
+                parts.append(user)
     return [p for p in parts if p != value and len(p) >= MIN_SCRUB_LENGTH]
 
 

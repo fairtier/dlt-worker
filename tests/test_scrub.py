@@ -56,3 +56,9 @@ def test_short_or_non_url_values_unchanged() -> None:
 def test_malformed_url_does_not_raise() -> None:
     creds = {"connection_string": "postgres://u:pw@[bad/shop"}
     assert scrub_credentials("x postgres://u:pw@[bad/shop", creds) == "x ***"
+
+
+def test_username_without_password_is_the_credential() -> None:
+    creds = {"repo": "https://ghp_TOKEN1234567890@github.com/o/r.git"}
+    out = scrub_credentials("auth failed for user ghp_TOKEN1234567890", creds)
+    assert "ghp_TOKEN1234567890" not in out
