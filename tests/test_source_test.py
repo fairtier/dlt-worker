@@ -201,12 +201,15 @@ class TestRestApiProbe:
             "/orders/2/items",
         ]
 
-    def test_secrets_typed_for_the_test_need_no_origins(
+    def test_origins_are_required_as_in_a_run(
         self, api: fixture_server.FixtureAPI
     ) -> None:
         test = _rest_test(api)
         del test.source_credentials["origins"]
-        assert probe_source(test).status == "success"
+        report = probe_source(test)
+        assert report.status == "failed"
+        assert "Re-enter the secrets" in report.message
+        assert api.requests == []
 
     def test_stored_origins_are_still_enforced(
         self, api: fixture_server.FixtureAPI

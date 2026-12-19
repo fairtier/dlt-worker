@@ -77,7 +77,9 @@ def _scrub_set(test: SourceTest) -> dict[str, Any]:
     # A rest_api pipeline's origins are addresses, not secrets (see
     # rest_api_config.scrubbable).
     if test.source_type == "rest_api":
-        return {k: v for k, v in test.source_credentials.items() if k != "origins"}
+        from dlt_worker.rest_api_config import scrubbable
+
+        return scrubbable(test.source_credentials)
     return test.source_credentials
 
 
@@ -253,9 +255,8 @@ def _probe_rest_api(test: SourceTest) -> tuple[str, list[str]]:
     prepared = rest_api_config.prepare(
         test.source_config,
         creds,
-        # Credentials typed for this test carry no origins yet: they were
-        # entered for the very config under test.
-        origins_required="origins" in creds,
+        # As a run: the sender attaches the origins the secrets were entered
+        # for (for secrets typed into this test, the config's own).
     )
     source = rest_api_source(prepared)  # ty: ignore[invalid-argument-type]
     names = list(source.resources)

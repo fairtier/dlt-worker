@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from jsonschema import Draft202012Validator
 
 from dlt_worker import rest_api_config, rest_api_schema
@@ -89,9 +90,11 @@ def test_valid_corpus_is_accepted(path: Path) -> None:
 
 
 @pytest.mark.parametrize("path", VALID, ids=lambda p: p.stem)
-def test_valid_corpus_is_accepted_by_dlt(path: Path) -> None:
-    """What the schema lets through, dlt builds: the schema is no wider
-    than dlt's own validation."""
+def test_valid_corpus_is_accepted_by_dlt(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the schema lets through, dlt builds and extracts: the corpus
+    keeps the schema from being wider than dlt where it reaches."""
     from dlt.sources.rest_api import rest_api_source
 
     case = _case(path)
@@ -108,6 +111,36 @@ def test_valid_corpus_is_accepted_by_dlt(path: Path) -> None:
     )
     source = rest_api_source(prepared)  # ty: ignore[invalid-argument-type]
     assert source.resources
+
+    # And dlt runs it: every resource extracts against a stubbed API that
+    # answers each request with one row (a token request with a token), so a
+    # value that only breaks at extract time (a null method) is caught too.
+    def send(self: Any, request: Any, **kwargs: Any) -> Any:
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url
+        response.request = request
+        response.headers["Content-Type"] = "application/json"
+        body: Any = [{"id": 1, "url": "x", "updated_at": "2024-01-02"}]
+        if "token" in request.url:
+            body = {"access_token": "t" * 12, "expires_in": 3600}
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    for resource in rest_api_source(prepared).resources.values():  # ty: ignore[invalid-argument-type]
+        try:
+            list(resource.add_limit(1))
+        except Exception as exc:  # noqa: BLE001
+            # The stub's one row cannot match every response shape (a total,
+            # a cursor field); dlt saying so is fine. A crash in dlt's own
+            # code on a config value (None.upper(), a None mapping) is not.
+            root: BaseException = exc
+            while root.__cause__ is not None:
+                root = root.__cause__
+            assert not isinstance(
+                root, (TypeError, AttributeError, KeyError, AssertionError)
+            ), f"{resource.name}: {type(root).__name__}: {root}"
 
 
 @pytest.mark.parametrize("path", INVALID, ids=lambda p: p.stem)

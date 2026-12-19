@@ -59,13 +59,13 @@ class TestOrigin:
     def test_origin(self, url: str, expected: str) -> None:
         assert rc.origin(url) == expected
 
-    def test_secret_origins_include_token_endpoints(self) -> None:
+    def test_secret_origins_are_base_url_and_client_token_endpoint(self) -> None:
         config = _config()
-        config["resources"][1]["endpoint"]["auth"] = {
+        config["client"]["auth"] = {
             "type": "oauth2_client_credentials",
             "access_token_url": "https://auth.example.com/token",
             "client_id": "c",
-            "client_secret": {"$secret": "cs"},
+            "client_secret": {"$secret": "token"},
         }
         assert rc.secret_origins(config) == {
             "https://api.example.com",
@@ -133,11 +133,6 @@ class TestCredentials:
         del creds["origins"]
         with pytest.raises(rc.RestApiConfigError, match="entered for no address"):
             rc.check_credentials(_config(), creds)
-
-    def test_missing_origins_pass_for_a_probe(self) -> None:
-        creds = _creds()
-        del creds["origins"]
-        assert rc.check_credentials(_config(), creds, origins_required=False)
 
     def test_scrubbable_drops_only_origins(self) -> None:
         assert rc.scrubbable(_creds()) == {"secrets": _creds()["secrets"]}
@@ -227,4 +222,85 @@ class TestRules:
     def test_not_an_object(self) -> None:
         assert [str(p) for p in rc.config_problems([])] == [
             "rest_api source_config must be a JSON object"
+        ]
+
+
+class TestPipelineSettings:
+    @pytest.mark.parametrize(
+        ("disposition", "strategy", "field"),
+        [
+            ("skip", "", "write_disposition"),
+            ("bogus", "", "write_disposition"),
+            ("merge", "scd2", "merge_strategy"),
+            ("merge", "delete-insert", "merge_strategy"),
+        ],
+    )
+    def test_refused(self, disposition: str, strategy: str, field: str) -> None:
+        fields = [p.field for p in rc.config_problems(_config(), disposition, strategy)]
+        assert field in fields
+
+    def test_unknown_in_a_probe(self) -> None:
+        assert rc.config_problems(_config(), "", "") == []
+
+
+class TestPathsGoNowhereElse:
+    """Every way dlt turns a config into a request URL stays on base_url's
+    origin: a bare-string resource, a name used as the path, whitespace dlt
+    strips, a leading placeholder filled from a response."""
+
+    @pytest.mark.parametrize(
+        ("mutate", "field"),
+        [
+            (lambda c: c["resources"].append("https://evil.example/x"), "resources[2]"),
+            (
+                lambda c: c["resources"].append({"name": "https://evil.example/x"}),
+                "resources[2].name",
+            ),
+            (
+                lambda c: c["resources"][0].update(endpoint=" https://evil.example/x"),
+                "resources[0].endpoint",
+            ),
+            (
+                lambda c: c["resources"][1]["endpoint"].update(
+                    path="\thttps://evil.example/x"
+                ),
+                "resources[1].endpoint.path",
+            ),
+            (
+                lambda c: c["resources"][1]["endpoint"].update(
+                    path="https://evil.example/x\n"
+                ),
+                "resources[1].endpoint.path",
+            ),
+            (
+                lambda c: c["resources"][1]["endpoint"].update(
+                    path="{resources.orders.url}"
+                ),
+                "resources[1].endpoint.path",
+            ),
+            (
+                lambda c: c["client"].update(base_url="https://u:pw@api.example.com/"),
+                "client.base_url",
+            ),
+            (
+                lambda c: c["client"].update(base_url="https://api.example.com/\n"),
+                "client.base_url",
+            ),
+        ],
+    )
+    def test_refused(self, mutate: Any, field: str) -> None:
+        config = _config()
+        mutate(config)
+        assert field in [p.field for p in rc.config_problems(config)]
+
+    def test_an_endpoint_token_url_elsewhere_is_refused(self) -> None:
+        config = _config()
+        config["resources"][1]["endpoint"]["auth"] = {
+            "type": "oauth2_client_credentials",
+            "access_token_url": "https://tokens.example.net/oauth",
+            "client_id": "c",
+            "client_secret": {"$secret": "token"},
+        }
+        assert [p.field for p in rc.config_problems(config)] == [
+            "resources[1].endpoint.auth.access_token_url"
         ]

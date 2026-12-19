@@ -115,7 +115,8 @@ def config_problems(
     old = [k for k in OLD_SHAPE_KEYS if k in source_config]
     if old:
         return [Problem(old[0], _OLD_SHAPE_MESSAGE.format(keys=", ".join(old)))]
-    problems = schema_problems(source_config)
+    problems = pipeline_problems(write_disposition, merge_strategy)
+    problems += schema_problems(source_config)
     if problems:
         return problems
     return rule_problems(source_config, write_disposition, merge_strategy)
@@ -234,6 +235,31 @@ def _not_allowed(path: str, key: str) -> str:
     return "is not a known field here"
 
 
+PIPELINE_DISPOSITIONS = ("append", "replace", "merge")
+PIPELINE_MERGE_STRATEGIES = ("upsert", "insert-only")
+
+
+def pipeline_problems(write_disposition: str, merge_strategy: str) -> list[Problem]:
+    """The pipeline file's own write_disposition and merge_strategy. Empty
+    means unknown (a probe) and is not checked."""
+    problems = []
+    if write_disposition and write_disposition not in PIPELINE_DISPOSITIONS:
+        problems.append(
+            Problem(
+                "write_disposition",
+                "must be one of: " + ", ".join(PIPELINE_DISPOSITIONS),
+            )
+        )
+    if merge_strategy and merge_strategy not in PIPELINE_MERGE_STRATEGIES:
+        problems.append(
+            Problem(
+                "merge_strategy",
+                "must be upsert or insert-only (what Iceberg tables support)",
+            )
+        )
+    return problems
+
+
 def rule_problems(
     source_config: dict[str, Any], write_disposition: str = "", merge_strategy: str = ""
 ) -> list[Problem]:
@@ -243,12 +269,20 @@ def rule_problems(
     client = source_config["client"]
     base_url = client.get("base_url")
     base_origin = None
-    if not isinstance(base_url, str) or not _is_http_url(base_url):
-        problems.append(
-            Problem("client.base_url", "must be an absolute http:// or https:// URL")
-        )
-    else:
+    base_problems = _url_problems(base_url, "client.base_url")
+    problems += base_problems
+    if not base_problems:
         base_origin = origin(base_url)
+
+    token_origins = set()
+    client_auth = client.get("auth")
+    if isinstance(client_auth, dict) and "access_token_url" in client_auth:
+        url = client_auth["access_token_url"]
+        url_problems = _url_problems(url, "client.auth.access_token_url")
+        problems += url_problems
+        if not url_problems:
+            token_origins.add(origin(url))
+    allowed = ({base_origin} if base_origin else set()) | token_origins
 
     defaults = source_config.get("resource_defaults") or {}
     default_pk = defaults.get("primary_key")
@@ -278,7 +312,13 @@ def rule_problems(
                     )
                 )
         if not isinstance(resource, dict):
+            # dlt reads a bare string as name and path both.
+            problems += _path_problems(resource, f"resources[{i}]", base_origin)
             continue
+        # With no path, dlt requests the resource's name.
+        problems += _path_problems(
+            resource.get("name"), f"resources[{i}].name", base_origin
+        )
         endpoint = resource.get("endpoint")
         prefix = f"resources[{i}].endpoint"
         if isinstance(endpoint, str):
@@ -287,7 +327,7 @@ def rule_problems(
             path_field = f"{prefix}.path"
         if isinstance(endpoint, dict):
             problems += _endpoint_problems(
-                endpoint, prefix, path_field, set(names), base_origin
+                endpoint, prefix, path_field, set(names), base_origin, allowed
             )
 
     default_endpoint = defaults.get("endpoint")
@@ -298,8 +338,46 @@ def rule_problems(
             "resource_defaults.endpoint.path",
             set(names),
             base_origin,
+            allowed,
         )
     return problems
+
+
+_USERINFO_MESSAGE = (
+    "must not carry a user or password: put credentials in auth, as"
+    ' {"$secret": "<name>"} references'
+)
+
+
+def _url_problems(url: Any, field: str) -> list[Problem]:
+    if not isinstance(url, str) or not _is_http_url(url) or url != url.strip():
+        return [Problem(field, "must be an absolute http:// or https:// URL")]
+    if "@" in urlsplit(url).netloc:
+        return [Problem(field, _USERINFO_MESSAGE)]
+    return []
+
+
+def _path_problems(path: Any, field: str, base_origin: str | None) -> list[Problem]:
+    """A path dlt will request: an absolute one (dlt asks urlparse for a
+    scheme) must be on the base URL's origin, or the auth goes elsewhere."""
+    if not isinstance(path, str):
+        return []
+    if path != path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in path):
+        return [
+            Problem(field, "must not contain control characters or end in whitespace")
+        ]
+    if not urlsplit(path).scheme or not base_origin:
+        return []
+    if not _is_http_url(path) or origin(path) != base_origin:
+        return [
+            Problem(
+                field,
+                f"an absolute path must be on client.base_url's origin ({base_origin})",
+            )
+        ]
+    if "@" in urlsplit(path).netloc:
+        return [Problem(field, _USERINFO_MESSAGE)]
+    return []
 
 
 def _endpoint_problems(
@@ -308,6 +386,7 @@ def _endpoint_problems(
     path_field: str,
     names: set[str],
     base_origin: str | None,
+    allowed_origins: set[str],
 ) -> list[Problem]:
     problems = []
     for param, value in (endpoint.get("params") or {}).items():
@@ -330,17 +409,21 @@ def _endpoint_problems(
                         f"{{resources.{target}...}} names no resource of this pipeline",
                     )
                 )
-        absolute = path.lower().startswith(("http://", "https://"))
-        if (
-            base_origin
-            and absolute
-            and (not _is_http_url(path) or origin(path) != base_origin)
-        ):
+        problems += _path_problems(path, path_field, base_origin)
+    auth = endpoint.get("auth")
+    if isinstance(auth, dict) and "access_token_url" in auth:
+        field = f"{prefix}.auth.access_token_url"
+        url_problems = _url_problems(auth["access_token_url"], field)
+        problems += url_problems
+        if not url_problems and origin(auth["access_token_url"]) not in allowed_origins:
+            # The secrets' origins are base_url's and client.auth's token
+            # endpoint's; a token endpoint of its own would get secrets that
+            # were never entered for it.
             problems.append(
                 Problem(
-                    path_field,
-                    f"an absolute path must be on client.base_url's origin"
-                    f" ({base_origin})",
+                    field,
+                    "must be on client.base_url's origin or on client.auth's"
+                    " access_token_url origin",
                 )
             )
     return problems
@@ -407,40 +490,24 @@ def secret_names(source_config: Any) -> list[str]:
 
 
 def secret_origins(source_config: dict[str, Any]) -> set[str]:
-    """The origins this config would send a secret to: the base URL's, and
-    every OAuth token endpoint's."""
+    """The origins this config sends its secrets to: base_url's, and
+    client.auth's token endpoint's. An endpoint's own auth may only use these
+    (rule_problems), so the set is the one workspace-api stores."""
     out = {origin(source_config["client"]["base_url"])}
-    for auth in _auths(source_config):
-        url = auth.get("access_token_url")
-        if isinstance(url, str) and _is_http_url(url):
-            out.add(origin(url))
-    return out
-
-
-def _auths(source_config: dict[str, Any]) -> Iterator[dict[str, Any]]:
     auth = source_config["client"].get("auth")
-    if isinstance(auth, dict):
-        yield auth
-    endpoints = [
-        r.get("endpoint") for r in source_config["resources"] if isinstance(r, dict)
-    ]
-    endpoints.append((source_config.get("resource_defaults") or {}).get("endpoint"))
-    for endpoint in endpoints:
-        if isinstance(endpoint, dict) and isinstance(endpoint.get("auth"), dict):
-            yield endpoint["auth"]
+    if isinstance(auth, dict) and isinstance(auth.get("access_token_url"), str):
+        out.add(origin(auth["access_token_url"]))
+    return out
 
 
 def check_credentials(
     source_config: dict[str, Any],
     credentials: Any,
-    *,
-    origins_required: bool = True,
 ) -> dict[str, str]:
     """The secrets a checked config needs, or :class:`RestApiConfigError`.
 
-    ``origins_required=False`` is for a probe whose credentials carry no
-    ``origins`` at all: the secrets were typed for this very test, against
-    the config being tested.
+    A run and a probe alike: if the config references a secret, every origin
+    it would send one to must be among ``origins``.
     """
     credentials = credentials or {}
     if not isinstance(credentials, dict) or set(credentials) - {"secrets", "origins"}:
@@ -476,7 +543,7 @@ def check_credentials(
     if problems:
         raise RestApiConfigError(problems)
 
-    if names and (origins_required or "origins" in credentials):
+    if names:
         entered = credentials.get("origins") or []
         entered = {str(o) for o in entered} if isinstance(entered, list) else set()
         moved = sorted(secret_origins(source_config) - entered)
@@ -554,13 +621,9 @@ def prepare(
     credentials: Any,
     write_disposition: str = "",
     merge_strategy: str = "",
-    *,
-    origins_required: bool = True,
 ) -> dict[str, Any]:
     """Check everything, then return the dict to hand to ``rest_api_source``."""
     check_config(source_config, write_disposition, merge_strategy)
-    secrets = check_credentials(
-        source_config, credentials, origins_required=origins_required
-    )
+    secrets = check_credentials(source_config, credentials)
     resolved = resolve_secrets(source_config, secrets)
     return inject_write_disposition(resolved, write_disposition, merge_strategy)

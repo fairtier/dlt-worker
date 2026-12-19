@@ -36,7 +36,11 @@ def fallback_warning(resource: str) -> str:
 
 
 class FallbackWatch:
-    """Which resources fell back to a single page, matched by request path."""
+    """Which resources fell back to a single page, matched by request path.
+
+    Two resources with the same path template (different params) are both
+    named when either falls back: the request path cannot tell them apart.
+    """
 
     def __init__(self, source_config: dict[str, Any]) -> None:
         base = str(source_config["client"]["base_url"])

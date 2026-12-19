@@ -7,9 +7,14 @@ by hand: this module walks dlt's TypedDicts and ``Literal`` enums from
 
 * only what JSON can say: callables, class instances (``DltResource``,
   ``requests.Session``, paginator and auth objects) and bare-string auth are
-  left out; ``null`` is accepted where dlt types a field ``Optional``, except
-  for the fields the overlay replaces (auth, paginator, headers, params,
-  endpoint, write_disposition, secret fields), which take no null;
+  left out; ``null`` is accepted only in paginator configs, where it differs
+  from an absent key (``total_path: null`` is "no total");
+* URLs, paths and resource names may not carry whitespace or control
+  characters at their ends (dlt strips them, an origin check would not), and
+  a path may not start with a placeholder;
+* fields dlt would otherwise resolve from the worker's own configuration, or
+  crash without, are required (auth credentials, a resource's ``name``, an
+  offset paginator's ``limit``);
 * ``{"$secret": "<name>"}`` references are accepted wherever dlt takes a
   string, except where the value is an address, a name or a path the worker
   must read before any secret is resolved (``client.base_url``,
@@ -119,11 +124,63 @@ _PLAIN_FIELDS = frozenset(
     }
 )
 
-# Optional in dlt, but null breaks the build (dlt joins the path).
-_NO_NULL_FIELDS = frozenset({("Endpoint", "path")})
+# A URL: nothing JSON would read as whitespace or a control character,
+# anywhere. dlt and requests strip leading whitespace, so " https://other.host"
+# would slip past an origin check that reads the raw string.
+URL_PATTERN = "^[^\\x00-\\x20\\x7f]+$"
+# A path or a resource name (dlt's path when there is no endpoint): no control
+# characters, no whitespace at either end, and not starting with a
+# placeholder, whose value comes from an API response and could be a whole
+# URL on another host.
+PATH_PATTERN = "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+
+# Strings where null is accepted, as dlt's Optional: only in paginator
+# configs, where null and an absent key differ (a total_path of null is "there
+# is no total", an absent one is dlt's default "total"). Elsewhere null breaks
+# dlt (a null path, method or json) or means nothing an absent key does not.
+_NULL_DEFS = frozenset(_PAGINATOR_CONFIGS.values())
+
+# Required beyond what dlt's TypedDicts say: a missing field here is not "use
+# a default" but "dlt resolves it from the worker's own config", or a crash.
+_REQUIRED = {
+    "BearerTokenAuthConfig": ("token",),
+    "ApiKeyAuthConfig": ("api_key", "type"),
+    "OAuth2ClientCredentialsConfig": (
+        "access_token_url",
+        "client_id",
+        "client_secret",
+        "type",
+    ),
+    "EndpointResource": ("name",),
+    "OffsetPaginatorConfig": ("limit", "type"),
+}
+# Paginator types that cannot be written as a bare string (they need a field).
+_NO_SHORTHAND_PAGINATORS = ("offset",)
 
 # Fields whose strings must be plain values wherever they appear.
 _PLAIN_FIELD_NAMES = frozenset({"primary_key", "merge_key"})
+
+
+def _without_null(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """``schema`` minus its null branch (dlt's Optional)."""
+    kind = schema.get("type")
+    if kind == "null":
+        return None
+    if isinstance(kind, list) and "null" in kind:
+        rest = [k for k in kind if k != "null"]
+        branches = [
+            b for b in schema.get("allOf", []) if b.get("if") != {"type": "null"}
+        ]
+        if len(rest) == 1:
+            for branch in branches:
+                if branch["if"] == {"type": rest[0]}:
+                    return branch["then"]
+            return {k: v for k, v in schema.items() if k != "allOf"} | {"type": rest[0]}
+        out = dict(schema, type=rest)
+        if branches:
+            out["allOf"] = branches
+        return out
+    return schema
 
 
 def _ref(name: str) -> dict[str, Any]:
@@ -253,15 +310,15 @@ class _Generator:
                 or field in _PLAIN_FIELD_NAMES
             )
             schema = self.convert(hint, plain)
+            if schema is not None and name not in _NULL_DEFS:
+                schema = _without_null(schema)
             if schema is None:
                 continue
-            if (name, field) in _NO_NULL_FIELDS and schema.get("type") == [
-                "null",
-                "string",
-            ]:
-                schema = {"type": "string"}
             properties[field] = schema
-        required = sorted(set(t.__required_keys__) & properties.keys())
+        required = sorted(
+            (set(t.__required_keys__) | set(_REQUIRED.get(name, ())))
+            & properties.keys()
+        )
         definition: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -273,6 +330,13 @@ class _Generator:
         return name
 
     def _override(self, owner: str, field: str) -> dict[str, Any] | None:
+        if (owner, field) in (
+            ("ClientConfig", "base_url"),
+            ("OAuth2ClientCredentialsConfig", "access_token_url"),
+        ):
+            return {"type": "string", "pattern": URL_PATTERN}
+        if (owner, field) in (("Endpoint", "path"), ("EndpointResource", "name")):
+            return {"type": "string", "pattern": PATH_PATTERN}
         if field == "write_disposition":
             return _ref("WriteDisposition")
         if field == "paginator" and owner in ("ClientConfig", "Endpoint"):
@@ -291,7 +355,10 @@ class _Generator:
         ):
             return {
                 "type": ["object", "string"],
-                "allOf": [{"if": {"type": "object"}, "then": _ref("Endpoint")}],
+                "allOf": [
+                    {"if": {"type": "object"}, "then": _ref("Endpoint")},
+                    {"if": {"type": "string"}, "then": {"pattern": PATH_PATTERN}},
+                ],
             }
         if field in _FORCED_SECRET_FIELDS.get(owner, ()):
             return _ref("SecretRef")
@@ -349,6 +416,8 @@ class _Generator:
         defaults["properties"] = {
             k: v for k, v in defaults["properties"].items() if k != "write_disposition"
         }
+        # dlt merges a default endpoint as a dict only.
+        defaults["properties"]["endpoint"] = _ref("Endpoint")
         self.defs["ResourceDefaults"] = defaults
 
         top = get_type_hints(rest_typing.RESTAPIConfig)
@@ -375,7 +444,13 @@ class _Generator:
                     "minItems": 1,
                     "items": {
                         "type": ["object", "string"],
-                        "allOf": [{"if": {"type": "object"}, "then": _ref(resource)}],
+                        "allOf": [
+                            {"if": {"type": "object"}, "then": _ref(resource)},
+                            {
+                                "if": {"type": "string"},
+                                "then": {"pattern": PATH_PATTERN},
+                            },
+                        ],
                     },
                 },
                 "resource_defaults": _ref("ResourceDefaults"),
@@ -432,10 +507,11 @@ class _Generator:
         ]
         # The type alone ("single_page") or an object with a type.
         obj = self._by_type("type", _PAGINATOR_CONFIGS, types)
+        shorthand = [t for t in types if t not in _NO_SHORTHAND_PAGINATORS]
         self.defs["Paginator"] = {
             "type": ["object", "string"],
             "allOf": [
-                {"if": {"type": "string"}, "then": {"enum": types}},
+                {"if": {"type": "string"}, "then": {"enum": shorthand}},
                 {"if": {"type": "object"}, "then": obj},
             ],
         }
@@ -531,7 +607,6 @@ class _Generator:
                         "type": "object",
                         "properties": {
                             "disposition": {"enum": dispositions},
-                            "strategy": {"enum": list(MERGE_STRATEGIES)},
                         },
                         "required": ["disposition"],
                         # upsert, other merge, replace, the rest: one chain.

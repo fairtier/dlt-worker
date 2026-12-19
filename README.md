@@ -150,7 +150,7 @@ credentials may contain, and why, is in its
 In short: `source_config` is dlt's `RESTAPIConfig`
 (`dlt/sources/rest_api/typing.py`) as JSON, so anything dlt documents for
 `client`, `resources` and `resource_defaults` works, except what only Python can
-say (callables, sessions, `processing_steps`; `null` is accepted where dlt types a field `Optional`, except `auth`, `paginator`, `headers`, `params`, `endpoint`, `endpoint.path`, `write_disposition` and secret fields) and what FairTier decides itself
+say (callables, sessions, `processing_steps`; `null` only in paginator configs, where `"total_path": null` means "no total") and what FairTier decides itself
 (`table_format`, `file_format`, `resource_defaults.write_disposition`, merge
 strategies other than `upsert` and `insert-only`). A credential is never written
 into the config: it is a `{"$secret": "<name>"}` reference, and the secret
@@ -177,18 +177,27 @@ What the worker owns:
 - **The shared corpus.** `tests/fixtures/rest_api/{valid,invalid}/*.json`
   (`description`, `write_disposition`, `merge_strategy`, `source_config`, and
   in an invalid case `expect_field`, the field the error must name). Both repos
-  run it; every valid case is also built by dlt's `rest_api_source` here, so
-  the schema is never wider than dlt.
+  run it; every valid case is also built by dlt's `rest_api_source` here and
+  each resource extracted against a stubbed API, so a config value that
+  crashes dlt is caught. That covers what the corpus covers, not every
+  combination dlt might refuse.
 - **Checks before a run or a probe** ([`rest_api_config.py`](./src/dlt_worker/rest_api_config.py)):
   the schema; the rules a schema cannot state (a merging resource has a
   `primary_key`, its own or `resource_defaults`'; resource names are unique;
   `resolve` params and `{resources.X.field}` placeholders name a resource;
-  `client.base_url` is absolute http(s); an absolute `endpoint.path` stays on
-  its origin); every referenced secret has a string value; and the secrets are
-  only sent where they were entered for. workspace-api stores `origins` (the
-  origins of `client.base_url` and any OAuth `access_token_url`) next to the
-  secrets when they are saved; a config whose origins have moved since is
-  refused until the secrets are entered again. A failed check is a failed run
+  `client.base_url` is absolute http(s) with no user or password in it; every
+  path dlt will request (a bare-string resource, a resource's name, an
+  endpoint's path) stays on `base_url`'s origin if it is absolute, and none
+  starts with a placeholder or carries whitespace dlt would strip; an
+  endpoint's own OAuth `access_token_url` is on an origin the secrets were
+  entered for; the pipeline's `write_disposition` is append, replace or merge
+  and its `merge_strategy` upsert or insert-only); every referenced secret has
+  a string value; and the secrets are only sent where they were entered for.
+  workspace-api stores `origins` (the origins of `client.base_url` and of
+  `client.auth.access_token_url`) next to the secrets when they are saved, and
+  attaches them to a probe too (for secrets typed into the test, the config's
+  own); a config whose origins have moved is refused until the secrets are
+  entered again. A failed check is a failed run
   whose message names the field; nothing was built or requested.
 - **Write disposition.** The pipeline's `write_disposition` / `merge_strategy`
   is injected as `resource_defaults.write_disposition`, and `pipeline.run()` gets
@@ -205,7 +214,9 @@ What the worker owns:
 
 Known limit: a paginator that follows next-page URLs from the response
 (`json_link`, `header_link`) can be sent to another host, and dlt's client sends
-its auth along. That cannot be checked before a run.
+its auth along. That cannot be checked before a run. The same holds for a
+`{resources.X.field}` value inside a path, which comes from a response; a path
+may not start with one, so the host is always the configured one.
 
 ## Merging into a table somebody deleted rows from
 
@@ -292,9 +303,8 @@ A `rest_api` probe runs the same checks as a run, builds the source and reads
 **one page per resource** (a child resource reads for the parents on its
 parent's first page), outside any dlt pipeline, and reports the rows read per
 resource. A test has no pipeline disposition, so only a resource's own merge is
-checked for a primary key. Secrets typed for a test carry no `origins` yet; when
-the credentials have none the origin check is skipped, when they have some it
-applies.
+checked for a primary key. The origin check applies as in a run: the probe's
+credentials must carry `origins`.
 
 ## Transformations (dbt)
 

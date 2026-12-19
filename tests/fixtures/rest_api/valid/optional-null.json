@@ -1,5 +1,5 @@
 {
-  "description": "Optional fields set to null, as dlt allows: page_number and offset paginators without a total (stop at the first empty page).",
+  "description": "null where it differs from an absent key: page_number and offset paginators with total_path null (no total; stop at the first empty page).",
   "write_disposition": "append",
   "merge_strategy": "",
   "source_config": {
@@ -29,8 +29,7 @@
             "limit": 100,
             "total_path": null,
             "stop_after_empty_page": true
-          },
-          "data_selector": null
+          }
         }
       }
     ]

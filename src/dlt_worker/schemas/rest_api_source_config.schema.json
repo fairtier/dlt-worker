@@ -24,6 +24,14 @@
             "then": {
               "$ref": "#/$defs/EndpointResource"
             }
+          },
+          {
+            "if": {
+              "type": "string"
+            },
+            "then": {
+              "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+            }
           }
         ]
       }
@@ -69,49 +77,24 @@
           ]
         },
         "name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "api_key": {
           "$ref": "#/$defs/SecretRef"
         },
         "location": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "header",
-                  "cookie",
-                  "query",
-                  "param"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "header",
+            "cookie",
+            "query",
+            "param"
           ]
         }
       },
       "additionalProperties": false,
       "required": [
+        "api_key",
         "type"
       ]
     },
@@ -191,38 +174,29 @@
       "type": "object",
       "properties": {
         "type": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "bearer",
-                  "api_key",
-                  "http_basic",
-                  "oauth2_client_credentials"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
           ]
         },
         "token": {
           "$ref": "#/$defs/SecretRef"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "token"
+      ]
     },
     "ClientConfig": {
       "type": "object",
       "properties": {
         "base_url": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f]+$"
         },
         "headers": {
           "$ref": "#/$defs/Headers"
@@ -240,49 +214,24 @@
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
         },
         "method": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "GET",
-                  "POST"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST"
           ]
         },
         "params": {
           "$ref": "#/$defs/Params"
         },
         "json": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/AnyValue"
-                }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AnyValue"
+          }
         },
         "data": {
           "$ref": "#/$defs/AnyValue"
@@ -291,45 +240,16 @@
           "$ref": "#/$defs/Paginator"
         },
         "data_selector": {
-          "type": [
-            "null",
-            "string"
-          ]
+          "type": "string"
         },
         "response_actions": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/ResponseActionDict"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResponseActionDict"
+          }
         },
         "incremental": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "$ref": "#/$defs/IncrementalConfig"
-              }
-            }
-          ]
+          "$ref": "#/$defs/IncrementalConfig"
         },
         "auth": {
           "$ref": "#/$defs/Auth"
@@ -344,20 +264,7 @@
       "type": "object",
       "properties": {
         "parent_table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "write_disposition": {
           "$ref": "#/$defs/WriteDisposition"
@@ -365,7 +272,6 @@
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -387,7 +293,6 @@
         },
         "schema_contract": {
           "type": [
-            "null",
             "object",
             "string"
           ],
@@ -419,7 +324,6 @@
         "merge_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -437,86 +341,28 @@
           ]
         },
         "references": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/TTableReferenceInline"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TTableReferenceInline"
+          }
         },
         "table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "nested_hints": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/TResourceNestedHints"
-                }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TResourceNestedHints"
+          }
         },
         "max_table_nesting": {
-          "type": [
-            "null",
-            "number"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "number"
-              },
-              "then": {
-                "type": "integer"
-              }
-            }
-          ]
+          "type": "integer"
         },
         "selected": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "parallelized": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "endpoint": {
           "type": [
@@ -531,52 +377,38 @@
               "then": {
                 "$ref": "#/$defs/Endpoint"
               }
-            }
-          ]
-        },
-        "include_from_parent": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
+            },
             {
               "if": {
-                "type": "array"
+                "type": "string"
               },
               "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/StringOrSecret"
-                }
+                "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
               }
             }
           ]
         },
+        "include_from_parent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StringOrSecret"
+          }
+        },
         "name": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
     },
     "EndpointResourceBase": {
       "type": "object",
       "properties": {
         "parent_table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "write_disposition": {
           "$ref": "#/$defs/WriteDisposition"
@@ -584,7 +416,6 @@
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -606,7 +437,6 @@
         },
         "schema_contract": {
           "type": [
-            "null",
             "object",
             "string"
           ],
@@ -638,7 +468,6 @@
         "merge_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -656,86 +485,28 @@
           ]
         },
         "references": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/TTableReferenceInline"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TTableReferenceInline"
+          }
         },
         "table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "nested_hints": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/TResourceNestedHints"
-                }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TResourceNestedHints"
+          }
         },
         "max_table_nesting": {
-          "type": [
-            "null",
-            "number"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "number"
-              },
-              "then": {
-                "type": "integer"
-              }
-            }
-          ]
+          "type": "integer"
         },
         "selected": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "parallelized": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "endpoint": {
           "type": [
@@ -750,27 +521,22 @@
               "then": {
                 "$ref": "#/$defs/Endpoint"
               }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+              }
             }
           ]
         },
         "include_from_parent": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/StringOrSecret"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StringOrSecret"
+          }
         }
       },
       "additionalProperties": false
@@ -883,29 +649,15 @@
           "$ref": "#/$defs/AnyValue"
         },
         "last_value_func": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "min",
-                  "max"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "min",
+            "max"
           ]
         },
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -926,132 +678,45 @@
           "$ref": "#/$defs/AnyValue"
         },
         "row_order": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "asc",
-                  "desc"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
           ]
         },
         "allow_external_schedulers": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "lag": {
-          "type": [
-            "null",
-            "number"
-          ]
+          "type": "number"
         },
         "on_cursor_value_missing": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "raise",
-                  "include",
-                  "exclude"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "raise",
+            "include",
+            "exclude"
           ]
         },
         "range_start": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "open",
-                  "closed"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
           ]
         },
         "range_end": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "open",
-                  "closed"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
           ]
-        },
-        "convert": {
-          "type": "null"
         },
         "start_param": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "end_param": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         }
       },
       "additionalProperties": false
@@ -1072,29 +737,15 @@
           "$ref": "#/$defs/AnyValue"
         },
         "last_value_func": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "min",
-                  "max"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "min",
+            "max"
           ]
         },
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -1115,100 +766,39 @@
           "$ref": "#/$defs/AnyValue"
         },
         "row_order": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "asc",
-                  "desc"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
           ]
         },
         "allow_external_schedulers": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "lag": {
-          "type": [
-            "null",
-            "number"
-          ]
+          "type": "number"
         },
         "on_cursor_value_missing": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "raise",
-                  "include",
-                  "exclude"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "raise",
+            "include",
+            "exclude"
           ]
         },
         "range_start": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "open",
-                  "closed"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
           ]
         },
         "range_end": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "open",
-                  "closed"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
           ]
-        },
-        "convert": {
-          "type": "null"
         }
       },
       "additionalProperties": false,
@@ -1311,7 +901,8 @@
           "$ref": "#/$defs/SecretRef"
         },
         "access_token_url": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f]+$"
         },
         "client_id": {
           "$ref": "#/$defs/StringOrSecret"
@@ -1320,43 +911,20 @@
           "$ref": "#/$defs/SecretRef"
         },
         "access_token_request_data": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/AnyValue"
-                }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AnyValue"
+          }
         },
         "default_token_expiration": {
-          "type": [
-            "null",
-            "number"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "number"
-              },
-              "then": {
-                "type": "integer"
-              }
-            }
-          ]
+          "type": "integer"
         }
       },
       "additionalProperties": false,
       "required": [
+        "access_token_url",
+        "client_id",
+        "client_secret",
         "type"
       ]
     },
@@ -1456,6 +1024,7 @@
       },
       "additionalProperties": false,
       "required": [
+        "limit",
         "type"
       ]
     },
@@ -1577,7 +1146,6 @@
               "auto",
               "single_page",
               "cursor",
-              "offset",
               "page_number"
             ]
           }
@@ -1875,25 +1443,11 @@
       "type": "object",
       "properties": {
         "parent_table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -1915,7 +1469,6 @@
         },
         "schema_contract": {
           "type": [
-            "null",
             "object",
             "string"
           ],
@@ -1947,7 +1500,6 @@
         "merge_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -1965,121 +1517,37 @@
           ]
         },
         "references": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/TTableReferenceInline"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TTableReferenceInline"
+          }
         },
         "table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "nested_hints": {
-          "type": [
-            "null",
-            "object"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/TResourceNestedHints"
-                }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TResourceNestedHints"
+          }
         },
         "max_table_nesting": {
-          "type": [
-            "null",
-            "number"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "number"
-              },
-              "then": {
-                "type": "integer"
-              }
-            }
-          ]
+          "type": "integer"
         },
         "selected": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "parallelized": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "endpoint": {
-          "type": [
-            "object",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "object"
-              },
-              "then": {
-                "$ref": "#/$defs/Endpoint"
-              }
-            }
-          ]
+          "$ref": "#/$defs/Endpoint"
         },
         "include_from_parent": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/StringOrSecret"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StringOrSecret"
+          }
         }
       },
       "additionalProperties": false
@@ -2089,7 +1557,6 @@
       "properties": {
         "status_code": {
           "type": [
-            "null",
             "number",
             "string"
           ],
@@ -2113,20 +1580,7 @@
           ]
         },
         "content": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "action": {
           "type": "string"
@@ -2201,20 +1655,7 @@
       "type": "object",
       "properties": {
         "parent_table_name": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "write_disposition": {
           "$ref": "#/$defs/WriteDisposition"
@@ -2222,7 +1663,6 @@
         "primary_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -2244,7 +1684,6 @@
         },
         "schema_contract": {
           "type": [
-            "null",
             "object",
             "string"
           ],
@@ -2276,7 +1715,6 @@
         "merge_key": {
           "type": [
             "array",
-            "null",
             "string"
           ],
           "allOf": [
@@ -2294,23 +1732,10 @@
           ]
         },
         "references": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "array"
-              },
-              "then": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/TTableReferenceInline"
-                }
-              }
-            }
-          ]
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TTableReferenceInline"
+          }
         }
       },
       "additionalProperties": false
@@ -2319,69 +1744,30 @@
       "type": "object",
       "properties": {
         "tables": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "evolve",
-                  "discard_value",
-                  "freeze",
-                  "discard_row"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
           ]
         },
         "columns": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "evolve",
-                  "discard_value",
-                  "freeze",
-                  "discard_row"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
           ]
         },
         "data_type": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "evolve",
-                  "discard_value",
-                  "freeze",
-                  "discard_row"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
           ]
         }
       },
@@ -2391,45 +1777,19 @@
       "type": "object",
       "properties": {
         "label": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         },
         "cardinality": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "type": "string",
-                "enum": [
-                  "zero_to_one",
-                  "one_to_zero",
-                  "zero_to_many",
-                  "many_to_zero",
-                  "one_to_many",
-                  "many_to_one",
-                  "one_to_one",
-                  "many_to_many"
-                ]
-              }
-            }
+          "type": "string",
+          "enum": [
+            "zero_to_one",
+            "one_to_zero",
+            "zero_to_many",
+            "many_to_zero",
+            "one_to_many",
+            "many_to_one",
+            "one_to_one",
+            "many_to_many"
           ]
         },
         "columns": {
@@ -2448,20 +1808,7 @@
           }
         },
         "table": {
-          "type": [
-            "null",
-            "string"
-          ],
-          "allOf": [
-            {
-              "if": {
-                "type": "string"
-              },
-              "then": {
-                "$ref": "#/$defs/StringOrSecret"
-              }
-            }
-          ]
+          "$ref": "#/$defs/StringOrSecret"
         }
       },
       "additionalProperties": false
@@ -2551,12 +1898,6 @@
                   "append",
                   "replace",
                   "merge"
-                ]
-              },
-              "strategy": {
-                "enum": [
-                  "upsert",
-                  "insert-only"
                 ]
               }
             },
