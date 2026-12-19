@@ -7,7 +7,9 @@ by hand: this module walks dlt's TypedDicts and ``Literal`` enums from
 
 * only what JSON can say: callables, class instances (``DltResource``,
   ``requests.Session``, paginator and auth objects) and bare-string auth are
-  left out, and ``null`` is not accepted anywhere (leave the key out instead);
+  left out; ``null`` is accepted where dlt types a field ``Optional``, except
+  for the fields the overlay replaces (auth, paginator, headers, params,
+  endpoint, write_disposition, secret fields), which take no null;
 * ``{"$secret": "<name>"}`` references are accepted wherever dlt takes a
   string, except where the value is an address, a name or a path the worker
   must read before any secret is resolved (``client.base_url``,
@@ -117,6 +119,9 @@ _PLAIN_FIELDS = frozenset(
     }
 )
 
+# Optional in dlt, but null breaks the build (dlt joins the path).
+_NO_NULL_FIELDS = frozenset({("Endpoint", "path")})
+
 # Fields whose strings must be plain values wherever they appear.
 _PLAIN_FIELD_NAMES = frozenset({"primary_key", "merge_key"})
 
@@ -145,8 +150,10 @@ class _Generator:
         if t is float:
             return {"type": "number"}
         if t is type(None):
-            # Optional[X] is X: an absent key says "not set", null does not.
-            return None
+            # Optional[X] takes null, as dlt does: for some fields null and an
+            # absent key differ (a paginator's total_path: absent is dlt's
+            # default "total", null is "there is no total").
+            return {"type": "null"}
         if t in (datetime.date, datetime.datetime) or (
             isinstance(t, type) and t.__module__.startswith("pendulum")
         ):
@@ -248,6 +255,11 @@ class _Generator:
             schema = self.convert(hint, plain)
             if schema is None:
                 continue
+            if (name, field) in _NO_NULL_FIELDS and schema.get("type") == [
+                "null",
+                "string",
+            ]:
+                schema = {"type": "string"}
             properties[field] = schema
         required = sorted(set(t.__required_keys__) & properties.keys())
         definition: dict[str, Any] = {

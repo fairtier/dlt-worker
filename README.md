@@ -150,7 +150,7 @@ credentials may contain, and why, is in its
 In short: `source_config` is dlt's `RESTAPIConfig`
 (`dlt/sources/rest_api/typing.py`) as JSON, so anything dlt documents for
 `client`, `resources` and `resource_defaults` works, except what only Python can
-say (callables, sessions, `processing_steps`) and what FairTier decides itself
+say (callables, sessions, `processing_steps`; `null` is accepted where dlt types a field `Optional`, except `auth`, `paginator`, `headers`, `params`, `endpoint`, `endpoint.path`, `write_disposition` and secret fields) and what FairTier decides itself
 (`table_format`, `file_format`, `resource_defaults.write_disposition`, merge
 strategies other than `upsert` and `insert-only`). A credential is never written
 into the config: it is a `{"$secret": "<name>"}` reference, and the secret

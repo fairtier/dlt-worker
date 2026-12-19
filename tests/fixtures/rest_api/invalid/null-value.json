@@ -1,5 +1,5 @@
 {
-  "description": "null is not accepted; leave the key out.",
+  "description": "client.paginator takes no null (the overlay replaces dlt's Optional); leave the key out for no paginator.",
   "write_disposition": "append",
   "merge_strategy": "",
   "source_config": {
