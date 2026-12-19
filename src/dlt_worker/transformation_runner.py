@@ -250,6 +250,21 @@ def _catalog_trouble(output: str) -> str:
     )
 
 
+def _check_repo_url(name: str, url: str) -> None:
+    """A connected repo must be an https:// URL, or the hosted repo's own.
+
+    git takes local paths, file://, ssh and its other transports too; a
+    local one would clone the worker's own disk (its pipelines checkout, any
+    repo it can reach) into a run. The hosted repo is exempt because the
+    box sets it: there it is the in-cluster Gitea over plain http.
+    """
+    if url == config.TRANSFORM_REPO_URL:
+        return
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() != "https" or not rest or rest.startswith("/"):
+        raise ValueError(f"Transformation {name!r}: repo_url must be an https:// URL")
+
+
 def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:
     """Resolve the clone URL and git credentials for a transformation.
 
@@ -258,6 +273,7 @@ def _resolve_repo(cfg: TransformationConfig) -> tuple[str, str, str]:
     the TRANSFORM_GIT_* env credentials. Returns (url, username, token).
     """
     if cfg.repo_url:
+        _check_repo_url(cfg.name, cfg.repo_url)
         creds = cfg.git_credentials
         return cfg.repo_url, creds.get("username", ""), creds.get("token", "")
 
@@ -327,7 +343,8 @@ def _clone_repo(url: str, ref: str, username: str, token: str, dest: str) -> str
     env = {**os.environ, **_git_auth_env(username, token)}
     try:
         result = subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", ref, url, dest],
+            # "--" so a url beginning with "-" is never read as an option.
+            ["git", "clone", "--depth", "1", "--branch", ref, "--", url, dest],
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT,

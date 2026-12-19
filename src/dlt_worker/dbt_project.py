@@ -101,8 +101,34 @@ def _run_start_hooks() -> list[str]:
     return hooks
 
 
+def _check_link(project_dir: str, path: str) -> None:
+    """Refuse a file the repo committed as a link out of the clone.
+
+    The worker reads and rewrites these files. Through a link it would
+    read, or overwrite, a file of the worker's own: anything the repo
+    points it at. A link within the clone is fine to read; _write_yaml
+    replaces it with a file of its own.
+    """
+    if not os.path.islink(path):
+        return
+    root = os.path.realpath(project_dir)
+    target = os.path.realpath(path)
+    if not target.startswith(root + os.sep):
+        raise RuntimeError(
+            f"{os.path.relpath(path, project_dir)} is a link to outside the repository"
+        )
+
+
+def _write_yaml(path: str, data: dict[str, Any]) -> None:
+    if os.path.lexists(path):
+        os.unlink(path)  # never write through a link the repo committed
+    with open(path, "w") as f:
+        yaml.safe_dump(data, f, sort_keys=False)
+
+
 def _write_catalogs(project_dir: str) -> None:
     path = os.path.join(project_dir, "catalogs.yml")
+    _check_link(project_dir, path)
     existing: dict[str, Any] = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -113,8 +139,7 @@ def _write_catalogs(project_dir: str) -> None:
         if not (isinstance(c, dict) and c.get("name") == CATALOG_NAME)
     ]
     existing["catalogs"] = [*others, _lake_catalog()]
-    with open(path, "w") as f:
-        yaml.safe_dump(existing, f, sort_keys=False)
+    _write_yaml(path, existing)
 
 
 _MACRO_FILE = "_dlt_worker_create_table_as.sql"
@@ -192,6 +217,7 @@ def _write_create_table_as(project_dir: str, project: dict[str, Any]) -> None:
 def prepare_project(project_dir: str) -> None:
     """Edit the clone in project_dir in place for a v2 build on the box."""
     path = os.path.join(project_dir, "dbt_project.yml")
+    _check_link(project_dir, path)
     if not os.path.exists(path):
         raise RuntimeError("dbt_project.yml not found at the repository root")
     with open(path) as f:
@@ -215,8 +241,7 @@ def prepare_project(project_dir: str) -> None:
         existing = [existing]
     project["on-run-start"] = [*_run_start_hooks(), *existing]
 
-    with open(path, "w") as f:
-        yaml.safe_dump(project, f, sort_keys=False)
+    _write_yaml(path, project)
     _write_catalogs(project_dir)
     _write_create_table_as(project_dir, project)
 

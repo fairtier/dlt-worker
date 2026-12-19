@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any
 
 import pyrage
+import pytest
 
 from dlt_worker import pipeline_files
 from dlt_worker.pipeline_files import load_pipeline_configs
 
 _FULL_YAML = """\
 # Rendered by the FairTier Console — a Console save overwrites this file.
-id: p1
+id: 00000000-0000-4000-8000-000000000001
 name: orders
 source_type: sql_database
 source_config:
@@ -29,7 +30,7 @@ enabled: true
 """
 
 _MINIMAL_YAML = """\
-id: p2
+id: 00000000-0000-4000-8000-000000000002
 name: minimal
 source_type: rest_api
 dataset_name: raw
@@ -53,7 +54,7 @@ def test_parses_full_file(tmp_path: Path) -> None:
     assert result.had_errors is False
     assert len(result.configs) == 1
     cfg = result.configs[0]
-    assert cfg.id == "p1"
+    assert cfg.id == "00000000-0000-4000-8000-000000000001"
     assert cfg.name == "orders"
     assert cfg.source_type == "sql_database"
     assert cfg.source_config == {"tables": ["orders"]}
@@ -84,7 +85,9 @@ def test_defaults_mirror_api_mapping(tmp_path: Path) -> None:
 
 def test_enabled_defaults_true(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
-    (d / "p.yaml").write_text("id: p3\nsource_type: rest_api\ndataset_name: raw\n")
+    (d / "p.yaml").write_text(
+        "id: 00000000-0000-4000-8000-000000000003\nsource_type: rest_api\ndataset_name: raw\n"
+    )
 
     result = load_pipeline_configs(str(tmp_path))
 
@@ -99,7 +102,7 @@ def test_non_yaml_files_ignored(tmp_path: Path) -> None:
     result = load_pipeline_configs(str(tmp_path))
 
     assert result.had_errors is False
-    assert [c.id for c in result.configs] == ["p1"]
+    assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
 
 
 def test_missing_id_skipped_with_errors_flag(tmp_path: Path) -> None:
@@ -110,7 +113,7 @@ def test_missing_id_skipped_with_errors_flag(tmp_path: Path) -> None:
     result = load_pipeline_configs(str(tmp_path))
 
     assert result.had_errors is True
-    assert [c.id for c in result.configs] == ["p1"]
+    assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
 
 
 def test_unparseable_yaml_skipped_others_load(tmp_path: Path) -> None:
@@ -121,7 +124,7 @@ def test_unparseable_yaml_skipped_others_load(tmp_path: Path) -> None:
     result = load_pipeline_configs(str(tmp_path))
 
     assert result.had_errors is True
-    assert [c.id for c in result.configs] == ["p1"]
+    assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
 
 
 def test_non_mapping_yaml_skipped(tmp_path: Path) -> None:
@@ -153,7 +156,7 @@ def test_missing_checkout_is_an_error(tmp_path: Path) -> None:
 def test_name_falls_back_to_file_stem(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
     (d / "fallback.yaml").write_text(
-        "id: p4\nsource_type: rest_api\ndataset_name: raw\n"
+        "id: 00000000-0000-4000-8000-000000000004\nsource_type: rest_api\ndataset_name: raw\n"
     )
 
     result = load_pipeline_configs(str(tmp_path))
@@ -315,11 +318,30 @@ def test_invalid_cron_schedule_is_a_broken_file(tmp_path: Path) -> None:
     had_errors set (suppresses scheduler-state pruning), rest keep loading."""
     d = _checkout(tmp_path)
     (d / "bad.yaml").write_text(
-        "id: p9\nsource_type: rest_api\ndataset_name: raw\nschedule: 'not a cron'\n"
+        "id: 00000000-0000-4000-8000-000000000009\nsource_type: rest_api\ndataset_name: raw\nschedule: 'not a cron'\n"
     )
     (d / "orders.yaml").write_text(_FULL_YAML)
 
     result = load_pipeline_configs(str(tmp_path))
 
     assert result.had_errors is True
-    assert [c.id for c in result.configs] == ["p1"]
+    assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["p1", "../../etc", "a/b", "1234"],
+)
+def test_non_uuid_id_is_a_broken_file(tmp_path: Path, bad_id: str) -> None:
+    """workspace-api writes UUID ids only; anything else is skipped as a
+    broken file before an id carrying a path can reach what it keys."""
+    d = _checkout(tmp_path)
+    (d / "bad.yaml").write_text(
+        f"id: '{bad_id}'\nsource_type: rest_api\ndataset_name: raw\n"
+    )
+    (d / "orders.yaml").write_text(_FULL_YAML)
+
+    result = load_pipeline_configs(str(tmp_path))
+
+    assert result.had_errors is True
+    assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]

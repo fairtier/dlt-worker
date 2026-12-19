@@ -377,6 +377,39 @@ class TestBuildFilesystemSource:
         with pytest.raises(ValueError, match="missing required 'bucket_url'"):
             _build_filesystem_source(cfg)
 
+    @pytest.mark.parametrize(
+        "bucket_url",
+        [
+            "file:///var/run/secrets/kubernetes.io/serviceaccount",
+            "/dlt-state",
+            "relative/dir",
+            "FILE:///etc",
+            "memory://x",
+            "s3://",
+        ],
+    )
+    def test_local_bucket_url_refused(
+        self, mock_fs: MagicMock, bucket_url: str
+    ) -> None:
+        """A file:// URL or a bare path would read the worker's own disk."""
+        cfg = self._fs_config(source_config={"bucket_url": bucket_url})
+
+        with pytest.raises(ValueError, match="bucket_url must be a URL"):
+            _build_filesystem_source(cfg)
+        mock_fs.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bucket_url",
+        ["s3://b/x", "S3A://b", "r2://b", "gs://b", "gcs://b", "az://c", "abfs://c"],
+    )
+    def test_remote_bucket_url_accepted(
+        self, mock_fs: MagicMock, bucket_url: str
+    ) -> None:
+        cfg = self._fs_config(source_config={"bucket_url": bucket_url})
+
+        _build_filesystem_source(cfg)
+        assert mock_fs.call_args.kwargs["bucket_url"] == bucket_url
+
     def test_missing_access_key_id_raises(self, mock_fs: MagicMock) -> None:
         """Missing access_key_id gives a descriptive ValueError."""
         cfg = self._fs_config(

@@ -854,6 +854,21 @@ def _http_batches(pipeline_name: str, fs: Any, urls: list[str]) -> Any:
     return generator
 
 
+# Remote object stores and public HTTP(S) hosts only. fsspec would also take
+# file:// or a bare path and read the worker's own filesystem (its state
+# directory, the mounted service-account token, /proc) into a table.
+_BUCKET_URL_SCHEMES = ("s3", "s3a", "r2", "gs", "gcs", "az", "abfs", "http", "https")
+
+
+def _check_bucket_url(pipeline_name: str, bucket_url: Any) -> None:
+    scheme, sep, rest = str(bucket_url).partition("://")
+    if not sep or not rest or scheme.lower() not in _BUCKET_URL_SCHEMES:
+        raise ValueError(
+            f"Pipeline {pipeline_name!r}: bucket_url must be a URL with one of the "
+            f"schemes {', '.join(_BUCKET_URL_SCHEMES)}; local paths are not read"
+        )
+
+
 def _build_filesystem_source(cfg: PipelineConfig) -> Any:
     from dlt.common.configuration.specs.aws_credentials import AwsCredentials
     from dlt.sources.filesystem import filesystem
@@ -867,6 +882,7 @@ def _build_filesystem_source(cfg: PipelineConfig) -> Any:
         raise ValueError(
             f"Pipeline {cfg.name!r}: source_config missing required 'bucket_url'"
         ) from None
+    _check_bucket_url(cfg.name, bucket_url)
 
     # A public HTTP(S) host needs no credentials and cannot be listed, so it
     # takes a different path entirely — see _http_file_resources.
