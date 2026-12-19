@@ -155,7 +155,11 @@ say (callables, sessions, `processing_steps`; `null` only in paginator configs, 
 strategies other than `upsert` and `insert-only`). A credential is never written
 into the config: it is a `{"$secret": "<name>"}` reference, and the secret
 fields of every auth type and every header or param named like a credential
-(`authorization`, `*key*`, `*token*`, `*secret*`, `*password*`) must be one.
+must be one: `authorization`, `proxy-authorization` and `cookie` (the whole
+name), `*key*`, `*token*`, `*secret*`, `*password*` (anywhere in it), and
+`auth` as a name part of its own (`X-Auth`, `x_auth_token`, `authKey`, not
+`author`, `authority` or `oauth_callback`). Name parts are split on `-`, `_`,
+`.` and where a lowercase letter meets an uppercase one; case is ignored.
 The format before this one (top-level `base_url`, `auth_method`, `pagination`,
 ...) is refused with a message that says what to move where; it is not migrated.
 
@@ -214,7 +218,11 @@ What the worker owns:
   "params": {"resource": "<name>"}}` to the API (`ReportPipelineRun.warnings`)
   and to the workspace database (`pipeline_runs.warnings`); it is also logged
   and put on the span. Codes are stable snake_case; `message` is what the
-  Console shows for a code it does not know. Warnings are scrubbed like error
+  Console shows for a code it does not know. Warnings are bounded as
+  workspace-api stores them (a code that is not snake_case drops the
+  warning; params become strings; at most 100 warnings, 20 params each,
+  messages cut at 2000 characters and param keys and values at 500), the
+  same for the API report and the direct database write. They are scrubbed like error
   messages. An API older than the field still takes the report (Connect's
   JSON codec discards unknown fields); a workspace database older than
   workspace-api migration 000011 gets the run row without them (logged once).

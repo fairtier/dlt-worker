@@ -1,0 +1,45 @@
+{
+  "description": "A plain 'author' param: 'auth' is not a name part of it, so no secret is needed.",
+  "write_disposition": "append",
+  "merge_strategy": "",
+  "source_config": {
+    "client": {
+      "base_url": "https://api.example.com/v1/",
+      "auth": {
+        "type": "api_key",
+        "name": "X-API-Key",
+        "location": "header",
+        "api_key": {
+          "$secret": "api_key"
+        }
+      },
+      "paginator": {
+        "type": "cursor",
+        "cursor_path": "data[-1].id",
+        "cursor_param": "starting_after"
+      }
+    },
+    "resources": [
+      {
+        "name": "orders",
+        "primary_key": "id",
+        "endpoint": {
+          "path": "orders",
+          "data_selector": "data",
+          "params": {
+            "author": "jane",
+            "authority": "x",
+            "oauth_callback": "https://example.com/cb"
+          }
+        }
+      },
+      {
+        "name": "order_items",
+        "write_disposition": "append",
+        "endpoint": {
+          "path": "orders/{resources.orders.id}/items"
+        }
+      }
+    ]
+  }
+}

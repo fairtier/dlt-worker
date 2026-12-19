@@ -9,6 +9,7 @@ plus ``expect_field`` in an invalid case — the field the error must name.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -151,3 +152,51 @@ def test_invalid_corpus_names_the_field(path: Path) -> None:
     )
     assert problems, "accepted"
     assert case["expect_field"] in [p.field for p in problems], problems
+
+
+_SECRET_ONLY_NAMES = [
+    "Authorization",
+    "authorization",
+    "Cookie",
+    "COOKIE",
+    "Proxy-Authorization",
+    "proxy-authorization",
+    "X-Auth",
+    "x_auth_token",
+    "authKey",
+    "AuthToken",
+    "auth",
+    "AUTH",
+    "x.auth",
+    "myAuth",
+    "X-API-Key",
+    "access_token",
+    "client_secret",
+    "password",
+]
+_PLAIN_NAMES = [
+    "author",
+    "Author",
+    "authority",
+    "oauth_callback",
+    "OAuth",
+    "XAuth",
+    "auth2",
+    "authors_page",
+    "Accept",
+    "page",
+    "Set-Cookie-Policy",
+]
+
+
+@pytest.mark.parametrize("name", _SECRET_ONLY_NAMES)
+def test_sensitive_names_need_a_secret(name: str) -> None:
+    """auth as its own name part (split on - _ . and lower-to-Upper case),
+    cookie, proxy-authorization, authorization, and key/token/secret/password
+    anywhere."""
+    assert re.search(rest_api_schema.SENSITIVE_NAME_PATTERN, name), name
+
+
+@pytest.mark.parametrize("name", _PLAIN_NAMES)
+def test_other_names_take_plain_values(name: str) -> None:
+    assert not re.search(rest_api_schema.SENSITIVE_NAME_PATTERN, name), name

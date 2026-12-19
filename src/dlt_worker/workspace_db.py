@@ -35,6 +35,7 @@ from dlt_worker.api_client import (
     TransformationRunReport,
     WorkflowRunReport,
     WorkflowStepRunReport,
+    run_warnings_json,
 )
 
 logger = logging.getLogger(__name__)
@@ -218,12 +219,7 @@ class WorkspaceRecorder:
         )
         # warnings is always written, [] included: a retried Run-now id
         # reuses its row, and must not keep the last attempt's warnings.
-        warnings = Jsonb(
-            [
-                {"code": w.code, "message": w.message, "params": dict(w.params)}
-                for w in report.warnings
-            ]
-        )
+        warnings = Jsonb(run_warnings_json(report.warnings))
         self._execute(
             """
             INSERT INTO pipeline_runs

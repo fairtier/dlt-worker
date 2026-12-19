@@ -58,10 +58,34 @@ SECRET_NAME_PATTERN = "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
 # A header or param with such a name carries a credential, so its value has to
 # be a $secret reference. Case-insensitive by character class: RE2 and ECMA
 # both read this the same, (?i) they do not.
+#
+# Matched (unanchored search):
+# - authorization, proxy-authorization, cookie: the whole name;
+# - key, token, secret, password: anywhere in the name;
+# - auth as a name part of its own: X-Auth, x_auth_token, x.auth, authKey,
+#   AuthToken, myAuth — not author, authority, oauth_callback, OAuth, XAuth.
+#   Name parts are split on "-", "_", "." and where a lowercase letter is
+#   followed by an uppercase one. With no lookaround (RE2), the boundary
+#   characters are matched themselves, which a search allows:
+#     start: ^ or [-_.] before it, or a lowercase letter before an uppercase A
+#     end:   $ or [-_.] after it, or an uppercase letter after a lowercase h
+#   giving the four start/end combinations below.
+_AUTH = "[Uu][Tt]"
+_AUTH_PART = "|".join(
+    [
+        f"(^|[-_.])[Aa]{_AUTH}[Hh]($|[-_.])",
+        f"(^|[-_.])[Aa]{_AUTH}h[A-Z]",
+        f"[a-z]A{_AUTH}[Hh]($|[-_.])",
+        f"[a-z]A{_AUTH}h[A-Z]",
+    ]
+)
 SENSITIVE_NAME_PATTERN = (
     "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"
+    "|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"
+    "|^[Cc][Oo][Oo][Kk][Ii][Ee]$"
     "|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]"
     "|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]"
+    f"|{_AUTH_PART}"
 )
 
 # Fields refused wherever they appear.

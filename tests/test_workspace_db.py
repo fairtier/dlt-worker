@@ -178,6 +178,27 @@ class TestWrites:
             }
         ]
 
+    def test_written_warnings_are_normalized(self) -> None:
+        report = _pipeline_report()
+        report.warnings = [
+            RunWarning(code="bad code", message="dropped"),
+            RunWarning(
+                code="paginator_fallback",
+                message="m" * 2001,
+                params={"rows": 3},  # ty: ignore[invalid-argument-type]
+            ),
+        ]
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_pipeline_run_end("run-1", report)
+        _, params = self._executed()
+        assert params[7].obj == [
+            {
+                "code": "paginator_fallback",
+                "message": "m" * 2000 + "\u2026",
+                "params": {"rows": "3"},
+            }
+        ]
+
     def test_no_warnings_are_written_as_an_empty_list(self) -> None:
         """A retried Run-now id reuses its row: [] clears the last attempt's."""
         with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):

@@ -229,6 +229,32 @@ class TestReportPipelineRun:
         without = client._session.post.call_args.kwargs["json"]
         assert {k: v for k, v in with_warnings.items() if k != "warnings"} == without
 
+    def test_warnings_are_normalized_as_workspace_api_stores_them(self) -> None:
+        """The same bounds as workspace-api's normalizeRunWarnings, so what
+        the worker writes locally is what the API would store."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = MagicMock(status_code=200)
+        report = self._warned_report()
+        report.warnings = [
+            RunWarning(
+                code="paginator_fallback",
+                message="m" * 2001,
+                params={"rows": 3, "resource": "r" * 501},  # ty: ignore[invalid-argument-type]
+            ),
+            RunWarning(code="Not-Snake", message="dropped"),
+            *[RunWarning(code=f"w{i}", message="x") for i in range(120)],
+        ]
+        client.report_pipeline_run(report)
+        sent = client._session.post.call_args.kwargs["json"]["warnings"]
+        assert len(sent) == 100
+        assert sent[0] == {
+            "code": "paginator_fallback",
+            "message": "m" * 2000 + "\u2026",
+            "params": {"resource": "r" * 500 + "\u2026", "rows": "3"},
+        }
+        assert sent[1] == {"code": "w0", "message": "x"}  # no params: none sent
+
     def test_http_error_returns_false_and_unhealthy(self) -> None:
         client = _make_client()
         client._session = MagicMock()
