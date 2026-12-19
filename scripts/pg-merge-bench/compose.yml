@@ -1,0 +1,106 @@
+# A source Postgres, a local catalog and an object store for run.sh. Nothing
+# here is a credential of anything real: the catalog runs without
+# authentication.
+name: pg-merge-bench
+
+services:
+  # The customer's database: what the pipeline reads.
+  source:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: shop
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # The catalog's own database.
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: lakekeeper
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # The community continuation of the MinIO server on its Apache-2.0 lineage.
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minio-root-user
+      MINIO_ROOT_PASSWORD: minio-root-password
+    healthcheck:
+      test: ["CMD", "mcli", "ready", "local"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: docker.io/pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        mcli alias set m http://minio:9000 minio-root-user minio-root-password
+        mcli mb m/warehouse --ignore-existing
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.12.4
+    command: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: local-only-not-a-secret
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.12.4
+    command: serve
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    environment: *lakekeeper-env
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  lakekeeper-init:
+    image: curlimages/curl:8.17.0
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        set -e
+        curl -sf -X POST http://lakekeeper:8181/management/v1/bootstrap \
+          -H 'Content-Type: application/json' -d '{"accept-terms-of-use": true}'
+        curl -sf -X POST http://lakekeeper:8181/management/v1/warehouse \
+          -H 'Content-Type: application/json' -d '{
+            "warehouse-name": "demo",
+            "storage-profile": {"type": "s3", "bucket": "warehouse",
+              "endpoint": "http://minio:9000", "region": "local-01",
+              "path-style-access": true, "flavor": "s3-compat",
+              "sts-enabled": true, "remote-signing-enabled": false},
+            "storage-credential": {"type": "s3", "credential-type": "access-key",
+              "aws-access-key-id": "minio-root-user",
+              "aws-secret-access-key": "minio-root-password"}}'
