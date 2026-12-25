@@ -1085,6 +1085,7 @@ def commit(
             ) from cause
         if landed(table, marker):
             logger.info("Iceberg merge: %s had committed after all", name)
+            writer.paths = []  # the table's now
             return
         if maybe_sent and _snapshot_id(table) == base:
             # Refused, but the table has not moved: an earlier request of
@@ -1110,6 +1111,7 @@ def commit(
                 settle(
                     f"{name} changed while merging (snapshot {base} -> {head})", None
                 )
+                writer.paths = []  # the table's now
                 return
             try:
                 _without_inner_retry(table)
@@ -1131,9 +1133,11 @@ def commit(
                 raise
             try:
                 txn.commit_transaction()
+                writer.paths = []  # the table's now
                 return
             except (CommitFailedException, ValidationException) as exc:
                 settle(f"commit to {name} refused: {exc}", exc)
+                writer.paths = []  # the table's now
                 return
             except unavailable as exc:
                 maybe_sent = True
@@ -1143,6 +1147,7 @@ def commit(
                 maybe_sent = True  # an interrupt from here on keeps the files
                 try:
                     if landed(open_table(), marker):
+                        writer.paths = []  # the table's now
                         return
                 except Exception:  # noqa: BLE001, S110 - cannot tell: keep
                     pass
