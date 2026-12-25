@@ -181,6 +181,7 @@ class TestRunWorkflows:
         main._shutdown = False
         main._recorder = None
         main._creds_cache.clear()
+        main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
         main._unsent_workflow_reports.clear()
@@ -196,6 +197,7 @@ class TestRunWorkflows:
         config.PIPELINES_DIR = ""
         main._shutdown = False
         main._creds_cache.clear()
+        main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
         main._unsent_workflow_reports.clear()
@@ -219,6 +221,20 @@ class TestRunWorkflows:
         return tick
 
     # --- happy path / report sequence ---
+
+    def test_pipeline_step_found_by_the_name_the_api_serves(self) -> None:
+        """An API that serves ref_name is joined by it, not by ref_id: here
+        the file carries no id: at all."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
+        order: list[str] = []
+        self.p_run.side_effect = lambda cfg: order.append(cfg.name) or _p_report(cfg)
+        step = WorkflowStepConfig(0, "pipeline", P1, "Orders", True, ref_name="orders")
+        rec = _Recorder([_wf(trigger_now=True, steps=[step])])
+
+        self._tick(rec, triggers=[PipelineTrigger(id=P1, name="orders")])
+
+        assert order == ["orders"]
+        assert rec.sent[-1].status == "success"
 
     def test_happy_path_runs_steps_in_order_and_reports_each_transition(
         self,
@@ -719,7 +735,7 @@ class TestRunWorkflows:
 
         tick = self._tick(rec, transformations=[chained])
 
-        assert tick.succeeded == {P1}
+        assert tick.succeeded == {"orders"}
         self.t_run.assert_called_once()
         assert self.t_run.call_args[0][0].id == "t9"
 
@@ -730,7 +746,7 @@ class TestRunWorkflows:
         hourly = f"{(now.minute + 30) % 60} * * * *"
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=hourly)
         state = SchedulerState.load(str(self.state_dir))
-        state.record(P1, now - timedelta(hours=2))  # due by its own cron
+        state.record("orders", now - timedelta(hours=2))  # due by its own cron
         state = SchedulerState.load(str(self.state_dir))
 
         # Workflow first (its own cron is evaluated in the pipelines phase,
@@ -738,15 +754,16 @@ class TestRunWorkflows:
         # workflow phase directly against a tick whose phase was skipped).
         rec = _Recorder([_wf(trigger_now=True, steps=[_wf().steps[0]])])
         tick = main._Tick(
-            pipelines={P1: _load(P1)},
-            polled=[PipelineTrigger(id=P1)],
+            pipelines={"orders": _load("orders")},
+            polled=[PipelineTrigger(id=P1, name="orders")],
+            names_by_id={P1: "orders"},
             state=state,
         )
-        main._creds_cache[P1] = {}
+        main._creds_cache["orders"] = {}
         main._run_due_workflows(rec.client, tick, [])
         assert self.p_run.call_count == 1
 
-        recorded = SchedulerState.load(str(self.state_dir)).get(P1)
+        recorded = SchedulerState.load(str(self.state_dir)).get("orders")
         assert recorded is not None and recorded >= now
 
         # Next tick, its own cron is not due any more.
@@ -759,17 +776,18 @@ class TestRunWorkflows:
         as a step waits for its next own slot instead of firing next tick."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule="0 0 * * *")
         state = SchedulerState.load(str(self.state_dir))
-        state.record(P1, datetime.now(UTC) - timedelta(days=2))
+        state.record("orders", datetime.now(UTC) - timedelta(days=2))
         self.p_run.side_effect = lambda cfg: _p_report(cfg, "failed")
         rec = _Recorder([_wf(trigger_now=True, steps=[_wf().steps[0]])])
         tick = main._Tick(
-            pipelines={P1: _load(P1)},
-            polled=[PipelineTrigger(id=P1)],
+            pipelines={"orders": _load("orders")},
+            polled=[PipelineTrigger(id=P1, name="orders")],
+            names_by_id={P1: "orders"},
             state=SchedulerState.load(str(self.state_dir)),
         )
-        main._creds_cache[P1] = {}
+        main._creds_cache["orders"] = {}
         main._run_due_workflows(rec.client, tick, [])
-        assert P1 in main._last_failure_at
+        assert "pipeline/orders" in main._last_failure_at
 
         rec.client.get_workflow_configs.return_value = []
         self._tick(rec, transformations=[])
@@ -785,8 +803,8 @@ class TestRunWorkflows:
         assert rec_metric.call_args[0][3] == "workflow"
 
 
-def _load(pipeline_id: str) -> PipelineConfig:
-    cfg = main._reload_definition(pipeline_id)
+def _load(name: str) -> PipelineConfig:
+    cfg = main._reload_definition(name)
     assert cfg is not None
     return cfg
 
@@ -815,6 +833,7 @@ class TestWorkflowTimes:
         config.PIPELINE_MAX_RETRIES = 0
         main._shutdown = False
         main._creds_cache.clear()
+        main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
         main._unsent_workflow_reports.clear()
@@ -864,6 +883,7 @@ class TestWorkflowTimes:
         main._recorder = None
         config.PIPELINES_DIR = ""
         main._creds_cache.clear()
+        main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
         main._unsent_workflow_reports.clear()
@@ -894,10 +914,10 @@ class TestWorkflowTimes:
         self._tick(rec)
 
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get(P0) == self.TICK
+        assert state.get("a_long") == self.TICK
         # Not 10:20:05, when the step got its turn: that would move a
         # */15 schedule's next slot from 10:15 to 10:30.
-        assert state.get(P1) == self.TICK
+        assert state.get("b_step") == self.TICK
 
     def test_failed_step_backs_off_from_the_tick(self) -> None:
         self.p_status = "failed"
@@ -906,7 +926,7 @@ class TestWorkflowTimes:
         self._tick(rec)
 
         assert rec.sent[-1].status == "failed"
-        assert main._last_failure_at[P1] == self.TICK
+        assert main._last_failure_at["pipeline/b_step"] == self.TICK
 
     def test_step_runs_record_their_own_start(self) -> None:
         rec = _Recorder([self._workflow()])

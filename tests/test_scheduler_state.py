@@ -87,3 +87,35 @@ def test_no_temp_file_left_behind(tmp_path: Path) -> None:
     state.record("p1", _T1)
 
     assert [p.name for p in tmp_path.iterdir()] == ["scheduler.json"]
+
+
+def test_rekey_moves_id_entries_to_names(tmp_path: Path) -> None:
+    """Entries a worker wrote under pipeline ids move to the names, on disk."""
+    (tmp_path / "scheduler.json").write_text(
+        json.dumps({"00000000-0000-4000-8000-000000000001": _T1.isoformat()})
+    )
+    state = SchedulerState.load(str(tmp_path))
+
+    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
+    state.prune({"orders"})
+
+    reloaded = SchedulerState.load(str(tmp_path))
+    assert reloaded.get("orders") == _T1
+    assert "00000000-0000-4000-8000-000000000001" not in reloaded
+
+
+def test_rekey_keeps_the_later_stamp_when_both_exist(tmp_path: Path) -> None:
+    state = SchedulerState.load(str(tmp_path))
+    state.record("00000000-0000-4000-8000-000000000001", _T1)
+    state.record("orders", _T2)
+
+    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
+
+    assert state.get("orders") == _T2
+    assert "00000000-0000-4000-8000-000000000001" not in state
+
+
+def test_rekey_without_id_entries_writes_nothing(tmp_path: Path) -> None:
+    state = SchedulerState.load(str(tmp_path))
+    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
+    assert not (tmp_path / "scheduler.json").exists()

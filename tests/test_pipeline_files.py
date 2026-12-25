@@ -105,7 +105,7 @@ def test_non_yaml_files_ignored(tmp_path: Path) -> None:
     assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
 
 
-def test_missing_id_skipped_with_errors_flag(tmp_path: Path) -> None:
+def test_missing_dataset_skipped_with_errors_flag(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
     (d / "broken.yaml").write_text("name: no-id\nsource_type: rest_api\n")
     (d / "orders.yaml").write_text(_FULL_YAML)
@@ -161,7 +161,8 @@ def test_reads_the_dlt_name(tmp_path: Path) -> None:
         "source_type: rest_api\ndataset_name: raw\n"
     )
     cfg = load_pipeline_configs(str(tmp_path)).configs[0]
-    assert cfg.name == "merge-0.27-check"
+    assert cfg.name == "p"
+    assert cfg.display_name == "merge-0.27-check"
     assert cfg.dlt_name == "pipeline_00000000000040008000000000000003"
 
 
@@ -363,3 +364,29 @@ def test_non_uuid_id_is_a_broken_file(tmp_path: Path, bad_id: str) -> None:
 
     assert result.had_errors is True
     assert [c.id for c in result.configs] == ["00000000-0000-4000-8000-000000000001"]
+
+
+def test_a_file_without_an_id_is_named_by_its_path(tmp_path: Path) -> None:
+    """The shape after workspace-as-code: no id:, no name:, a display_name:."""
+    d = _checkout(tmp_path)
+    (d / "orders.yaml").write_text(
+        "display_name: Orders (EU)\ndlt_name: pipeline_abc\n"
+        "source_type: rest_api\ndataset_name: raw\n"
+    )
+
+    result = load_pipeline_configs(str(tmp_path))
+
+    assert result.had_errors is False
+    [cfg] = result.configs
+    assert (cfg.id, cfg.name, cfg.display_name) == ("", "orders", "Orders (EU)")
+
+
+def test_legacy_name_is_the_display_name(tmp_path: Path) -> None:
+    d = _checkout(tmp_path)
+    (d / "orders.yaml").write_text(_FULL_YAML.replace("name: orders", "name: Orders"))
+
+    [cfg] = load_pipeline_configs(str(tmp_path)).configs
+
+    assert cfg.name == "orders"
+    assert cfg.display_name == "Orders"
+    assert cfg.id == "00000000-0000-4000-8000-000000000001"

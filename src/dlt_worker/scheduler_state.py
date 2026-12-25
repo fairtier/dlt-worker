@@ -2,7 +2,8 @@
 
 In files mode the worker — not the central API — owns ``last_run_at``.
 It lives in ``<state_dir>/scheduler.json`` as a flat
-``{pipeline_id: ISO-8601 UTC}`` object, deliberately inside the
+``{pipeline_name: ISO-8601 UTC}`` object (keyed by pipeline id before
+names were the key; ``rekey`` moves such entries), deliberately inside the
 git-synced dlt state directory so it snapshots, restores, and (when
 needed) gets break-glass-edited together with the rest of the machine
 state.
@@ -73,8 +74,30 @@ class SchedulerState:
         self._entries[pipeline_id] = at
         self._save()
 
+    def rekey(self, names_by_id: dict[str, str]) -> None:
+        """Move entries a worker keyed by pipeline id to the pipeline's name.
+
+        Must run before ``prune``: an entry still under its id is not in the
+        set of names, and pruning it would make the pipeline read as never
+        run and fire at once. ``names_by_id`` comes from the ``id:`` the
+        files still carry, so it needs no API. An entry already under the
+        name wins (it is newer); the id entry is dropped either way.
+        """
+        moved = False
+        for old_id, name in names_by_id.items():
+            if old_id == name or old_id not in self._entries:
+                continue
+            stamp = self._entries.pop(old_id)
+            current = self._entries.get(name)
+            if current is None or stamp > current:
+                self._entries[name] = stamp
+            moved = True
+        if moved:
+            self._save()
+
     def prune(self, keep: set[str]) -> None:
-        """Drop entries whose pipeline no longer has a definition file."""
+        """Drop entries whose pipeline no longer has a definition file
+        (``keep`` is the set of names)."""
         stale = [pid for pid in self._entries if pid not in keep]
         if not stale:
             return

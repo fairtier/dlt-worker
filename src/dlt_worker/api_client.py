@@ -51,7 +51,12 @@ def _rpc_target(url: str) -> tuple[str, str]:
 
 @dataclass
 class PipelineConfig:
+    # The server's UUID: names run rows and reports. "" when the file carries
+    # no ``id:`` and no poll record has told it yet.
     id: str
+    # The pipeline's name: its file stem, the key of everything the worker
+    # keeps per pipeline (scheduler state, backoff, credential cache, the
+    # joins with the poll, trigger chaining and workflow steps).
     name: str
     source_type: str
     source_config: dict[str, Any]
@@ -67,6 +72,9 @@ class PipelineConfig:
     # is created, so a rename keeps all of that; "" when the file has none
     # (see pipeline_runner.dlt_pipeline_name).
     dlt_name: str = ""
+    # What the Console shows: the file's display_name (or legacy name:), ""
+    # when it has none. Only a fallback dlt name for a file without dlt_name.
+    display_name: str = ""
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None
@@ -93,6 +101,10 @@ class PipelineTrigger:
     """
 
     id: str
+    # The pipeline's name (its file stem); "" from a workspace-api that does
+    # not serve it yet, and then the caller maps ``id`` to a name through the
+    # ``id:`` the files still carry.
+    name: str = ""
     source_credentials: dict[str, Any] = field(default_factory=dict)
     trigger_now: bool = False
     pending_run_id: str = ""
@@ -173,6 +185,9 @@ class PipelineRunReport:
     error_message: str = ""
     run_id: str = ""
     warnings: list[RunWarning] = field(default_factory=list)
+    # The pipeline's name, sent beside its id: a workspace-api that knows
+    # names finds the pipeline by it when the id is empty.
+    pipeline_name: str = ""
 
 
 @dataclass
@@ -189,6 +204,9 @@ class TransformationConfig:
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None
+    # The name of the pipeline it runs after; "" from a workspace-api that
+    # serves only the id (the caller then maps the id through the files).
+    trigger_after_pipeline_name: str = ""
     # Not from the API: the Job a run gets with DBT_RUN_MODE=pod, named by the
     # worker's parent process, which deletes it however the run ends.
     dbt_job_name: str = ""
@@ -224,6 +242,9 @@ class WorkflowStepConfig:
     ref_id: str
     name: str = ""
     ref_enabled: bool = True
+    # The target's own name (a pipeline's file stem); "" from a workspace-api
+    # that serves only ref_id.
+    ref_name: str = ""
 
 
 @dataclass
@@ -765,6 +786,9 @@ class APIClient:
             "errorMessage": report.error_message,
             "runId": report.run_id,
         }
+        # An API older than names discards the unknown field and goes by id.
+        if report.pipeline_name:
+            payload["pipelineSlug"] = report.pipeline_name
         warnings = run_warnings_json(report.warnings)
         if warnings:
             payload["warnings"] = warnings
@@ -877,6 +901,7 @@ def _parse_trigger_record(p: dict[str, Any]) -> PipelineTrigger:
     source_credentials = _str(p, "sourceCredentials")
     return PipelineTrigger(
         id=p["id"],
+        name=_str(p, "pipelineSlug"),
         source_credentials=json.loads(source_credentials) if source_credentials else {},
         trigger_now=_bool(p, "triggerNow"),
         pending_run_id=_str(p, "pendingRunId"),
@@ -918,6 +943,7 @@ def _parse_workflow_record(w: dict[str, Any]) -> WorkflowConfig:
             ref_id=_required_str(s, "refId"),
             name=_str(s, "name"),
             ref_enabled=_bool(s, "refEnabled"),
+            ref_name=_str(s, "refSlug"),
         )
         for s in raw_steps
     ]
@@ -951,6 +977,7 @@ def _parse_transformation_record(t: dict[str, Any]) -> TransformationConfig:
         git_credentials=json.loads(git_credentials) if git_credentials else {},
         schedule=_str(t, "schedule") or None,
         trigger_after_pipeline_id=_str(t, "triggerAfterPipelineId"),
+        trigger_after_pipeline_name=_str(t, "triggerAfterPipelineSlug"),
         dbt_selector=_str(t, "dbtSelector"),
         enabled=_bool(t, "enabled"),
         trigger_now=_bool(t, "triggerNow"),

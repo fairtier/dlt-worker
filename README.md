@@ -8,7 +8,7 @@ Worker that runs declarative data pipelines via [dlt](https://dlthub.com/), writ
 
 ## How it works
 
-1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); a file whose `id` is not a UUID (the only kind workspace-api writes) is skipped as broken
+1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); the file stem is the pipeline's name and the key of everything the worker keeps per pipeline (see [Pipeline names](#pipeline-names)); an `id:` that is there but not a UUID (the only kind workspace-api writes) makes the file broken
 2. Evaluates cron schedules (or manual triggers) to decide which pipelines to run; the worker owns `last_run_at` locally (`scheduler.json` in the state dir), so scheduling keeps working when the control plane is unreachable
 3. Runs each due pipeline using [dlt](https://dlthub.com/) with Iceberg table format
 4. Runs due workflows — linear sequences of pipelines and transformations (see [Workflows](#workflows))
@@ -443,10 +443,35 @@ renaming a pipeline keeps its state. A pipeline that existed before keeps the
 display name it ran under as its `dlt_name`.
 
 A file without `dlt_name` (written by hand, or by an older workspace-api) runs
-under its display name, as before, when dlt accepts that as a name, and otherwise
-under `pipeline_<id hex>`. Never change the line of a pipeline that has run: under
+under its display name (`display_name:`, or the older `name:`), as before, when
+dlt accepts that as a name, and otherwise under `pipeline_<id hex>`. Never change the line of a pipeline that has run: under
 another name dlt finds no state, and an incremental pipeline loads everything
 again. A `dlt_name` dlt refuses fails the run and says so.
+
+**The name is the path.** A pipeline's name, the stem of
+`pipelines/<name>.yaml`, is how everything else finds it: `scheduler.json`, the
+failure backoff and the credential cache are keyed by it, the poll and
+`ReportPipelineRun` carry it beside the uid, and a transformation's
+`trigger_after_pipeline` and a workflow's pipeline steps are matched to it.
+`id:` (workspace-api's uid) is optional. When a file has one, it is used to:
+
+- re-key `scheduler.json`, which a worker before names keyed by uid: on every
+  load, before anything is pruned, an entry under a file's `id:` moves to the
+  file's name. This needs no API, so a worker started during an outage reads
+  every pipeline's last run and fires nothing early;
+- join a workspace-api that serves only uids (the poll, a transformation's
+  `trigger_after_pipeline_id`, a workflow step's `ref_id`); one that serves
+  names is joined by name;
+- record the run in the workspace database, whose rows keep a uid.
+
+A file without `id:` runs under the uid the poll serves for its name (and,
+during an outage, the uid the last poll served). Until a poll has named it,
+workspace-api has not imported the file, so it is not run: the run could be
+neither recorded nor reported. A pipeline deleted and created again under the
+same name is a new pipeline: its old `scheduler.json` entry went with the file,
+and it runs under its own `dlt_name`, so no load state of the old one is
+restored into it. If both happen between two ticks the old entry survives,
+and the new pipeline waits for its next cron slot instead of running at once.
 
 ## Switching a pipeline with nested data to merge
 
