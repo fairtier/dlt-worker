@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import traceback
 from contextlib import nullcontext
@@ -123,6 +124,38 @@ def _extracted(pipeline: Any, prior_trace_id: str | None) -> bool:
     return any(step.step == "extract" for step in trace.steps)
 
 
+# dlt's load.workers: how many load jobs (one per destination table and file
+# set) dlt runs at once in its thread pool. dlt's default is 20, and every
+# Iceberg job holds a chunk of Arrow data plus PyIceberg's writer state, so a
+# package of several tables loads them side by side in one 640Mi process.
+# Measured at the dlt chart's limits (640Mi, 1 CPU): a sql_database pipeline
+# of three 1M-row tables was OOM-killed with the default (634 MiB peak, the
+# three loads started in the same second) and loaded with 1 (526 MiB), as did
+# 3 x 3M rows (537 MiB). With 1 dlt runs the jobs one after another on the
+# main thread (pool type "none"). An invariant of the worker, not a chart
+# knob: the memory bound of the streamed load (iceberg_stream) holds per job.
+LOAD_WORKERS = 1
+
+
+def _one_load_job_at_a_time(pipeline_name: str | None) -> None:
+    """Pin dlt's load.workers before a run, over whatever else is configured.
+
+    dlt resolves the key first in the pipeline's own section
+    (``<PIPELINE>__LOAD__WORKERS``) in every provider, then without it
+    (``LOAD__WORKERS``); the environment is the first provider of each pass.
+    Both environment keys are set, so neither a pipeline-named key nor a
+    config file can widen it. Runs in the run child (or the worker itself with
+    PIPELINE_SUBPROCESS=0, where it is the same value every time).
+    """
+    from dlt.common.configuration.providers import EnvironProvider
+
+    value = str(LOAD_WORKERS)
+    os.environ[EnvironProvider.get_key_name("workers", "load")] = value
+    if pipeline_name:
+        key = EnvironProvider.get_key_name("workers", pipeline_name, "load")
+        os.environ[key] = value
+
+
 def _run_once(
     pipeline: Any, source: Any, write_disp: TWriteDispositionConfig | None
 ) -> tuple[int, bool]:
@@ -139,6 +172,8 @@ def _run_once(
 
     prior = pipeline.last_trace
     prior_trace_id = prior.transaction_id if prior else None
+    name = getattr(pipeline, "pipeline_name", None)
+    _one_load_job_at_a_time(name if isinstance(name, str) else None)
     if write_disp is None:
         pipeline.run(source, table_format="iceberg")
     else:

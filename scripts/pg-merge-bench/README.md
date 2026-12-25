@@ -86,9 +86,41 @@ TABLES=orders_a,orders_b,orders_c BENCH=three1 LOAD_WORKERS=1 ./run.sh run appen
 ```
 
 dlt loads the tables of one package side by side, up to its
-`load.workers` (20 by default; `LOAD_WORKERS` sets it). `BENCH_TRACE=1`
+`load.workers` (20 by default; `LOAD_WORKERS` sets it). From 0.26.0 the
+worker pins it to 1 over the environment, so `LOAD_WORKERS` changes nothing
+there, and `BENCH`'s `load_workers` says so. `BENCH_TRACE=1`
 adds an `ANON <time> <MiB>` line every second, the cgroup's anonymous
 memory, to line up with the run's log.
+
+`./run.sh three` is that case as one command: a fresh dataset (`BENCH`,
+default `three`), the three tables, `append`, `pyarrow`. Run it after
+`seed-many` on every change to the load path:
+
+```sh
+./run.sh seed 10000000 && ./run.sh seed-many 1000000
+IMAGE=ghcr.io/fairtier/dlt-worker:0.26.0 ./run.sh three
+```
+
+### Results, 2026-12-25: 0.26.0
+
+dlt-worker 0.26.0 (dlt 1.34.0, PyIceberg 0.12.0, pyarrow 26.0.1), built
+locally from the release branch, against 0.25.1 (dlt 1.33.0) on the same host
+in the same session, 640Mi, 1 CPU, pinned to two. Other builds and test runs
+shared the host (`cpu_wait` up to 34 s); compare CPU seconds, and within a
+pair rather than across.
+
+| Case | Image | `load.workers` | Wall | CPU s | Peak anon | Result |
+|---|---|---|---|---|---|---|
+| 3 × 1M, `three` | 0.25.1 | 20 (dlt's default) | 76.7 s | 69.3 | 624 MiB | OOM-killed |
+| 3 × 1M, `three` | 0.26.0 | 1, pinned | 113.4 s | 76.4 | 518 MiB | loaded, 3M rows |
+| 10M, one table, `run append pyarrow` | 0.25.1 | 20 | 384.0 s | 305.6 | 545 MiB | loaded (host busy) |
+| 10M, one table, `run append pyarrow` | 0.26.0 | 1, pinned | 224.4 s | 173.7 | 517 MiB | loaded |
+
+The single-table rows are the smoke check against the 2026-12-19 numbers in
+the platform repo's `docs/dlt-architecture.md` (10M, `pyarrow`, on 0.24.4: 3.6
+min, 181 CPU s, 556 MiB peak): one table is one load job, so pinning the
+workers changes nothing there, and 0.26.0 matches them. The 0.25.1 row ran
+while the host was busiest (34 s of CPU wait), which is why it is the slowest.
 
 ## Spike: a two-phase merge
 

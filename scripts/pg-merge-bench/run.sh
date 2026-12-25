@@ -5,6 +5,7 @@
 #   run.sh up                         start source, catalog, object store
 #   run.sh seed <rows>                (re)create the source table
 #   run.sh seed-many <rows>           orders_a/b/c, for TABLES (see README)
+#   run.sh three                      the 3-table append of orders_a/b/c, fresh
 #   run.sh run <append|replace|merge> [sqlalchemy|pyarrow]
 #   run.sh update <uniform|recent> <n> change n source rows
 #   run.sh reset                      drop the destination tables and dlt state
@@ -12,7 +13,8 @@
 #
 # BENCH names the dataset and state (default shop). TABLES lists the
 # source tables of the pipeline (default orders). LOAD_WORKERS sets dlt's
-# load.workers (default: dlt's, 20). IMAGE, MEMORY,
+# load.workers (default: dlt's, 20) for images before 0.26.0, which pins it
+# to 1. IMAGE, MEMORY,
 # MEMORY_REQUEST, CPUS, CPUSET and TIMEOUT override the defaults,
 # which are the dlt chart's (workspace-gitops charts/dlt/values.yaml).
 set -euo pipefail
@@ -30,6 +32,7 @@ cd "$(dirname "$0")"
 NET=pg-merge-bench_default
 # Runs with different BENCH names keep their own dataset and dlt state, so
 # they can run side by side against one source.
+BENCH_GIVEN=${BENCH:-}
 BENCH=${BENCH:-shop}
 STATE=pg-merge-bench-state-$BENCH
 compose() { docker compose -f compose.yml "$@"; }
@@ -86,6 +89,14 @@ case ${1:-} in
     done
     psql_src -c "SELECT count(*) FROM orders_a"
     ;;
+  three)
+    # One pipeline loading orders_a, orders_b and orders_c (seed-many) with
+    # the pyarrow backend, into a fresh dataset (default BENCH three): the
+    # case dlt's default of 20 load workers OOM-killed at 640Mi (README).
+    export TABLES=orders_a,orders_b,orders_c BENCH=${BENCH_GIVEN:-three}
+    "$PWD/run.sh" reset
+    "$PWD/run.sh" run append pyarrow
+    ;;
   update)
     psql_src -v pattern="${2:?pattern}" -v n="${3:?n}" <update.sql
     ;;
@@ -102,6 +113,6 @@ case ${1:-} in
     docker volume ls -q | grep '^pg-merge-bench-state-' | xargs -r docker volume rm -f >/dev/null
     ;;
   *)
-    sed -n '2,18p' "$0"; exit 2
+    sed -n '2,19p' "$0"; exit 2
     ;;
 esac

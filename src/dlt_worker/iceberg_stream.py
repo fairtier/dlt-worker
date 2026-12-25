@@ -25,6 +25,18 @@ merge/upsert path (which needs the full table for its join) are delegated
 to the original implementation, the merge behind a check that it won't bring
 deleted rows back (see ``iceberg_merge_guard``).
 
+The table is evolved with a nullable copy of the data's schema. dlt's
+``load_open_table`` evolves the table with PyIceberg's ``union_by_name``,
+which adds a non-null Arrow field as a *required* column, and Iceberg cannot
+add a required column to a table that already has rows: a table first loaded
+without dlt's ``_dlt_load_id``/``_dlt_id`` (the Arrow-native read path) failed
+every later load that brought them (``cannot add required column:
+_dlt_load_id``). Only what the table lacks is relaxed, at any depth: the
+table is opened once without a schema to see what it has, and a column or
+nested field it already has at the same path is passed as the data has it, so
+``union_by_name`` treats it as before (a required one the data also has stays
+required).
+
 Before appending, any *required* table column the incoming data doesn't
 provide is relaxed to optional (metadata-only, always forward-compatible):
 tables created by dlt's row-by-row normalize carry required
@@ -150,6 +162,144 @@ def apply(
     )
 
 
+def _nullable_type(data_type: Any) -> Any:
+    """``data_type`` with every nested field nullable (structs, lists, maps)."""
+    import pyarrow as pa
+
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [
+                data_type.field(i)
+                .with_type(_nullable_type(data_type.field(i).type))
+                .with_nullable(True)
+                for i in range(data_type.num_fields)
+            ]
+        )
+    if pa.types.is_large_list(data_type):
+        return pa.large_list(_nullable_field(data_type.value_field))
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(_nullable_field(data_type.value_field), data_type.list_size)
+    if pa.types.is_list(data_type):
+        return pa.list_(_nullable_field(data_type.value_field))
+    if pa.types.is_map(data_type):
+        # A map's key is non-null by definition; only the item can be relaxed.
+        return pa.map_(
+            data_type.key_field,
+            _nullable_field(data_type.item_field),
+            keys_sorted=data_type.keys_sorted,
+        )
+    return data_type
+
+
+def _nullable_field(field: Any) -> Any:
+    return field.with_type(_nullable_type(field.type)).with_nullable(True)
+
+
+def _evolve_type(data_type: Any, existing: Any) -> Any:
+    """``data_type`` for union_by_name against the table's type ``existing``.
+
+    A field the table has at the same path keeps the data's nullability (a
+    nullable field would make a required column optional); one it lacks, and
+    everything under it, is made nullable. Walks structs, lists and map values.
+    """
+    import pyarrow as pa
+    from pyiceberg.types import ListType, MapType, StructType
+
+    if existing is None:
+        return _nullable_type(data_type)
+    if pa.types.is_struct(data_type) and isinstance(existing, StructType):
+        known = {f.name: f for f in existing.fields}
+        fields = []
+        for i in range(data_type.num_fields):
+            field = data_type.field(i)
+            have = known.get(field.name)
+            if have is None:
+                fields.append(_nullable_field(field))
+            else:
+                fields.append(
+                    field.with_type(_evolve_type(field.type, have.field_type))
+                )
+        return pa.struct(fields)
+    if isinstance(existing, ListType) and (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        value = data_type.value_field
+        value = value.with_type(_evolve_type(value.type, existing.element_type))
+        if pa.types.is_large_list(data_type):
+            return pa.large_list(value)
+        if pa.types.is_fixed_size_list(data_type):
+            return pa.list_(value, data_type.list_size)
+        return pa.list_(value)
+    if pa.types.is_map(data_type) and isinstance(existing, MapType):
+        item = data_type.item_field
+        item = item.with_type(_evolve_type(item.type, existing.value_type))
+        return pa.map_(data_type.key_field, item, keys_sorted=data_type.keys_sorted)
+    return data_type
+
+
+def nullable_schema(schema: Any, existing: Any = None) -> Any:
+    """``schema`` with every field the table lacks, nested ones included,
+    made nullable.
+
+    What the table is evolved with: ``union_by_name`` turns a non-null field
+    into a required column, which Iceberg refuses to add to a table with rows.
+    ``existing`` is the table's schema (None: relax everything). A field the
+    table has at the same path passes with the data's nullability, because
+    union_by_name would make a required column optional if the field it gets
+    for it were nullable.
+    """
+    import pyarrow as pa
+
+    known = {f.name: f for f in existing.fields} if existing is not None else {}
+    fields = []
+    for field in schema:
+        have = known.get(field.name)
+        if have is None:
+            fields.append(_nullable_field(field))
+        else:
+            fields.append(field.with_type(_evolve_type(field.type, have.field_type)))
+    return pa.schema(fields, metadata=schema.metadata)
+
+
+def relax_missing_required(
+    table: Any, data_names: set[str], table_name: str
+) -> list[str]:
+    """Make the required columns of ``table`` that the data lacks optional.
+
+    Required table columns the incoming data doesn't provide can never be
+    satisfied by a write: PyIceberg rejects every one outright, and dlt
+    retries the rejection as if it were transient. It happens for real: a
+    table created by dlt's row-by-row normalize has required _dlt_load_id /
+    _dlt_id columns, but the Arrow-native read path (v0.2.1) doesn't add them,
+    so every later load of that table is rejected. Relaxing the columns to
+    optional is metadata-only and always forward-compatible. Returns the
+    names relaxed.
+    """
+    missing_required = [
+        f.name for f in table.schema().fields if f.required and f.name not in data_names
+    ]
+    if missing_required:
+        telemetry.add_event(
+            "iceberg.columns_relaxed",
+            {
+                telemetry.ATTR_TABLE: table_name,
+                "dlt_worker.iceberg.columns": missing_required,
+            },
+        )
+        logger.warning(
+            "Iceberg streamed load: required column(s) %s of %s are missing from"
+            " the incoming data; making them optional so the load can proceed",
+            ", ".join(missing_required),
+            table_name,
+        )
+        with table.update_schema() as update:
+            for name in missing_required:
+                update.make_column_optional(name)
+    return missing_required
+
+
 def _streamed_run(
     job: Any,
     original_run: Callable[..., None],
@@ -188,6 +338,9 @@ def _streamed_run(
             # Left empty, _dlt_root_id marks nested rows that a later merge
             # can't find. See nested_merge_guard, which looks for them.
             schema = schema.remove(schema.get_field_index(column["name"]))
+    # What the table is evolved with (see nullable_schema), set once the
+    # table's own columns are known; the chunks keep the data's own schema.
+    evolve_schema: Any = None
     n_files = len(getattr(job, "file_paths", None) or [])
     logger.info(
         "Iceberg streamed load: start %s -> %s (%d file(s)) [rss=%dMB]",
@@ -203,16 +356,33 @@ def _streamed_run(
         # new FileIO around them. That re-vending is the whole point of
         # re-opening mid-load; the schema union is a no-op by then.
         return job._job_client.load_open_table(
-            "iceberg", job.load_table_name, schema=schema
+            "iceberg", job.load_table_name, schema=evolve_schema
         )
 
     open_started = time.monotonic()
     try:
+        # First without a schema: which columns the table has decides which
+        # ones the evolve schema relaxes.
         table = open_table()
     except DestinationUndefinedEntity:
         # Upstream's missing-table branch creates the table and re-enters
         # self.run() — i.e. this patched run — without materializing data.
         return original_run(job)
+    evolve_schema = nullable_schema(schema, table.schema())
+    try:
+        table = open_table()
+    except ValueError as exc:
+        # PyIceberg refuses an impossible evolution with a bare ValueError
+        # ("Incompatible change: ..."), which dlt retries as transient: the
+        # same hours-long silent retry as a rejected append. It will not
+        # change on a retry. Other ValueErrors from the catalog round trip (a
+        # malformed response) stay transient.
+        if "Incompatible change" not in str(exc):
+            raise
+        raise DestinationTerminalException(
+            f"Iceberg streamed load: cannot evolve the schema of"
+            f" {job.load_table_name}: {exc}"
+        ) from exc
     opened_at = time.monotonic()
     logger.info(
         "Iceberg streamed load: table opened/evolved in %.1fs [rss=%dMB]",
@@ -245,34 +415,7 @@ def _streamed_run(
         table = open_table()
         opened_at = time.monotonic()
 
-    # Required table columns the incoming data doesn't provide can never be
-    # satisfied by an append — PyIceberg rejects every write outright, and dlt
-    # retries the rejection as if it were transient. It happens for real: a
-    # table created by dlt's row-by-row normalize has required _dlt_load_id /
-    # _dlt_id columns, but the Arrow-native read path (v0.2.1) doesn't add
-    # them, so every later load of that table is rejected. Relaxing the
-    # columns to optional is metadata-only and always forward-compatible.
-    data_names = set(schema.names)
-    missing_required = [
-        f.name for f in table.schema().fields if f.required and f.name not in data_names
-    ]
-    if missing_required:
-        telemetry.add_event(
-            "iceberg.columns_relaxed",
-            {
-                telemetry.ATTR_TABLE: job.load_table_name,
-                "dlt_worker.iceberg.columns": missing_required,
-            },
-        )
-        logger.warning(
-            "Iceberg streamed load: required column(s) %s of %s are missing from"
-            " the incoming data; making them optional so the load can proceed",
-            ", ".join(missing_required),
-            job.load_table_name,
-        )
-        with table.update_schema() as update:
-            for name in missing_required:
-                update.make_column_optional(name)
+    relax_missing_required(table, set(schema.names), job.load_table_name)
 
     if credential_refresh and not commit_every:
         # Without interim commits there is no boundary to swap the table at,
@@ -313,7 +456,10 @@ def _streamed_run(
         )
         started = time.monotonic()
         try:
-            txn.append(ensure_iceberg_compatible_arrow_data(chunk))
+            # With the table: a binary column is cast to the fixed or
+            # variable length the table has (dlt 1.34), which Iceberg can
+            # neither evolve nor write across.
+            txn.append(ensure_iceberg_compatible_arrow_data(chunk, table))
         except ValueError as exc:
             # PyIceberg rejects schema-incompatible data with a bare
             # ValueError, which dlt's load treats as transient — the job is
