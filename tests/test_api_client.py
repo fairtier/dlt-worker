@@ -52,6 +52,28 @@ def _api_response(payload: dict | None = None, status_code: int = 200) -> MagicM
     return resp
 
 
+class TestCredentialDestinationParsing:
+    """The poll's credentialDestination: a dict, absent, or kept raw when it
+    does not parse, so credential_binding refuses it rather than the record
+    being skipped and the check with it."""
+
+    def test_values(self) -> None:
+        from dlt_worker.api_client import _parse_trigger_record
+
+        base = {"id": "p1"}
+        assert _parse_trigger_record(base).credential_destination is None
+        rec = {
+            **base,
+            "credentialDestination": '{"source_type":"filesystem","bucket_url":"s3://b/"}',
+        }
+        assert _parse_trigger_record(rec).credential_destination == {
+            "source_type": "filesystem",
+            "bucket_url": "s3://b/",
+        }
+        bad = {**base, "credentialDestination": "{nope"}
+        assert _parse_trigger_record(bad).credential_destination == "{nope"
+
+
 class TestTryGetPipelineTriggers:
     """try_get_pipeline_triggers carries what the checkout cannot: the manual
     trigger, file_upload credentials and the last-run watermark. It also

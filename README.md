@@ -161,14 +161,16 @@ worker checks again ([`credential_binding.py`](./src/dlt_worker/credential_bindi
 | Source | Bound to | How |
 | --- | --- | --- |
 | `rest_api` | the origins of `base_url` and `access_token_url` | `origins` in the credentials ([The rest_api format](#the-rest_api-format)) |
-| `filesystem` (also a Console file upload) | `bucket_url` | `destination` in the credentials |
-| `duckdb` | `attach`, the extensions, each table's `query` | `destination` in the credentials |
+| `filesystem` (also a Console file upload) | `bucket_url`; `file_glob` stays inside it | `destination` in the credentials and in the poll |
+| `duckdb` | `attach`, the extensions, each table's `query` | `destination` in the credentials and in the poll |
 | `sql_database` | nothing to bind: host, port and database are in `connection_string`, and nothing in `source_config` reaches the connection | |
 | `google_sheets` | nothing to bind: requests go to the Sheets API whatever `spreadsheet_url_or_id` holds | |
 
-workspace-api (0.50.0 and later) adds `destination` to a `filesystem` or `duckdb`
-credential when it serves it, in the poll and in the `.credentials.age` file it
-renders:
+workspace-api (0.50.0 and later) derives the destination from the saved
+definition and serves it twice: as `destination` inside a `filesystem` or
+`duckdb` credential (in the poll and in the `.credentials.age` file it renders),
+and as `credentialDestination` in the poll record, also when it serves no
+credentials:
 
 ```json
 {"access_key_id": "…", "secret_access_key": "…", "endpoint_url": "…",
@@ -180,25 +182,36 @@ renders:
 
 `extensions` lists the configured names in order, each once; `queries` has one
 entry per table, `""` where the table uses the default query. A filesystem
-source's endpoint is in the credentials, so it is bound already. A run whose
-definition differs fails before anything is built, naming what moved
-(`filesystem: the credentials of this pipeline were saved for bucket_url …; its
-bucket_url now is …`); enter the credentials again in the Console to use them
-there. The check is skipped when the run uses no credentials (none stored, or a
-public `http(s)` `bucket_url`). `destination` is an address and queries, not a
-secret, so error messages are not scrubbed of it.
+source's endpoint is in the credentials, so it is bound already; a `file_glob`
+must stay inside `bucket_url` (no leading `/`, no `..`, no URL), since dlt joins
+it onto the bucket and a leading `/` would replace it. A run whose definition
+differs from either destination fails before anything is built, naming what
+moved (`filesystem: the credentials of this pipeline were saved for bucket_url …;
+its bucket_url now is …`); enter the credentials again in the Console to use
+them there. The check is skipped when the run uses no credentials (none stored,
+or a public `http(s)` `bucket_url`). `destination` is an address and queries,
+not a secret, so error messages are not scrubbed of it.
 
-A credential without `destination`:
+The poll's destination is what checks a file with no `destination` of its own:
+one rendered before 0.50.0, one workspace-api cannot read (a pipeline imported
+from the repository), or an older file pushed back from the repository's
+history. With neither destination:
 
-- from the poll is refused: a current workspace-api always binds what it serves.
-- from a `.credentials.age` file runs, with a `credentials_unbound` run warning.
-  Files rendered before 0.50.0 have none until workspace-api renders them again
-  (it does on its next sync, for every file it can read), and neither does a file
-  workspace-api cannot read, such as one of a pipeline imported from the
-  repository. Entering the credentials again in the Console binds them. Until
-  then such a pipeline is open to a push that points it elsewhere, and so is a
-  bound one whose older, unbound file is still in the repository's history and
-  is pushed back: rotate a key whose unbound file was ever committed.
+- credentials from the poll are refused: a current workspace-api binds what it serves;
+- credentials from a `.credentials.age` file run, with a `credentials_unbound`
+  run warning. That happens only while workspace-api is unreachable or older
+  than 0.50.0.
+
+What this changes for existing pipelines:
+
+- A save in the Console that moves a destination and enters new credentials
+  reaches the poll at once and the checkout about a minute later; a run in
+  between is refused, and its retry (which re-reads both) runs.
+- A duckdb query or attach template changed in the repository, which
+  workspace-api already refused to adopt, used to run from the checkout anyway;
+  it is now refused until the credentials are entered again in the Console.
+- Roll out workspace-api 0.50.0 before this worker: an older one serves no
+  destination, and its polled credentials are refused.
 
 Source tests take their definition and credentials from one workspace-api
 request, not from the repository, and are not checked here.

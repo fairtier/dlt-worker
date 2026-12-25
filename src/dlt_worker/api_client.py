@@ -74,6 +74,10 @@ class PipelineConfig:
     # pipeline's .credentials.age file in the checkout (git truth). Such a
     # config never falls back to poll/cached credentials.
     has_file_credentials: bool = False
+    # Where workspace-api's saved definition sends the credentials, as the
+    # poll served it (credential_binding); None when the poll did not say
+    # (unreachable, an older API, or a source type with no binding).
+    served_destination: Any = None
 
 
 @dataclass
@@ -93,6 +97,8 @@ class PipelineTrigger:
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None
+    # See PipelineConfig.served_destination.
+    credential_destination: Any = None
 
 
 @dataclass
@@ -875,7 +881,20 @@ def _parse_trigger_record(p: dict[str, Any]) -> PipelineTrigger:
         trigger_now=_bool(p, "triggerNow"),
         pending_run_id=_str(p, "pendingRunId"),
         last_run_at=_parse_last_run_at(p),
+        credential_destination=_parse_destination(_str(p, "credentialDestination")),
     )
+
+
+def _parse_destination(raw: str) -> Any:
+    """The served destination: a dict, None when there is none, or the raw
+    text when it does not parse, which credential_binding then refuses as
+    malformed instead of dropping the whole record (and with it the check)."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
 
 
 def _parse_workflow_record(w: dict[str, Any]) -> WorkflowConfig:

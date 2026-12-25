@@ -8,10 +8,14 @@ push to the box's ``pipelines`` repo, which the worker reads directly; this
 module is the worker's half of that rule, so a repo edit cannot aim a stored
 key at another bucket or another database either.
 
-workspace-api writes the destination into the credentials it serves, both the
-polled ones and the ``.credentials.age`` file it renders, under the
-``destination`` key (never stored, derived from the saved definition when the
-credentials are served)::
+workspace-api derives the destination from the saved definition (never
+stores it) and serves it twice: inside the credentials, under the
+``destination`` key, both the polled ones and the ``.credentials.age`` file it
+renders; and beside them in the poll record (``credentialDestination``), also
+when it does not serve the credentials themselves. The second is what checks
+a file that carries no binding: one rendered before the binding existed, one
+workspace-api cannot read, or an older one replayed from the repository's
+history::
 
     {"access_key_id": "...", "secret_access_key": "...", "endpoint_url": "...",
      "destination": {"source_type": "filesystem", "bucket_url": "s3://b/p/"}}
@@ -34,13 +38,13 @@ Before a run, :func:`check`:
 
 - does nothing when the run will not use the credentials (none, or a
   filesystem source over a public ``http(s)`` URL);
-- refuses the run when the destination differs from the bound one;
-- for credentials with no binding, refuses a polled credential (a current
-  workspace-api always binds what it serves) and runs a ``.credentials.age``
-  one with a ``credentials_unbound`` warning: files rendered before the
-  binding existed, and files workspace-api cannot read and so cannot
-  re-render (a pipeline imported from the repository), carry none, and
-  refusing them would stop pipelines that ran yesterday.
+- refuses the run when the destination differs from the one in the
+  credentials or the one the poll served;
+- with neither, refuses a polled credential (a current workspace-api always
+  binds what it serves) and runs a ``.credentials.age`` one with a
+  ``credentials_unbound`` warning: that is a file with no binding while
+  workspace-api is unreachable or older than the binding, and refusing it
+  would stop pipelines that ran yesterday.
 
 Nothing here imports dlt.
 """
@@ -128,28 +132,33 @@ def check(
     credentials: Any,
     *,
     from_file: bool,
+    served: Any = None,
 ) -> list[RunWarning]:
     """Raise :class:`CredentialBindingError` when the credentials may not be
-    used with this definition; return the warnings a run with them carries."""
+    used with this definition; return the warnings a run with them carries.
+
+    ``served`` is the destination the poll served for this pipeline, None
+    when it served none."""
     if source_type not in _BOUND_TYPES or not isinstance(credentials, dict):
         return []
     if not _uses_credentials(source_type, source_config, credentials):
         return []
     want = destination(source_type, source_config)
     assert want is not None  # every _BOUND_TYPES entry has one
-    bound = credentials.get(DESTINATION_KEY)
-    if bound is None:
-        if from_file:
-            return [_unbound_warning(source_type)]
-        raise CredentialBindingError(
-            f"{source_type}: the credentials of this pipeline arrived without the"
-            f" {_FIELDS[source_type]} they were saved for, so the worker cannot"
-            " tell whether they still go there. Update workspace-api, or enter"
-            " the credentials again in the Console."
-        )
-    if bound == want:
+    refs = [r for r in (credentials.get(DESTINATION_KEY), served) if r is not None]
+    for ref in refs:
+        if ref != want:
+            raise CredentialBindingError(_moved_message(source_type, ref, want))
+    if refs:
         return []
-    raise CredentialBindingError(_moved_message(source_type, bound, want))
+    if from_file:
+        return [_unbound_warning(source_type)]
+    raise CredentialBindingError(
+        f"{source_type}: the credentials of this pipeline arrived without the"
+        f" {_FIELDS[source_type]} they were saved for, so the worker cannot"
+        " tell whether they still go there. Update workspace-api, or enter"
+        " the credentials again in the Console."
+    )
 
 
 _FIELDS = {
@@ -162,10 +171,10 @@ def _unbound_warning(source_type: str) -> RunWarning:
     return RunWarning(
         code=UNBOUND_WARNING,
         message=(
-            f"The credentials of this pipeline do not record the"
-            f" {_FIELDS[source_type]} they were saved for, so a change to the"
-            " pipeline's file in the repository could send them somewhere"
-            " else. Enter the credentials again in the Console to bind them."
+            f"The worker could not check that the credentials of this pipeline"
+            f" go to the {_FIELDS[source_type]} they were saved for: they record"
+            " none, and workspace-api did not say (unreachable, or older than"
+            " 0.50.0)."
         ),
     )
 

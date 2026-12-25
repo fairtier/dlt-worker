@@ -127,7 +127,7 @@ class TestFilesystem:
     def test_unbound_file_credentials_run_with_a_warning(self) -> None:
         warnings = check("filesystem", {"bucket_url": BUCKET}, S3_KEYS, from_file=True)
         assert [w.code for w in warnings] == [UNBOUND_WARNING]
-        assert "Enter the credentials again" in warnings[0].message
+        assert "workspace-api did not say" in warnings[0].message
 
     def test_unbound_polled_credentials_are_refused(self) -> None:
         with pytest.raises(
@@ -332,3 +332,124 @@ class TestGoogleSheetsCannotBeRepointed:
         _build_google_sheets_source(cfg)
         for call in session.get.call_args_list:
             assert urlsplit(call.args[0]).hostname == "sheets.googleapis.com"
+
+
+class TestServedDestination:
+    """The poll's destination checks a file that records none, or a bound
+    file replayed from the repository's history."""
+
+    def test_unbound_file_matching_the_served_destination_runs_clean(self) -> None:
+        served = FS_BOUND["destination"]
+        cfg = {"bucket_url": BUCKET}
+        assert check("filesystem", cfg, S3_KEYS, from_file=True, served=served) == []
+
+    def test_replayed_unbound_file_with_a_moved_bucket_is_refused(self) -> None:
+        """git checkout <old sha> -- x.credentials.age, then repoint the YAML."""
+        served = FS_BOUND["destination"]
+        with pytest.raises(CredentialBindingError, match="bucket_url now is"):
+            check(
+                "filesystem",
+                {"bucket_url": "s3://someone-elses-bucket/"},
+                S3_KEYS,
+                from_file=True,
+                served=served,
+            )
+
+    def test_unbound_duckdb_file_with_a_moved_query_is_refused(self) -> None:
+        cfg = {**DUCK_CONFIG, "tables": [{"name": "orders", "query": "SELECT 2"}]}
+        with pytest.raises(CredentialBindingError, match="the tables' queries"):
+            check(
+                "duckdb",
+                cfg,
+                DUCK_CREDS,
+                from_file=True,
+                served=DUCK_BOUND["destination"],
+            )
+
+    def test_an_older_bound_file_disagreeing_with_the_poll_is_refused(self) -> None:
+        """A bound file from history, bound to a bucket the pipeline has since
+        left (with new credentials): the poll says where it goes now."""
+        old = {
+            **S3_KEYS,
+            "destination": {"source_type": "filesystem", "bucket_url": "s3://old/"},
+        }
+        with pytest.raises(CredentialBindingError):
+            check(
+                "filesystem",
+                {"bucket_url": "s3://old/"},
+                old,
+                from_file=True,
+                served=FS_BOUND["destination"],
+            )
+
+    def test_malformed_served_destination_is_refused(self) -> None:
+        with pytest.raises(CredentialBindingError, match="does not read"):
+            check(
+                "filesystem",
+                {"bucket_url": BUCKET},
+                FS_BOUND,
+                from_file=True,
+                served="{nope",
+            )
+
+    @patch("dlt_worker.pipeline_runner._build_source")
+    @patch("dlt_worker.pipeline_runner.dlt.pipeline")
+    def test_run_pipeline_uses_the_served_destination(
+        self, mock_pipeline: MagicMock, mock_build: MagicMock
+    ) -> None:
+        cfg = _cfg(
+            source_credentials=dict(S3_KEYS),
+            served_destination=FS_BOUND["destination"],
+        )
+        cfg.source_config["bucket_url"] = "s3://someone-elses-bucket/"
+        report = run_pipeline(cfg)
+        assert report.status == "failed"
+        assert "s3cr3t-access-key" not in report.error_message
+        mock_build.assert_not_called()
+
+
+class TestFileGlobStaysInTheBucket:
+    """dlt joins the glob onto bucket_url with posixpath.join: a leading "/"
+    would re-root the listing on any bucket the keys can read."""
+
+    @pytest.mark.parametrize(
+        "glob",
+        ["/lake/warehouse/**/*.parquet", "../other/*.csv", "a/../../b/*", "s3://x/*"],
+    )
+    @patch("dlt.sources.filesystem.filesystem")
+    def test_tables_glob_outside_is_refused(
+        self, mock_fs: MagicMock, glob: str
+    ) -> None:
+        from dlt_worker.pipeline_runner import _build_filesystem_source
+
+        cfg = _cfg(
+            source_config={
+                "bucket_url": BUCKET,
+                "tables": [{"name": "t", "file_glob": glob}],
+            }
+        )
+        with pytest.raises(ValueError, match="must be relative to bucket_url"):
+            _build_filesystem_source(cfg)
+        mock_fs.assert_not_called()
+
+    @patch("dlt.sources.filesystem.filesystem")
+    def test_top_level_glob_outside_is_refused(self, mock_fs: MagicMock) -> None:
+        from dlt_worker.pipeline_runner import _build_filesystem_source
+
+        cfg = _cfg(source_config={"bucket_url": BUCKET, "file_glob": "/lake/**"})
+        with pytest.raises(ValueError, match="must be relative to bucket_url"):
+            _build_filesystem_source(cfg)
+        mock_fs.assert_not_called()
+
+    @patch("dlt.sources.filesystem.filesystem")
+    def test_relative_globs_pass(self, mock_fs: MagicMock) -> None:
+        from dlt_worker.pipeline_runner import _build_filesystem_source
+
+        cfg = _cfg(
+            source_config={
+                "bucket_url": BUCKET,
+                "tables": [{"name": "t", "file_glob": "2026-*/x..y.csv"}],
+            }
+        )
+        _build_filesystem_source(cfg)
+        assert mock_fs.call_args.kwargs["file_glob"] == "2026-*/x..y.csv"
