@@ -46,7 +46,7 @@ src/dlt_worker/       # Application source
   pipeline_files.py   # Files mode: load pipeline definitions from a git checkout
   scheduler_state.py  # Files mode: worker-owned last_run_at (scheduler.json)
   pipeline_runner.py  # dlt pipeline execution (child process only); pins dlt's load.workers to 1 (README "One table at a time")
-  iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with an all-nullable schema (README "Schema changes between runs")
+  iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with the columns they lack made nullable (README "Schema changes between runs")
   iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back
   nested_merge_guard.py   # Refuses a merge into nested tables that append or replace filled, before dlt reads the source; checks only the resources that merge
   rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")

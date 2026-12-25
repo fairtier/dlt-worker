@@ -417,7 +417,9 @@ def test_credentials_refreshed_at_interim_commits(monkeypatch: Any) -> None:
         job, MagicMock(), chunk_rows=1_000, commit_every=2, credential_refresh=1
     )
 
-    assert len(job.tables) == 3  # initial open + one per interim commit
+    # two to start (one to see the columns, one to evolve) + one per
+    # interim commit
+    assert len(job.tables) == 4
     # and the load is still correct across the swap: nothing lost, nothing
     # appended to a transaction belonging to a superseded table.
     assert sum(t.num_rows for t in job.appended) == 5_000
@@ -432,7 +434,7 @@ def test_credentials_not_refreshed_before_the_interval(monkeypatch: Any) -> None
         job, MagicMock(), chunk_rows=1_000, commit_every=2, credential_refresh=10**9
     )
 
-    assert len(job.tables) == 1
+    assert len(job.tables) == 2  # the two opens at the start
     assert sum(t.num_rows for t in job.appended) == 5_000
 
 
@@ -444,7 +446,7 @@ def test_credential_refresh_disabled(monkeypatch: Any) -> None:
         job, MagicMock(), chunk_rows=1_000, commit_every=2, credential_refresh=0
     )
 
-    assert len(job.tables) == 1
+    assert len(job.tables) == 2  # the two opens at the start
 
 
 def test_credential_refresh_warns_when_no_interim_commits(
@@ -460,7 +462,7 @@ def test_credential_refresh_warns_when_no_interim_commits(
             job, MagicMock(), chunk_rows=1_000, commit_every=0, credential_refresh=1
         )
 
-    assert len(job.tables) == 1
+    assert len(job.tables) == 2  # the two opens at the start
     assert any("credential refresh is inert" in r.message for r in caplog.records)
 
 
@@ -493,12 +495,15 @@ def test_table_is_evolved_with_a_nullable_schema() -> None:
         "append",
         num_rows=0,
         dataset=pyarrow.dataset.dataset(data),
-        table_fields=[(n, False) for n in schema.names],
+        # The table has none of them yet.
+        table_fields=[("other", False)],
     )
 
     iceberg_stream._streamed_run(job, MagicMock(), chunk_rows=1_000, commit_every=0)
 
-    evolved = job._job_client.load_open_table.call_args.kwargs["schema"]
+    first, evolve = job._job_client.load_open_table.call_args_list
+    assert first.kwargs["schema"] is None  # to see the table's columns
+    evolved = evolve.kwargs["schema"]
     assert evolved.names == schema.names
     assert all(f.nullable for f in evolved)
     assert evolved.field("point").type.field("x").nullable
@@ -629,3 +634,90 @@ def test_variable_binary_into_a_fixed_column(catalog: Any) -> None:
 
     rows = catalog.load_table("ds.orders").scan().to_arrow().to_pylist()
     assert rows == [{"id": 1, "digest": b"abcd"}]
+
+
+def test_a_column_the_table_has_keeps_its_nullability(catalog: Any) -> None:
+    # Relaxing every field would make union_by_name turn the table's required
+    # columns optional: a one-way change nobody asked for.
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import LongType, NestedField
+
+    table = catalog.create_table(
+        "ds.orders", schema=Schema(NestedField(1, "id", LongType(), required=True))
+    )
+    table.append(
+        pa.table(
+            {"id": pa.array([1], type=pa.int64())},
+            schema=pa.schema([pa.field("id", pa.int64(), nullable=False)]),
+        )
+    )
+    data = pa.table(
+        {"id": [2], "_dlt_load_id": ["l2"]},
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("_dlt_load_id", pa.string(), nullable=False),
+            ]
+        ),
+    )
+
+    iceberg_stream._streamed_run(
+        _RealJob(catalog, data), MagicMock(), chunk_rows=1_000, commit_every=0
+    )
+
+    schema = catalog.load_table("ds.orders").schema()
+    assert schema.find_field("id").required
+    assert not schema.find_field("_dlt_load_id").required
+
+
+def test_a_new_field_inside_a_struct_the_table_has(catalog: Any) -> None:
+    # The struct column exists, so it keeps its nullability, but the field
+    # new inside it must still arrive nullable.
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import IntegerType, NestedField, StructType
+
+    st = StructType(NestedField(3, "a", IntegerType(), required=True))
+    table = catalog.create_table(
+        "ds.orders", schema=Schema(NestedField(1, "st", st, required=True))
+    )
+    old = pa.struct([pa.field("a", pa.int32(), nullable=False)])
+    table.append(
+        pa.table(
+            {"st": [{"a": 1}]},
+            schema=pa.schema([pa.field("st", old, nullable=False)]),
+        )
+    )
+    new = pa.struct(
+        [
+            pa.field("a", pa.int32(), nullable=False),
+            pa.field("b", pa.int32(), nullable=False),
+        ]
+    )
+    data = pa.table(
+        {"st": [{"a": 2, "b": 3}]},
+        schema=pa.schema([pa.field("st", new, nullable=False)]),
+    )
+
+    iceberg_stream._streamed_run(
+        _RealJob(catalog, data), MagicMock(), chunk_rows=1_000, commit_every=0
+    )
+
+    schema = catalog.load_table("ds.orders").schema()
+    assert schema.find_field("st").required
+    assert schema.find_field("st.a").required
+    assert not schema.find_field("st.b").required
+
+
+def test_a_refused_schema_evolution_is_terminal() -> None:
+    job = _FakeJob("append", num_rows=10)
+    table = job.table
+
+    def open_table(fmt: str, name: str, schema: Any) -> Any:
+        if schema is not None:
+            raise ValueError("Incompatible change: cannot add required column: x")
+        return table
+
+    job._job_client.load_open_table.side_effect = open_table
+
+    with pytest.raises(DestinationTerminalException, match="cannot add required"):
+        iceberg_stream._streamed_run(job, MagicMock(), chunk_rows=1_000, commit_every=0)

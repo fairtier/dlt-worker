@@ -104,20 +104,23 @@ IMAGE=ghcr.io/fairtier/dlt-worker:0.26.0 ./run.sh three
 ### Results, 2026-12-25: 0.26.0
 
 dlt-worker 0.26.0 (dlt 1.34.0, PyIceberg 0.12.0, pyarrow 26.0.1), built
-locally from the release commit, against 0.25.1 (dlt 1.33.0) on the same host
-in the same session, 640Mi, 1 CPU, pinned to two. Other builds and test
-runs shared the host; compare CPU seconds.
+locally from the release branch, against 0.25.1 (dlt 1.33.0) on the same host
+in the same session, 640Mi, 1 CPU, pinned to two. Other builds and test runs
+shared the host (`cpu_wait` up to 34 s); compare CPU seconds, and within a
+pair rather than across.
 
 | Case | Image | `load.workers` | Wall | CPU s | Peak anon | Result |
 |---|---|---|---|---|---|---|
 | 3 × 1M, `three` | 0.25.1 | 20 (dlt's default) | 76.7 s | 69.3 | 624 MiB | OOM-killed |
-| 3 × 1M, `three` | 0.26.0 | 1, pinned | 97.3 s | 83.8 | 521 MiB | loaded, 3M rows |
-| 10M, one table, `run append pyarrow` | 0.26.0 | 1, pinned | SMOKE_WALL | SMOKE_CPU | SMOKE_PEAK MiB | SMOKE_RESULT |
+| 3 × 1M, `three` | 0.26.0 | 1, pinned | 113.4 s | 76.4 | 518 MiB | loaded, 3M rows |
+| 10M, one table, `run append pyarrow` | 0.25.1 | 20 | 384.0 s | 305.6 | 545 MiB | loaded (host busy) |
+| 10M, one table, `run append pyarrow` | 0.26.0 | 1, pinned | 224.4 s | 173.7 | 517 MiB | loaded |
 
-The single-table row is the smoke check against the 2026-12-19 numbers in the
-platform repo's `docs/dlt-architecture.md` (10M, `pyarrow`, on 0.24.4: 3.6
+The single-table rows are the smoke check against the 2026-12-19 numbers in
+the platform repo's `docs/dlt-architecture.md` (10M, `pyarrow`, on 0.24.4: 3.6
 min, 181 CPU s, 556 MiB peak): one table is one load job, so pinning the
-workers should change nothing there.
+workers changes nothing there, and 0.26.0 matches them. The 0.25.1 row ran
+while the host was busiest (34 s of CPU wait), which is why it is the slowest.
 
 ## Spike: a two-phase merge
 

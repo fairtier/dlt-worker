@@ -91,8 +91,12 @@ def lake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lake:
         "ICEBERG_CATALOG__ICEBERG_CATALOG_CONFIG", json.dumps(lake.catalog_config)
     )
     monkeypatch.setattr(config, "DLT_STATE_DIR", str(tmp_path / "state"))
-    # The worker sets it for every run; keep it from leaking past this test.
-    monkeypatch.delenv("LOAD__WORKERS", raising=False)
+    # The worker sets these for every run. setenv first, so monkeypatch
+    # records an undo even when they were not set, and they do not leak past
+    # this test.
+    for key in ("LOAD__WORKERS", "P__LOAD__WORKERS"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     return lake
 
 
@@ -178,6 +182,8 @@ def test_a_run_loads_one_table_at_a_time(
     from dlt.load import Load
 
     monkeypatch.setenv("LOAD__WORKERS", "20")
+    # dlt looks in the pipeline's own section first.
+    monkeypatch.setenv("P__LOAD__WORKERS", "20")
     seen: list[tuple[int, str]] = []
     init = Load.__init__
 

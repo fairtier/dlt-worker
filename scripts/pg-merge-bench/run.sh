@@ -113,6 +113,6 @@ case ${1:-} in
     docker volume ls -q | grep '^pg-merge-bench-state-' | xargs -r docker volume rm -f >/dev/null
     ;;
   *)
-    sed -n '2,20p' "$0"; exit 2
+    sed -n '2,19p' "$0"; exit 2
     ;;
 esac

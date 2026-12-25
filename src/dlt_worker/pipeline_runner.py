@@ -137,14 +137,23 @@ def _extracted(pipeline: Any, prior_trace_id: str | None) -> bool:
 LOAD_WORKERS = 1
 
 
-def _one_load_job_at_a_time() -> None:
-    """Pin dlt's load.workers before a run, over whatever the environment says.
+def _one_load_job_at_a_time(pipeline_name: str | None) -> None:
+    """Pin dlt's load.workers before a run, over whatever else is configured.
 
-    Set in the environment, the highest-ranked of dlt's config providers, so a
-    stray LOAD__WORKERS cannot widen it. Runs in the run child (or the worker
-    itself with PIPELINE_SUBPROCESS=0, where it is the same value every time).
+    dlt resolves the key first in the pipeline's own section
+    (``<PIPELINE>__LOAD__WORKERS``) in every provider, then without it
+    (``LOAD__WORKERS``); the environment is the first provider of each pass.
+    Both environment keys are set, so neither a pipeline-named key nor a
+    config file can widen it. Runs in the run child (or the worker itself with
+    PIPELINE_SUBPROCESS=0, where it is the same value every time).
     """
-    os.environ["LOAD__WORKERS"] = str(LOAD_WORKERS)
+    from dlt.common.configuration.providers import EnvironProvider
+
+    value = str(LOAD_WORKERS)
+    os.environ[EnvironProvider.get_key_name("workers", "load")] = value
+    if pipeline_name:
+        key = EnvironProvider.get_key_name("workers", pipeline_name, "load")
+        os.environ[key] = value
 
 
 def _run_once(
@@ -163,7 +172,8 @@ def _run_once(
 
     prior = pipeline.last_trace
     prior_trace_id = prior.transaction_id if prior else None
-    _one_load_job_at_a_time()
+    name = getattr(pipeline, "pipeline_name", None)
+    _one_load_job_at_a_time(name if isinstance(name, str) else None)
     if write_disp is None:
         pipeline.run(source, table_format="iceberg")
     else:
