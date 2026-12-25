@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main
+from dlt_worker import config, main, report_outbox
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -30,6 +30,7 @@ from dlt_worker.api_client import (
     WorkflowRunReport,
     WorkflowStepConfig,
 )
+from dlt_worker.report_outbox import Entry
 from dlt_worker.scheduler_state import SchedulerState
 from tests.test_main import (
     P0,
@@ -146,6 +147,24 @@ class TestWorkflowDue:
 # --- execution ---
 
 
+def _wf_report() -> WorkflowRunReport:
+    return WorkflowRunReport(
+        run_id="r",
+        workflow_id="w1",
+        status="success",
+        trigger="schedule",
+        started_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+def _keep(report: WorkflowRunReport, attempts: int) -> None:
+    main._outbox.put(
+        Entry(
+            report_outbox.WORKFLOW, report, local=False, central=True, attempts=attempts
+        )
+    )
+
+
 class _Recorder:
     """A client whose workflow reports are snapshotted as sent — the worker
     mutates one report object across transitions."""
@@ -185,7 +204,6 @@ class TestRunWorkflows:
         main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
-        main._unsent_workflow_reports.clear()
 
         self.p_run = patch("dlt_worker.main.run_pipeline_isolated").start()
         self.p_run.side_effect = lambda cfg: _p_report(cfg)
@@ -201,7 +219,6 @@ class TestRunWorkflows:
         main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
-        main._unsent_workflow_reports.clear()
 
     def _tick(
         self,
@@ -567,7 +584,7 @@ class TestRunWorkflows:
         self.t_run.assert_called_once()
         assert rec.sent[-1].status == "success"
         # The final outcome waits for the next tick instead of being lost.
-        assert "w1" in main._unsent_workflow_reports
+        assert main._outbox.workflow_entry("w1") is not None
 
     def test_undelivered_outcome_is_flushed_and_holds_the_workflow(self) -> None:
         """Until the final report lands the server may still show the run
@@ -591,26 +608,30 @@ class TestRunWorkflows:
         rec.client.get_workflow_configs.return_value = [_wf(schedule=None)]
         self._tick(rec)
         assert [r.run_id for r in rec.sent] == ["pend-1"]
-        assert main._unsent_workflow_reports == {}
+        assert len(main._outbox) == 0
 
-    def test_undeliverable_outcome_is_dropped_eventually(self) -> None:
-        report = WorkflowRunReport(
-            run_id="r",
-            workflow_id="w1",
-            status="success",
-            trigger="schedule",
-            started_at="2026-01-01T00:00:00+00:00",
-        )
-        main._unsent_workflow_reports["w1"] = (
-            report,
-            main._WORKFLOW_REPORT_MAX_ATTEMPTS - 1,
-        )
+    def test_undeliverable_outcome_stops_holding_the_workflow_back(self) -> None:
+        """A report the API keeps failing must not stop its workflow for
+        good: after _WORKFLOW_REPORT_MAX_ATTEMPTS the workflow runs again,
+        and the report is still sent until it lands."""
+        report = _wf_report()
+        _keep(report, attempts=main._WORKFLOW_REPORT_MAX_ATTEMPTS - 2)
         client = MagicMock()
-        client.report_workflow_run.return_value = False
+        client.report_workflow_run.return_value = ReportResult.TRANSIENT
+        wf = _wf()
 
-        main._flush_workflow_reports(client)
+        main._flush_outbox(client)
+        assert main._held_back(wf)
 
-        assert main._unsent_workflow_reports == {}
+        main._flush_outbox(client)
+        assert not main._held_back(wf)
+        entry = main._outbox.workflow_entry("w1")
+        assert entry is not None
+        assert entry.attempts == main._WORKFLOW_REPORT_MAX_ATTEMPTS
+
+        client.report_workflow_run.return_value = ReportResult.DELIVERED
+        main._flush_outbox(client)
+        assert len(main._outbox) == 0
 
     def test_rejected_final_report_is_not_retained(self, caplog: Any) -> None:
         """InvalidArgument / NotFound: the same report fails the same way, so
@@ -624,7 +645,7 @@ class TestRunWorkflows:
             self._tick(rec)
 
         assert rec.sent[-1].status == "success"
-        assert main._unsent_workflow_reports == {}
+        assert len(main._outbox) == 0
         assert any(
             "pend-1" in r.getMessage() and "not retrying" in r.getMessage()
             for r in caplog.records
@@ -639,37 +660,27 @@ class TestRunWorkflows:
         assert self.p_run.call_count == 2
 
     def test_rejected_flush_is_dropped_on_first_refusal(self) -> None:
-        report = WorkflowRunReport(
-            run_id="r",
-            workflow_id="w1",
-            status="success",
-            trigger="schedule",
-            started_at="2026-01-01T00:00:00+00:00",
-        )
-        main._unsent_workflow_reports["w1"] = (report, 1)
+        _keep(_wf_report(), attempts=1)
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.REJECTED
 
-        main._flush_workflow_reports(client)
+        main._flush_outbox(client)
 
-        assert main._unsent_workflow_reports == {}
+        assert len(main._outbox) == 0
         client.report_workflow_run.assert_called_once()
 
     def test_transient_flush_failure_is_kept(self) -> None:
-        report = WorkflowRunReport(
-            run_id="r",
-            workflow_id="w1",
-            status="success",
-            trigger="schedule",
-            started_at="2026-01-01T00:00:00+00:00",
-        )
-        main._unsent_workflow_reports["w1"] = (report, 1)
+        report = _wf_report()
+        _keep(report, attempts=1)
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.TRANSIENT
 
-        main._flush_workflow_reports(client)
+        main._flush_outbox(client)
 
-        assert main._unsent_workflow_reports == {"w1": (report, 2)}
+        entry = main._outbox.workflow_entry("w1")
+        assert entry is not None
+        assert entry.report == report
+        assert entry.attempts == 2
 
     # --- dedupe with standalone runs ---
 
@@ -936,7 +947,6 @@ class TestWorkflowTimes:
         main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
-        main._unsent_workflow_reports.clear()
         self.recorder = MagicMock()
         main._recorder = self.recorder
         self.clock = _Clock(self.TICK)
@@ -986,7 +996,6 @@ class TestWorkflowTimes:
         main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
-        main._unsent_workflow_reports.clear()
 
     def _tick(self, rec: _Recorder) -> None:
         rec.client.try_get_pipeline_triggers.return_value = [
@@ -1075,9 +1084,7 @@ class TestFinalizeOrphanedWorkflowRuns:
 
     @pytest.fixture(autouse=True)
     def _clean(self) -> Iterator[None]:
-        main._unsent_workflow_reports.clear()
         yield
-        main._unsent_workflow_reports.clear()
         main._recorder = None
 
     @staticmethod
@@ -1107,11 +1114,11 @@ class TestFinalizeOrphanedWorkflowRuns:
             ("r1", "failed"),
             ("r2", "failed"),
         ]
-        assert main._unsent_workflow_reports == {}
+        assert len(main._outbox) == 0
 
     def test_an_unreachable_api_retries_the_report_next_ticks(self) -> None:
         """Not a direct SQL write: that would fail the run without the
-        notification. The report waits in the unsent queue (which also holds
+        notification. The report waits in the outbox (which also holds
         the workflow back) and, should it never land, the API's own stuck-run
         sweep fails the run and notifies."""
         main._recorder = MagicMock()
@@ -1122,7 +1129,9 @@ class TestFinalizeOrphanedWorkflowRuns:
 
         main._finalize_orphaned_workflow_runs(client)
 
-        assert main._unsent_workflow_reports == {"w1": (orphan, 1)}
+        entry = main._outbox.workflow_entry("w1")
+        assert entry is not None
+        assert (entry.report, entry.attempts) == (orphan, 1)
 
     def test_a_rejected_orphan_is_dropped(self) -> None:
         main._recorder = MagicMock()
@@ -1132,7 +1141,7 @@ class TestFinalizeOrphanedWorkflowRuns:
 
         main._finalize_orphaned_workflow_runs(client)
 
-        assert main._unsent_workflow_reports == {}
+        assert len(main._outbox) == 0
 
     def test_no_recorder_no_orphan_check(self) -> None:
         main._recorder = None

@@ -69,6 +69,7 @@ src/dlt_worker/       # Application source
   dbt_macros/         # dbt-oss's duckdb__create_table_as + Iceberg write.parquet.row-group-size, written into the clone (DuckDB 2.0 buffers 128 MB row groups otherwise). Follows DBT_VERSION in the Dockerfile
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in
+  report_outbox.py    # Final run reports not delivered yet, on the worker's volume ($DLT_STATE_DIR/..run-reports), sent again at startup and every tick (README "Undelivered final reports")
   workspace_db.py     # Local-first run recording into the workspace Postgres database; a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
