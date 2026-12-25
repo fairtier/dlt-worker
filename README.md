@@ -86,7 +86,8 @@ All configuration is via environment variables.
 | `PG*` (libpq)               | _(empty)_    | libpq's own variables (`PGPASSWORD`, `PGUSER`, `PGSSLMODE`, …) fill only the parameters `WORKSPACE_DB_URL` leaves out. At startup the worker takes every `PG*` variable out of its environment (as libpq and child processes see it; a variable libpq has no parameter for is dropped with a warning naming it) and keeps them for that one connection, so a pipeline's or source test's PostgreSQL connection string never picks up the worker's database password (libpq would fill it in for a URL without one, for any host). |
 | `ICEBERG_LOAD_CHUNK_ROWS`   | `200000`     | Rows per chunked Iceberg append — bounds peak memory during the load stage so large loads stream instead of materializing in RAM; `0` restores dlt's load-everything behavior. This is a real ceiling as of 0.8.0: before it, a source batch whose tail left a partial buffer let the next chunk reach `2×` this value (observed 298,963 against a nominal 200,000) |
 | `ICEBERG_LOAD_COMMIT_EVERY` | `20`         | Commit the streamed Iceberg load every N appends — PyIceberg holds each appended data file's metadata in the open transaction until commit, so across hundreds of chunks that alone can OOM a small worker; `0` keeps a single atomic commit at the end. Extra snapshots are reaped by the maintenance CronJob's snapshot expiry |
-| `ICEBERG_CREDENTIAL_REFRESH_SECONDS` | `900` | Re-open the Iceberg table once its storage credentials are this old. With credential vending the catalog mints temporary S3 credentials and PyIceberg never renews them (the response carries no expiry to renew against), so a load that outlives them fails on a metadata write with `ACCESS_DENIED`/`SIGNATURE_DOES_NOT_MATCH` — which dlt retries as transient, restarting a `replace` from zero, forever. Only takes effect at an interim commit, so it needs `ICEBERG_LOAD_COMMIT_EVERY > 0`; `0` disables |
+| `ICEBERG_CREDENTIAL_REFRESH_SECONDS` | `900` | Re-open the Iceberg table once its storage credentials are this old. With credential vending the catalog mints temporary S3 credentials and PyIceberg never renews them (the response carries no expiry to renew against), so a load that outlives them fails on a metadata write with `ACCESS_DENIED`/`SIGNATURE_DOES_NOT_MATCH` — which dlt retries as transient, restarting a `replace` from zero, forever. Only takes effect at an interim commit, so it needs `ICEBERG_LOAD_COMMIT_EVERY > 0`; `0` disables. A [merge](#merge) re-opens at file boundaries instead, whatever `ICEBERG_LOAD_COMMIT_EVERY` is |
+| `MERGE_KEY_BUDGET_MIB`      | `64`         | Key bytes per pass of a [merge](#merge) when the container has no cgroup memory limit; with one, the budget comes from what the cgroup has left |
 | `DATA_WRITER_CHUNK_ROWS`    | `100000`     | Rows per parquet row group for dlt's intermediate extract/normalize files (sets the global `DATA_WRITER__ROW_GROUP_SIZE`) — bounds peak memory *before* the load stage, since normalize rewrites one row group at a time; `0` restores dlt's default (unbounded row groups) |
 | `PIPELINE_SUBPROCESS`       | `1`          | Run each pipeline in a short-lived spawned subprocess so the memory a big run leaves behind (Arrow buffers, dlt caches) is returned to the OS at process exit, and an OOM kill takes down the run — reported as a failed run — instead of the worker; `0` runs pipelines in-process (pre-0.3.0 behavior) |
 | `PIPELINE_RUN_TIMEOUT_SECONDS` | `21600`   | Wall-clock limit for one pipeline run attempt — on expiry the run subprocess is killed and a failed run is reported, so a source stuck in a read can't wedge the poll loop forever; only enforced in subprocess mode; `0` disables |
@@ -119,7 +120,7 @@ All configuration is via environment variables.
 
 **One table at a time.** A run loads the tables of a load package one after another: as of 0.26.0 the worker sets dlt's `load.workers` to 1 before every `run()` (both `LOAD__WORKERS` and the pipeline-scoped `<PIPELINE>__LOAD__WORKERS`, so neither the environment nor a config file widens it), and dlt then runs its load jobs on the main thread. dlt's default of 20 loads the tables side by side in one process, each with its own chunk of Arrow data and writer state, so the bound `ICEBERG_LOAD_CHUNK_ROWS` sets held per table, not per run: a `sql_database` pipeline of three 1M-row tables was OOM-killed at the dlt chart's 640Mi, and loads with one worker (`scripts/pg-merge-bench`, "Several tables in one pipeline"). The cost is time: the tables no longer overlap.
 
-**Schema changes between runs.** The streamed load evolves the table with the data's schema, the columns the table does not have yet made nullable (at any depth: a new field inside a struct the table has too); a column or nested field it has is passed as the data has it, so a required one stays required. A refused evolution fails the run at once instead of being retried. PyIceberg's `union_by_name` adds a non-null field as a *required* column, which Iceberg refuses on a table with rows, so before 0.26.0 a table first loaded without dlt's `_dlt_load_id`/`_dlt_id` (the `pyarrow` backend, or any Arrow source) failed every later run that brought them (`cannot add required column: _dlt_load_id`), as switching the `sql_database` backend to `sqlalchemy` does. Columns the table has and the data lacks are made optional, as before. Both directions of that switch now load with `append` and `replace`; a `merge` still takes dlt's own load path, unchanged. Each chunk is cast with the table in hand, so a `binary` column keeps the fixed or variable length the table has: from dlt 1.34 a `binary` column with a precision is variable-length in Arrow, and Iceberg can neither evolve nor write across the two.
+**Schema changes between runs.** The streamed load evolves the table with the data's schema, the columns the table does not have yet made nullable (at any depth: a new field inside a struct the table has too); a column or nested field it has is passed as the data has it, so a required one stays required. A refused evolution fails the run at once instead of being retried. PyIceberg's `union_by_name` adds a non-null field as a *required* column, which Iceberg refuses on a table with rows, so before 0.26.0 a table first loaded without dlt's `_dlt_load_id`/`_dlt_id` (the `pyarrow` backend, or any Arrow source) failed every later run that brought them (`cannot add required column: _dlt_load_id`), as switching the `sql_database` backend to `sqlalchemy` does. Columns the table has and the data lacks are made optional, as before. Both directions of that switch load with `append`, `replace` and, from 0.27.0, `merge`, which evolves the table the same way. Each chunk is cast with the table in hand, so a `binary` column keeps the fixed or variable length the table has: from dlt 1.34 a `binary` column with a precision is variable-length in Arrow, and Iceberg can neither evolve nor write across the two.
 
 ### OpenTelemetry
 
@@ -141,7 +142,7 @@ See [Observability](#observability) for what is emitted.
 
 The control plane provides pipeline configurations that specify one of these source types:
 
-- **`sql_database`** -- Reads from SQL databases (PostgreSQL, MySQL, etc.) via [dlt's sql_database source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/sql_database). Supports incremental loading with cursor-based tracking.
+- **`sql_database`** -- Reads from SQL databases (PostgreSQL, MySQL, etc.) via [dlt's sql_database source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/sql_database). Supports incremental loading with cursor-based tracking. `backend` (optional): `sqlalchemy` or `pyarrow`, how rows are read. Absent means `sqlalchemy`, permanently, whatever dlt's own config says: a table keeps the column types its first backend gave it, so the default can never move under a pipeline. `pyarrow` extracts ~9.5 times faster and adds no `_dlt_load_id`/`_dlt_id` columns. A table can be switched between the two in either direction, `merge` included (see [Merge](#merge)). Anything else fails the run before it connects.
 - **`rest_api`** -- Reads from HTTP/REST APIs via [dlt's rest_api source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/rest_api). `source_config` **is** a dlt `RESTAPIConfig` in JSON (`client`, `resources`, `resource_defaults`), handed to dlt whole; credentials are `{"secrets": {"<name>": "<value>"}}`, referenced from the config as `{"$secret": "<name>"}`. See [The rest_api format](#the-rest_api-format).
 - **`filesystem`** -- Reads files from S3-compatible storage via [dlt's filesystem source](https://dlthub.com/docs/dlt-ecosystem/verified-sources/filesystem). `bucket_url` must be a URL with one of the schemes `s3`, `s3a`, `r2`, `gs`, `gcs`, `az`, `abfs`, `http`, `https`; `file://` and bare paths are refused, since they would read the worker's own disk. Only `s3`/`s3a` (with S3-style keys) and `http(s)` work today: the image ships no GCS or Azure filesystem and passes S3 credentials only, so the other schemes pass this check and then fail the run.
 - **`duckdb`** -- Reads through a [DuckDB extension](https://duckdb.org/docs/stable/core_extensions/overview) and streams Arrow batches into the normal dlt load path. Config: `extension` (the image bakes `mysql`, `mssql`, `pdf`, `webbed`, `gdrive` (a `gdrive://` virtual filesystem for the readers), and the `httpfs` helper, loaded for every source; besides those, only what the `duckdb` wheel links in statically (`json`, `parquet`, `icu`, `core_functions`). Any other name fails the run before anything connects: nothing is installed or autoloaded at run time) or `extensions` (a list, for when one extension's reader has to run over another's filesystem: `["gdrive", "pdf"]` reads a PDF in Google Drive, because DuckDB autoloads no community extension's functions — ordered, the first is the ATTACH `TYPE` and a secret's default type). Exactly one of the two, never both. `attach` (optional ATTACH template with `{placeholder}`s, attached read-only as `src`), `tables` (required; each with `name`, optional `query` defaulting to `SELECT * FROM src."<name>"` and refused before anything runs unless DuckDB parses it as one read (SELECT in any form: WITH, FROM-first, VALUES, PIVOT, ...; a trailing `;` or comment is fine; a `WITH` clause that writes, such as `COPY` or `INSERT`, is refused too, and so are functions that write, change the engine, hand out secrets or run SQL from a string (`mssql_scan*`, `mssql_exec*`, `mysql_query`, `mysql_execute`, `write_blob`, `remove_file`, `move_file`, the `pdf_*` tools that take an output path, `query`, `enable_logging`, `duckdb_secrets`, …; the list is `_WRITE_FUNCTIONS` in `duckdb_source.py`, and the image build fails if a baked extension adds a function that is classified neither as a read nor a write) — `mssql_scan` and `mysql_query` write even through the read-only `src`, so a source's tables are read as `src.<table>`), optional `cursor_column`/`initial_value` for incremental loading, optional `primary_key` for merge). Credentials: `attach_params` (fills the ATTACH `{placeholder}`s) and/or `secret` (rendered as a DuckDB `CREATE SECRET`, `type` defaulting to the extension name). Extensions open a file named in a secret or connection-string parameter themselves, before the lock below (gdrive's `KEY_FILE`, mssql's `krb5_*file`, mysql's `ssl_*`), so before anything connects the options known to read a file or start Kerberos are refused by name wherever they appear (mysql `ssl_*` and `socket`, mssql `krb5_*`, `authenticator`, integrated/trusted auth; `ssl_ca` may name the system CA bundle), and so is a local path as the value of any other parameter but the opaque credentials (`password`, `*_token`, `*_secret`, ...). Give a key's content, not a path to it. Extraction runs in a bounded in-memory DuckDB (`PIPELINE_DUCKDB_*` knobs) that spills to disk rather than growing. Once the extensions are loaded, the secret created and the source attached, that DuckDB is locked: no local file is readable but its own spill directory and the CA bundle (so not the worker's environment or files), remote reads go only through `http(s)://`, the object-store schemes and `gdrive://`, and a query cannot change a setting, load an extension or reopen external access. The worker's own storage keys, which httpfs picks up from `AWS_*`, are cleared before the lock: an object-store read is signed only with the keys the pipeline's own `secret` names. What stays open is the network: an `http(s)://` read reaches whatever the worker pod can reach. All of this keeps a query away from the worker's files and keys, not from the source: the checks are a guard, and the boundary is the database user in `attach_params`/`secret`. Give the source a user that can only read what the pipeline should load; with that user, a query that slips past the checks still cannot change the source. That DuckDB is the image's `duckdb` wheel, 2.x since 0.24.0, so a `query` is DuckDB 2.0 SQL: a few 1.5 expressions now mean something else or fail (`~`, `!`, `X'…'` literals, lambdas with `->`; the [migration guide](https://duckdb.org/docs/2.0/operations_manual/migration) has the list).
@@ -239,6 +240,68 @@ Known limit: a paginator that follows next-page URLs from the response
 its auth along. That cannot be checked before a run. The same holds for a
 `{resources.X.field}` value inside a path, which comes from a response; a path
 may not start with one, so the host is always the configured one.
+
+## Merge
+
+From 0.27.0 a `merge` into Iceberg is the worker's own
+([`iceberg_merge.py`](./src/dlt_worker/iceberg_merge.py)), not dlt's. dlt reads
+the whole load package into memory and commits a copy-on-write upsert per 1,000
+rows, each rewriting every data file that holds one of its rows: on a 10M-row
+table an initial merge was OOM-killed at the chart's 640Mi, and 100k changed rows
+took 80 minutes and wrote 56 GB. The worker's merge works per table chain (a root
+table and the nested tables under it) per load package:
+
+1. It reads only the key columns of the package and finds, per data file, the
+   positions of the rows the package replaces (without reading the rest of the
+   file). If the keys do not fit the memory left in the container, it splits them
+   into key ranges and makes one pass per range; each pass reads only the files
+   whose key statistics overlap its range.
+2. It rewrites each file that has such a row once, into one new file, leaving out
+   those rows **and the rows a DuckDB `DELETE`/`UPDATE`/`MERGE` (the SQL editor,
+   dbt) removed with position delete files**, then writes the package's rows.
+3. It commits once per table, one `overwrite` snapshot that carries
+   `dlt-worker.load = <load id>:<table>`. If the table moved in the meantime (a
+   DuckDB write, a compaction), nothing is committed, what it wrote is deleted and
+   dlt retries the load. A retry skips tables whose marker is already there.
+
+What it does:
+
+- `upsert` replaces every row whose primary key is in the package and adds the
+  rest; `insert-only` adds only the rows whose key the table does not have (a row
+  deleted from the table does not count). A key twice in one package fails the run.
+- **Nested tables** follow dlt's SQL merge: every row of `orders__items` (and
+  deeper) whose root is in the package is replaced by the package's own, so a list
+  that shrank or became empty loses its old entries. dlt's Iceberg merge kept them.
+  The root table commits first, then each nested table, with no transaction
+  across them: for a moment a reader can see new parents with old children.
+  `insert-only` adds children it does not have and deletes none, as dlt.
+- **`hard_delete`** (a column hint, `upsert` only): a root row whose flag is true
+  (a `bool` column) or not null (any other type) is deleted with its children and
+  not written.
+- The first merge into a table that does not exist yet is one append.
+- A merge brings `_dlt_load_id`/`_dlt_id` into a table first loaded without them
+  as optional columns, as append and replace do.
+- It stops, without writing, on a table with equality deletes, with delete files
+  PyIceberg would not apply (below), or with metadata it cannot rewrite.
+
+What it costs: the replaced files stay in object storage until the snapshots that
+reference them expire and the orphan sweep removes them, which is off unless armed
+per machine. On the bench, 100k changes spread over a 10M-row table make
+the whole table (~460 MB) unreachable once per merge; 100k recent changes, ~55 MB.
+The delete files a merge leaves behind name no live file any more, and
+iceberg-maintenance from 0.13.0 compacts such a table; older versions skip it from
+then on. A partitioned table, or one written in another format than Parquet, is
+written in chunk-sized files rather than one file per rewritten file.
+
+Memory: the merge budgets its key passes from the cgroup's anonymous memory
+(`memory.max` minus `anon`, minus 240 MiB for the rewrite and 65 MiB for reading
+a file's keys, over 3.5). Outside a cgroup limit it uses `MERGE_KEY_BUDGET_MIB`
+(default 64) of keys per pass. Measured numbers are in
+[`scripts/pg-merge-bench`](./scripts/pg-merge-bench/README.md) ("The merge"):
+100k changes into a 10M-row table in 24 s at a 383 MiB peak, a 65-column table
+with ~100 MiB to spare. That 65-column table's *extract*, though, is OOM-killed
+at `sql_database`'s default `chunk_size` (50,000 rows, which the worker does not
+set) whatever the disposition, and fits at 10,000.
 
 ## Merging into a table somebody deleted rows from
 

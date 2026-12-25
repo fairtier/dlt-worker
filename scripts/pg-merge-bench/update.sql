@@ -1,4 +1,4 @@
--- Change :n rows. pattern 'uniform': any row, equally likely. 'recent':
+-- Change :n rows of table :tbl. pattern 'uniform': any row, equally likely. 'recent':
 -- rows created in the last 30 days of the data, the usual shape of
 -- updated_at (orders get paid, shipped, returned while they are young).
 --
@@ -11,12 +11,12 @@
 SET enable_hashjoin = off;
 SET enable_mergejoin = off;
 WITH pick AS MATERIALIZED (
-  SELECT id FROM orders
+  SELECT id FROM :"tbl"
   WHERE :'pattern' = 'uniform'
-     OR created_at > (SELECT max(created_at) FROM orders) - interval '30 days'
+     OR created_at > (SELECT max(created_at) FROM :"tbl") - interval '30 days'
   ORDER BY random()
   LIMIT :n
 )
-UPDATE orders o
+UPDATE :"tbl" o
 SET status = 'returned', amount = o.amount + 1, updated_at = clock_timestamp()
 FROM pick WHERE o.id = pick.id;

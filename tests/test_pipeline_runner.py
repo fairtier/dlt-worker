@@ -102,7 +102,36 @@ class TestBuildSqlDatabaseSource:
         mock_sql_db.assert_called_once_with(
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
+            backend="sqlalchemy",
         )
+
+    @pytest.mark.parametrize("backend", ["pyarrow", "sqlalchemy"])
+    def test_backend_from_source_config(
+        self, mock_sql_db: MagicMock, backend: str
+    ) -> None:
+        cfg = _make_config(source_config={"tables": ["orders"], "backend": backend})
+
+        _build_sql_database_source(cfg)
+
+        assert mock_sql_db.call_args.kwargs["backend"] == backend
+
+    def test_backend_absent_is_sqlalchemy_even_with_config(
+        self, mock_sql_db: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Permanently: dlt's own config must not move an existing pipeline."""
+        monkeypatch.setenv("SOURCES__SQL_DATABASE__BACKEND", "pyarrow")
+        cfg = _make_config(source_config={"tables_config": [{"name": "orders"}]})
+
+        _build_sql_database_source(cfg)
+
+        assert mock_sql_db.call_args.kwargs["backend"] == "sqlalchemy"
+
+    def test_unknown_backend_is_refused(self, mock_sql_db: MagicMock) -> None:
+        cfg = _make_config(source_config={"tables": ["orders"], "backend": "pandas"})
+
+        with pytest.raises(ValueError, match="source_config.backend"):
+            _build_sql_database_source(cfg)
+        mock_sql_db.assert_not_called()
 
     def test_tables_config_without_incremental(self, mock_sql_db: MagicMock) -> None:
         """tables_config with no incremental behaves like a simple table list."""
@@ -120,6 +149,7 @@ class TestBuildSqlDatabaseSource:
         mock_sql_db.assert_called_once_with(
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
+            backend="sqlalchemy",
         )
         # No apply_hints called when there's no incremental config
         source = mock_sql_db.return_value
@@ -155,6 +185,7 @@ class TestBuildSqlDatabaseSource:
         mock_sql_db.assert_called_once_with(
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
+            backend="sqlalchemy",
         )
 
         # Only orders should get apply_hints (it has incremental config)
@@ -208,6 +239,7 @@ class TestBuildSqlDatabaseSource:
         mock_sql_db.assert_called_once_with(
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["used_table"],
+            backend="sqlalchemy",
         )
         assert "'tables' will be ignored" in caplog.text
 
@@ -220,6 +252,7 @@ class TestBuildSqlDatabaseSource:
         mock_sql_db.assert_called_once_with(
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=None,
+            backend="sqlalchemy",
         )
 
     def test_missing_connection_string_raises(self, mock_sql_db: MagicMock) -> None:

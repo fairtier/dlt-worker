@@ -20,24 +20,16 @@ from typing import Any
 import pytest
 from pyiceberg.catalog import load_catalog
 
-from dlt_worker import config, iceberg_stream, nested_merge_guard
+from dlt_worker import config, nested_merge_guard
 from dlt_worker.api_client import PipelineConfig, PipelineRunReport
 from dlt_worker.pipeline_runner import run_pipeline
 from tests import rest_api_fixture_server as fixture_server
+from tests._patching import patched_dlt
 
 
 @pytest.fixture(autouse=True)
 def _patched_dlt() -> Iterator[None]:
-    """What the worker does to dlt at startup, undone afterwards."""
-    from dlt.common.libs import pyiceberg as dlt_pyiceberg
-    from dlt.destinations.impl.filesystem.filesystem import IcebergLoadFilesystemJob
-
-    run, merge = IcebergLoadFilesystemJob.run, dlt_pyiceberg.merge_iceberg_table
-    iceberg_stream.apply()
-    yield
-    IcebergLoadFilesystemJob.run = run
-    dlt_pyiceberg.merge_iceberg_table = merge
-    iceberg_stream._original_run = None
+    yield from patched_dlt()
 
 
 @pytest.fixture

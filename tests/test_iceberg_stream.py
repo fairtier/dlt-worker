@@ -355,13 +355,20 @@ def test_schema_rejected_append_is_terminal() -> None:
     original.assert_not_called()
 
 
-def test_merge_delegates_to_original() -> None:
+def test_merge_goes_to_the_worker_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dlt_worker import iceberg_merge
+
     job = _FakeJob("merge", num_rows=100)
     original = MagicMock()
+    merge = MagicMock()
+    monkeypatch.setattr(iceberg_merge, "run", merge)
 
-    iceberg_stream._streamed_run(job, original, chunk_rows=1_000, commit_every=20)
+    iceberg_stream._streamed_run(
+        job, original, chunk_rows=1_000, commit_every=20, credential_refresh=60
+    )
 
-    original.assert_called_once_with(job)
+    original.assert_not_called()
+    merge.assert_called_once_with(job, credential_refresh=60)
     assert job.commit_count == 0
 
 
