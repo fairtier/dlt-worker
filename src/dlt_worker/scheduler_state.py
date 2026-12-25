@@ -25,16 +25,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
 _FILENAME = "scheduler.json"
-# Set once the name entries of a worker before dlt_name keys were moved
-# (adopt_names). Not a stem nor an id (a "/"), and a timestamp like every
-# value, so an older worker reads the file and prunes the key; the next
-# upgrade then moves what that worker wrote under names again.
-_ADOPTED_KEY = "/names-adopted"
 # The state repo's .gitignore covers `..*` — this name keeps a mid-write
 # temp file out of autosave commits.
 _TMP_FILENAME = ".." + _FILENAME + ".tmp"
@@ -94,28 +89,20 @@ class SchedulerState:
         if pipeline_id and pipeline_id != key:
             self._entries[pipeline_id] = at
 
-    def adopt_names(
-        self, keys_by_name: dict[str, str], *, complete: bool = True
-    ) -> None:
+    def adopt_names(self, keys_by_name: dict[str, str]) -> None:
         """Move an entry a worker before ``dlt_name`` keys wrote under a
-        file's name to the file's key, once.
+        file's name to the file's key.
 
         Must run before ``sync_ids`` and ``prune``. ``keys_by_name`` comes
         from the files, so it needs no API: a worker upgraded during an
         outage reads every pipeline's last run and fires nothing early. The
-        name entry goes, so it can never be taken for a pipeline created
-        under the name later. Both there: the later stamp. Only once
-        (``_ADOPTED_KEY``): later, a name entry is this worker's own, for a
-        file without a ``dlt_name`` line, and moving it to the key of a file
-        that has one (a pipeline created again under the name) would hand
-        the old pipeline's last run to the new one. Marked done only after
-        a tick that read every file (``complete``): one that failed to parse
-        keeps its name entry for the next.
+        name entry goes, so it is not taken again. Both there: the later
+        stamp. This worker writes a name entry only for a file without
+        ``dlt_name`` whose display name dlt refuses; were such a pipeline
+        deleted and another created under the name, its last run would pass
+        to the new one, which then waits for its next slot.
         """
-        if _ADOPTED_KEY in self._entries:
-            return
-        if complete:
-            self._entries[_ADOPTED_KEY] = datetime.now(UTC)
+        changed = False
         for name, key in keys_by_name.items():
             if key == name or name not in self._entries:
                 continue
@@ -123,7 +110,9 @@ class SchedulerState:
             current = self._entries.get(key)
             if current is None or stamp > current:
                 self._entries[key] = stamp
-        self._save()
+            changed = True
+        if changed:
+            self._save()
 
     def sync_ids(self, keys_by_id: dict[str, str]) -> None:
         """Make each file's entry the one its ``id:`` has.
@@ -162,9 +151,7 @@ class SchedulerState:
     def prune(self, keep: set[str]) -> None:
         """Drop entries whose pipeline no longer has a definition file
         (``keep`` is the set of the files' keys and of the ids they carry)."""
-        stale = [
-            pid for pid in self._entries if pid not in keep and pid != _ADOPTED_KEY
-        ]
+        stale = [pid for pid in self._entries if pid not in keep]
         if not stale:
             return
         for pid in stale:

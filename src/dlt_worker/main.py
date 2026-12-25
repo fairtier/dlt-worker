@@ -115,8 +115,14 @@ def _state_key(cfg: PipelineConfig) -> str:
     an un-archive too. The prefix keeps it apart from a name (a legacy
     ``dlt_name`` is a display name) and from an id; dlt refuses a ``/`` in
     a name. A file without the line (written by hand, until workspace-api's
-    converge stamps it) is kept under its name.
+    converge stamps it) is kept under the display name it runs under, which
+    is the line the converge writes, so the key stays when it does; under
+    its name only when dlt refuses the display name (then the run's name
+    comes from the uid, which a file without ``id:`` learns only from the
+    poll).
     """
+    if not cfg.dlt_name and (legacy := _legacy_dlt_name(cfg)):
+        return "dlt/" + legacy
     if cfg.dlt_name:
         return "dlt/" + cfg.dlt_name
     return cfg.name
@@ -576,9 +582,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     # Before anything prunes: an entry an older worker wrote under the name
     # or the id is not under the file's key, and losing it would fire the
     # pipeline at once.
-    state.adopt_names(
-        {c.name: _state_key(c) for c in configs}, complete=not files.had_errors
-    )
+    state.adopt_names({c.name: _state_key(c) for c in configs})
     state.sync_ids({c.id: _state_key(c) for c in configs if c.id})
 
     tick.polled = polled
@@ -836,6 +840,12 @@ def _derived_dlt_name(cfg: PipelineConfig, uid: str) -> str:
     checked against, so such a file always joins; its display name is the
     only thing that could tell two pipelines apart, and dlt cannot use it.
     """
+    return _legacy_dlt_name(cfg) or "pipeline_" + uid.replace("-", "").lower()
+
+
+def _legacy_dlt_name(cfg: PipelineConfig) -> str:
+    """The display name (``display_name:``, else the older ``name:``) when
+    dlt accepts it as a pipeline name, else ""."""
     import pathvalidate
 
     legacy = cfg.display_name or cfg.name
@@ -845,9 +855,7 @@ def _derived_dlt_name(cfg: PipelineConfig, uid: str) -> str:
             pathvalidate.validate_filename(legacy, platform="Universal")
         except pathvalidate.ValidationError as exc:
             valid = exc.reason == pathvalidate.ErrorReason.INVALID_LENGTH
-    if valid:
-        return legacy
-    return "pipeline_" + uid.replace("-", "").lower()
+    return legacy if valid else ""
 
 
 # dlt's FILE_COMPONENT_INVALID_CHARACTERS (dlt.common.storages.file_storage).

@@ -451,17 +451,16 @@ again. A `dlt_name` dlt refuses fails the run and says so.
 **The name is the path.** A pipeline's name, the stem of
 `pipelines/<name>.yaml`, is how the worker finds it: the credential cache is
 keyed by it, and the poll serves it beside the uid. `scheduler.json` and the
-failure backoff are keyed by the file's `dlt_name` instead (`dlt/<dlt_name>`,
-0.34.0; the name for a file without the line), because a name can pass to
+failure backoff are keyed by the dlt name the file runs under instead
+(`dlt/<dlt_name>`, 0.34.0; for a file without the line, its display name when
+dlt accepts it, which is the line workspace-api's converge then writes, so the
+key stays; the name only when dlt refuses it), because a name can pass to
 another pipeline while a run of the old one is still going, and a `dlt_name`
 never does (see below). A worker before 0.34.0 kept them by name, or before
-that by uid. Id entries are moved to the file's key on every load; name
-entries once, on the first load that read every file (a `/names-adopted` mark
-in the file), because after that a name entry is this worker's own, for a file
-without `dlt_name`, and moving it to a re-created pipeline's `dlt_name` would
-give the new pipeline the old one's last run. Both before anything is pruned
-(the later stamp when both are there), and with no API, so a worker upgraded
-during an outage reads every pipeline's last run and fires nothing early.
+that by uid; on every load, before anything is pruned, such an entry is moved
+to the file's key (the later stamp when both are there). This needs no API, so
+a worker upgraded during an outage reads every pipeline's last run and fires
+nothing early.
 
 `id:` (workspace-api's uid) is optional, and workspace-api stops writing it in
 release B of workspace as code. When a file has one, it is used to:
@@ -533,8 +532,8 @@ Rolling the worker back to 0.33.0: its `scheduler.json` entries are by name
 (and by uid for a file with `id:`), so a pipeline without `id:` finds no entry
 of its own. With the API reachable it takes the poll's last run (the
 one-time seed above) and fires nothing early; during an outage it reads as
-never run and fires once. The `dlt/` entries and the mark it does not know
-are pruned, so the next upgrade moves its name entries again.
+never run and fires once. The `dlt/` entries it does not know are pruned, and
+its name entries are moved again on the next upgrade.
 
 ## Switching a pipeline with nested data to merge
 

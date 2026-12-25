@@ -131,11 +131,11 @@ def test_should_run_backs_off_after_failure() -> None:
     main._last_failure_at.clear()
     try:
         # Failure at 12:01:30 → next slot 12:05 → not due at 12:02:30.
-        main._last_failure_at["pipeline/test-pipeline"] = now - timedelta(minutes=1)
+        main._last_failure_at["pipeline/dlt/test-pipeline"] = now - timedelta(minutes=1)
         assert _should_run(cfg, now) is False
 
         # Failure at 11:56:30 → next slot 12:00 → due again.
-        main._last_failure_at["pipeline/test-pipeline"] = now - timedelta(minutes=6)
+        main._last_failure_at["pipeline/dlt/test-pipeline"] = now - timedelta(minutes=6)
         assert _should_run(cfg, now) is True
     finally:
         main._last_failure_at.clear()
@@ -145,7 +145,7 @@ def test_should_run_trigger_now_bypasses_failure_backoff() -> None:
     """An explicit Run-now must fire even during failure backoff."""
     now = datetime.now(UTC)
     cfg = _make_config(trigger_now=True, schedule="*/5 * * * *")
-    main._last_failure_at["pipeline/test-pipeline"] = now
+    main._last_failure_at["pipeline/dlt/test-pipeline"] = now
     try:
         assert _should_run(cfg, now) is True
     finally:
@@ -764,7 +764,7 @@ class TestRunDuePipelinesFiles:
 
         # Second tick: central down, schedule due again after 6 minutes.
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", datetime.now(UTC) - timedelta(minutes=6), P1)
+        state.record("dlt/orders", datetime.now(UTC) - timedelta(minutes=6), P1)
         down = self._client(None)
         succeeded = main._run_due_pipelines(down)
 
@@ -799,7 +799,7 @@ class TestRunDuePipelinesFiles:
         assert succeeded == set()
         mock_run.assert_not_called()
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("orders") == ran_today
+        assert state.get("dlt/orders") == ran_today
         assert state.get("dlt/pipeline_2") == ran_today
         # Kept for a worker rolled back to the id-keyed version.
         assert state.get(P1) == ran_today and state.get(P2) == ran_today
@@ -930,7 +930,7 @@ class TestRunDuePipelinesFiles:
         assert main._run_due_pipelines(self._client(None)) == set()
         mock_run.assert_not_called()
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("orders") == ran_today
+        assert state.get("dlt/orders") == ran_today
         assert "Orders_EU" not in state
 
     @patch("dlt_worker.main.trigger_snapshot")
@@ -1150,6 +1150,51 @@ class TestRunDuePipelinesFiles:
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_file_stamped_with_its_dlt_name_keeps_its_last_run(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """A hand-written file runs under its display name; workspace-api's
+        converge then writes that name as its dlt_name. Same key, so with the
+        API down nothing reads as never run."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule="0 0 * * *")
+        ran_today = datetime.now(UTC) - timedelta(minutes=1)
+        state = SchedulerState.load(str(self.state_dir))
+        state.record(
+            main._state_key(_make_config(name="orders", dlt_name="")), ran_today
+        )
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule="0 0 * * *", dlt_name="orders"
+        )
+        self._age_key({"orders": {"password": "x"}})
+        main._uid_cache["orders"] = P1
+
+        assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
+        assert SchedulerState.load(str(self.state_dir)).get("dlt/orders") == ran_today
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_mismatch_is_logged_once_and_not_offered_to_workflows(
+        self,
+        mock_run: MagicMock,
+        mock_snapshot: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
+        poll = _make_trigger(
+            id=P2, name="orders", dlt_name="pipeline_new", trigger_now=True
+        )
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            for _ in range(3):
+                assert main._run_due_pipelines(self._client([poll])) == set()
+        mock_run.assert_not_called()
+        assert (
+            sum("not the one workspace-api keeps" in r.message for r in caplog.records)
+            == 1
+        )
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
     def test_central_down_no_cached_creds_skips_gracefully(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
@@ -1161,7 +1206,7 @@ class TestRunDuePipelinesFiles:
         assert succeeded == set()
         mock_run.assert_not_called()
         # Not recorded — the run retries as soon as credentials appear.
-        assert SchedulerState.load(str(self.state_dir)).get("orders") is None
+        assert SchedulerState.load(str(self.state_dir)).get("dlt/orders") is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1246,7 +1291,7 @@ class TestRunDuePipelinesFiles:
         # Ran 1 minute ago, next fire ~30 minutes out — not due, now seeded.
         assert succeeded == set()
         mock_run.assert_not_called()
-        assert SchedulerState.load(str(self.state_dir)).get("orders") == recent
+        assert SchedulerState.load(str(self.state_dir)).get("dlt/orders") == recent
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1261,7 +1306,7 @@ class TestRunDuePipelinesFiles:
         schedule = f"{(now.minute + 30) % 60} * * * *"
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=schedule)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", now - timedelta(minutes=1), P1)
+        state.record("dlt/orders", now - timedelta(minutes=1), P1)
         stale = now - timedelta(hours=2)
         client = self._client([_make_trigger(id=P1, last_run_at=stale)])
 
@@ -1294,8 +1339,8 @@ class TestRunDuePipelinesFiles:
 
         assert succeeded == {P1}
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("orders") is not None
-        assert state.get("sales") is None  # failure re-fires, like legacy mode
+        assert state.get("dlt/orders") is not None
+        assert state.get("dlt/sales") is None  # failure re-fires, like legacy mode
         mock_snapshot.assert_called_once()  # only for the success
 
     # --- age credential files (Phase 3) ---
@@ -1389,15 +1434,15 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", datetime.now(UTC), P1)
-        state.record("gone", datetime.now(UTC), P2)
+        state.record("dlt/orders", datetime.now(UTC), P1)
+        state.record("dlt/gone", datetime.now(UTC), P2)
         client = self._client([])
 
         main._run_due_pipelines(client)
 
         reloaded = SchedulerState.load(str(self.state_dir))
-        assert reloaded.get("orders") is not None and reloaded.get(P1) is not None
-        assert reloaded.get("gone") is None and reloaded.get(P2) is None
+        assert reloaded.get("dlt/orders") is not None and reloaded.get(P1) is not None
+        assert reloaded.get("dlt/gone") is None and reloaded.get(P2) is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1462,7 +1507,7 @@ class TestRunDuePipelinesFiles:
         assert mock_run.call_count == calls_after_first_tick
 
         # A cron slot later the pipeline is due again.
-        main._last_failure_at["pipeline/orders"] = datetime.now(UTC) - timedelta(
+        main._last_failure_at["pipeline/dlt/orders"] = datetime.now(UTC) - timedelta(
             hours=25
         )
         main._run_due_pipelines(client)
@@ -1484,7 +1529,7 @@ class TestRunDuePipelinesFiles:
         assert succeeded == set()
         mock_run.assert_not_called()
         # Not recorded — the run retries once credentials appear.
-        assert SchedulerState.load(str(self.state_dir)).get("orders") is None
+        assert SchedulerState.load(str(self.state_dir)).get("dlt/orders") is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1921,8 +1966,8 @@ class TestRunStartedAt:
         _write_pipeline_yaml(self.checkout, "a_long.yaml", P1, schedule="0 * * * *")
         _write_pipeline_yaml(self.checkout, "b_hourly.yaml", P2, schedule="0 * * * *")
         state = SchedulerState.load(str(self.state_dir))
-        state.record("a_long", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
-        state.record("b_hourly", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
+        state.record("dlt/a_long", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
+        state.record("dlt/b_hourly", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
         durations = {P1: 20, P2: 1}
         mock_run.side_effect = lambda cfg: self.clock.run_for(cfg, durations[cfg.id])
         client = self._client([_make_trigger(id=P1), _make_trigger(id=P2)])
@@ -1931,7 +1976,7 @@ class TestRunStartedAt:
 
         tick = datetime(2026, 1, 1, 10, 0, 5, tzinfo=UTC)
         state = SchedulerState.load(str(self.state_dir))
-        assert state.get("b_hourly") == tick
+        assert state.get("dlt/b_hourly") == tick
         # ...while the run itself records its real start.
         assert self.recorder.record_pipeline_run_start.call_args_list[1][0][
             2
