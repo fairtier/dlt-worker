@@ -101,8 +101,9 @@ def _destination_client(pipeline: Any) -> Any:
     then makes one named exactly like the pipeline, which fails for any name
     that isn't a Python identifier (``merge-check``, ``Orders 2024``), and every
     run of such a pipeline with merge failed before it started. A run itself
-    names such a schema with the pipeline name normalized
-    (``dlt.extract.extract``), so the guard does that too. Only naming and
+    names such a schema after the pipeline name normalized
+    (``make_schema_with_default_name`` in ``dlt.extract.extract``), so the guard
+    normalizes it too; the name affects neither the naming nor the dataset. Only naming and
     the dataset are read from it, and it is not kept.
     """
     if pipeline.default_schema_name:
@@ -115,7 +116,10 @@ def _destination_client(pipeline: Any) -> Any:
     from dlt.common.schema import Schema
     from dlt.common.schema.utils import normalize_schema_name
 
-    # What Pipeline.destination_client() wraps its call in.
+    # Pipeline.destination_client() of dlt 1.34 step by step, with private
+    # methods (_maybe_destination_capabilities, _get_destination_clients):
+    # re-diff on a dlt bump. The tests of an unnamed-identifier merge fail if
+    # they move.
     section = ConfigSectionContext(
         pipeline_name=pipeline.pipeline_name,
         sections=(),
