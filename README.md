@@ -449,11 +449,10 @@ another name dlt finds no state, and an incremental pipeline loads everything
 again. A `dlt_name` dlt refuses fails the run and says so.
 
 **The name is the path.** A pipeline's name, the stem of
-`pipelines/<name>.yaml`, is how everything else finds it: `scheduler.json`, the
-failure backoff and the credential cache are keyed by it, the poll and
-`ReportPipelineRun` carry it beside the uid, and a transformation's
-`trigger_after_pipeline` and a workflow's pipeline steps are matched to it.
-`id:` (workspace-api's uid) is optional. When a file has one, it is used to:
+`pipelines/<name>.yaml`, is how the worker keeps it: `scheduler.json`, the
+failure backoff and the credential cache are keyed by it, and the poll serves
+it beside the uid. `id:` (workspace-api's uid) is optional. When a file has one,
+it is used to:
 
 - keep `scheduler.json` under the uid as well as the name. A worker before
   names keyed it by uid; on every load, before anything is pruned, the name's
@@ -462,11 +461,10 @@ failure backoff and the credential cache are keyed by it, the poll and
   and fires nothing early. The same entry follows a file that moved (a rename
   on a workspace-api before names, or the one-off move after its migration),
   and a worker image rolled back finds it under the uid;
-- join the API: the poll record, a transformation's `trigger_after_pipeline`
-  and a workflow's pipeline steps are matched through the `id:` first, so a
-  file runs from where it is also while the name workspace-api serves for it
-  differs from its stem (until the converge moves the file). An older API
-  serves only uids; without `id:` the match is by name;
+- join the poll: its record is matched through the `id:` first, so a file runs
+  from where it is also while the name workspace-api serves for it differs
+  from its stem (until the converge moves the file). An older API serves only
+  uids; without `id:` the match is by name;
 - run one file per uid: a copied file (two files, one `id:`) is not a second
   pipeline. The file at the name the poll serves runs, else the first by path;
 - record the run in the workspace database, whose rows keep a uid.
@@ -481,6 +479,45 @@ same name is a new pipeline: its file has a new `id:`, which has no
 cache is keyed by name and checked against the uid it was served for, so a
 re-created pipeline is never offered the old one's credentials. The failure
 backoff is in memory and keyed by name: a moved file loses its backoff once.
+
+**A run is matched by its uid, never by its name.** A name passes to another
+pipeline when one is deleted and another created under it, and that can happen
+while the old one's run is still going (or waiting for its retry). So what a run
+is joined with goes by the uid it started under (its `id:`, else the one the
+poll served for its name when the tick started):
+
+- `ReportPipelineRun` carries that uid and the file's `dlt_name` (`dltName`,
+  workspace-api 0.56.0 and later; left out for a file without one), never the
+  slug. The API refuses a pair that names two pipelines, and records a run of a
+  pipeline deleted while it ran in that pipeline's history.
+- A transformation is chained after a pipeline when the pipeline's uid
+  (`trigger_after_pipeline_id`) succeeded this tick, not its name: the
+  transformation configs are fetched after the pipelines ran, so they can
+  already name the new pipeline, which did not run.
+- A workflow's pipeline step finds its pipeline, and a run of it this tick to
+  reuse, by the step's `ref_id`. A step of a pipeline created since the tick
+  read the checkout fails as not found, and runs next tick.
+- A retry re-reads the file under the run's name only while it is still the
+  same pipeline: the same `id:` when it has one, and the same `dlt_name` (or,
+  for a file that had none, the line workspace-api writes for the name it ran
+  under). Otherwise the retry keeps the run-start definition.
+- A report the API refuses for good (`NotFound`, `InvalidArgument`) is logged
+  and not sent again: a run whose `dlt_name` is not its uid's pipeline's ran
+  from a file that is not that pipeline's, and stays in the worker's own record.
+
+Two things still go by name, and what that costs:
+
+- `scheduler.json` and the failure backoff. The old pipeline's run, finishing
+  after the new one was created, stamps the name's entry. A new pipeline whose
+  file has `id:` has no entry under its uid, so the stamp is dropped on the
+  next load; one whose file has no `id:` reads as having run then (or backs
+  off), so its first scheduled run waits for its next slot.
+- A file without `id:` takes its uid from the poll by name. While the checkout
+  lags the API (a minute or so), a re-created pipeline's uid is served for the
+  old pipeline's file. With a `dlt_name` line the API refuses the report;
+  without one the run lands in the new pipeline's history and counts as its
+  run this tick. The poll does not serve `dlt_name`, so the worker cannot tell;
+  files workspace-api writes carry `id:` until release B of workspace as code.
 
 ## Switching a pipeline with nested data to merge
 
@@ -805,7 +842,7 @@ A workflow (workspace-api `workflow.v1.WorkflowService`) is a named, **linear** 
 
 - **Due:** a manual trigger (`trigger_now`) is due even when the workflow is disabled; otherwise a disabled or schedule-less workflow is not; otherwise its cron is evaluated from the server's `last_run_at` (the start of the last run *whatever its outcome*, so a failing workflow waits for its next slot); never run means due. The server stores only five-field cron for workflows (`@daily`-style macros are refused at save time), so the worker's evaluation needs nothing extra.
 - **One run, one id:** the pending run's id for a manual run, otherwise a fresh UUID, used for every report. The first report (`running`, every step `pending`) is what clears the trigger server-side.
-- **Steps run exactly like standalone runs** — same subprocess isolation, pipeline retries, local-first rows and `ReportPipelineRun` / `ReportTransformationRun`; the step records the id of the run it produced, and reports it already with the step's `running` report (sent once that run has its id and local row, before it executes), so a worker killed mid-step leaves the step linked to its run. A step that fails or reuses a run without running anything skips the `running` report and goes straight to its outcome. Pipelines are looked up in the checkout (definitions) with credentials resolved as for a scheduled run; transformations among the tick's `GetTransformationConfigs`. A target that is missing, disabled or has no usable credentials fails its step without running. "Disabled" is the definition file's `enabled` for a pipeline — it wins over the server's database-derived `ref_enabled`, which can lag the checkout — and `ref_enabled` for a transformation.
+- **Steps run exactly like standalone runs** — same subprocess isolation, pipeline retries, local-first rows and `ReportPipelineRun` / `ReportTransformationRun`; the step records the id of the run it produced, and reports it already with the step's `running` report (sent once that run has its id and local row, before it executes), so a worker killed mid-step leaves the step linked to its run. A step that fails or reuses a run without running anything skips the `running` report and goes straight to its outcome. Pipelines are looked up in the checkout (definitions) by the step's uid, never its name (see [Pipeline names](#pipeline-names)), with credentials resolved as for a scheduled run; transformations among the tick's `GetTransformationConfigs`. A target that is missing, disabled or has no usable credentials fails its step without running. "Disabled" is the definition file's `enabled` for a pipeline — it wins over the server's database-derived `ref_enabled`, which can lag the checkout — and `ref_enabled` for a transformation.
 - **One run at a time:** the server leaves a workflow whose latest run is still `running` out of `GetWorkflowConfigs` (until that run is reported finished, the worker fails it as an orphan at its next start, or the API's stuck-run sweep fails it), so the worker never starts a second run beside one. Workflow and step timestamps are the run's own (see "Run start vs. schedule baseline" above).
 - **Stop on first failure:** the remaining steps are `skipped` and the run is `failed`, its error naming the step. The workflow run is re-reported (all steps) after every transition; a report that fails is not retried in place — the next transition carries everything. An undelivered *final* report is retried at the start of later ticks (up to 10), holding that workflow back meanwhile so a manual run cannot run twice — but only when the failure is transient. A report the API refuses for good (`InvalidArgument`: malformed; `NotFound`: the workflow was deleted or the run id is another workflow's) fails the same way every time, so it is dropped at once with an error log and a `workflow.report_dropped` event. `Unauthenticated` / `PermissionDenied` count as transient: an operator fix can land within the retry window.
 

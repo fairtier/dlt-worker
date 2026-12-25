@@ -54,9 +54,11 @@ class PipelineConfig:
     # The server's UUID: names run rows and reports. "" when the file carries
     # no ``id:`` and no poll record has told it yet.
     id: str
-    # The pipeline's name: its file stem, the key of everything the worker
-    # keeps per pipeline (scheduler state, backoff, credential cache, the
-    # joins with the poll, trigger chaining and workflow steps).
+    # The pipeline's name: its file stem, the key of the worker's per-pipeline
+    # state (scheduler state, backoff, credential cache) and of the poll join
+    # for a file without ``id:``. Never what a run is matched by: a name passes
+    # to another pipeline on a delete and re-create, so the run report,
+    # trigger chaining and workflow steps go by the uid (``id``).
     name: str
     source_type: str
     source_config: dict[str, Any]
@@ -185,9 +187,13 @@ class PipelineRunReport:
     error_message: str = ""
     run_id: str = ""
     warnings: list[RunWarning] = field(default_factory=list)
-    # The pipeline's name, sent beside its id: a workspace-api that knows
-    # names finds the pipeline by it when the id is empty.
-    pipeline_name: str = ""
+    # The dlt_name line of the file the run ran from ("" when it has none),
+    # sent beside the uid (ReportPipelineRunRequest.dlt_name, workspace-api
+    # 0.56.0+). It names the pipeline live or deleted, so a run of a pipeline
+    # deleted while it ran lands in that pipeline's history; with an id too,
+    # the API refuses a pair that names two pipelines. Never the slug: it
+    # passes to another pipeline on a delete and re-create.
+    dlt_name: str = ""
 
 
 @dataclass
@@ -198,15 +204,15 @@ class TransformationConfig:
     repo_ref: str
     git_credentials: dict[str, Any]
     schedule: str | None
+    # The uid of the pipeline it runs after: chaining is matched on it, never
+    # on the pipeline's slug (triggerAfterPipelineSlug), which passes to a new
+    # pipeline when the old one is deleted and one is created under its name.
     trigger_after_pipeline_id: str
     dbt_selector: str
     enabled: bool
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None
-    # The name of the pipeline it runs after; "" from a workspace-api that
-    # serves only the id (the caller then maps the id through the files).
-    trigger_after_pipeline_name: str = ""
     # Not from the API: the Job a run gets with DBT_RUN_MODE=pod, named by the
     # worker's parent process, which deletes it however the run ends.
     dbt_job_name: str = ""
@@ -234,7 +240,9 @@ class WorkflowStepConfig:
 
     Only a reference: the pipeline's or transformation's own definition comes
     from where a standalone run gets it (the checkout, GetTransformationConfigs)
-    and is looked up by ``ref_id``.
+    and is looked up by ``ref_id``, the target's uid, never by its slug
+    (``refSlug``): a slug passes to a new pipeline when the old one is deleted
+    and one is created under its name.
     """
 
     position: int
@@ -242,9 +250,6 @@ class WorkflowStepConfig:
     ref_id: str
     name: str = ""
     ref_enabled: bool = True
-    # The target's own name (a pipeline's file stem); "" from a workspace-api
-    # that serves only ref_id.
-    ref_name: str = ""
 
 
 @dataclass
@@ -774,7 +779,11 @@ class APIClient:
     def report_pipeline_run(self, report: PipelineRunReport) -> bool:
         """Report the result of a pipeline run back to FairTier API.
 
-        Returns True on success, False on failure.
+        Returns True when it landed or the API refused it for good
+        (InvalidArgument, NotFound: sending it again fails the same way), and
+        False when it is worth sending again. NotFound is what a run gets
+        whose dlt_name is not its uid's pipeline's: it ran from a file that is
+        not that pipeline's, and stays in the worker's own record only.
         """
         url = f"{self.base_url}/pipeline.v1.PipelineService/ReportPipelineRun"
         payload: dict[str, Any] = {
@@ -786,9 +795,10 @@ class APIClient:
             "errorMessage": report.error_message,
             "runId": report.run_id,
         }
-        # An API older than names discards the unknown field and goes by id.
-        if report.pipeline_name:
-            payload["pipelineSlug"] = report.pipeline_name
+        # Beside the uid, never instead of it (see PipelineRunReport.dlt_name).
+        # An API before 0.56.0 discards the unknown field and goes by the id.
+        if report.dlt_name:
+            payload["dltName"] = report.dlt_name
         warnings = run_warnings_json(report.warnings)
         if warnings:
             payload["warnings"] = warnings
@@ -796,6 +806,21 @@ class APIClient:
         # Connect JSON codec discards unknown fields.
         try:
             resp = self._post(url, payload)
+            if resp.status_code >= 400:
+                code, message = _connect_error(resp)
+                if code in _PERMANENT_REPORT_CODES:
+                    # The API answered: it is healthy, the report is not.
+                    self._mark_healthy()
+                    logger.error(
+                        "FairTier API rejected the report of pipeline run %s "
+                        "(pipeline %s, dlt_name %s) as %s: %s — not retrying it",
+                        report.run_id,
+                        report.pipeline_id,
+                        report.dlt_name or "none",
+                        code,
+                        message or "no message",
+                    )
+                    return True
             resp.raise_for_status()
             self._mark_healthy()
             return True
@@ -943,7 +968,6 @@ def _parse_workflow_record(w: dict[str, Any]) -> WorkflowConfig:
             ref_id=_required_str(s, "refId"),
             name=_str(s, "name"),
             ref_enabled=_bool(s, "refEnabled"),
-            ref_name=_str(s, "refSlug"),
         )
         for s in raw_steps
     ]
@@ -977,7 +1001,6 @@ def _parse_transformation_record(t: dict[str, Any]) -> TransformationConfig:
         git_credentials=json.loads(git_credentials) if git_credentials else {},
         schedule=_str(t, "schedule") or None,
         trigger_after_pipeline_id=_str(t, "triggerAfterPipelineId"),
-        trigger_after_pipeline_name=_str(t, "triggerAfterPipelineSlug"),
         dbt_selector=_str(t, "dbtSelector"),
         enabled=_bool(t, "enabled"),
         trigger_now=_bool(t, "triggerNow"),

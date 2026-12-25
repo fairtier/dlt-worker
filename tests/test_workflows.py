@@ -34,6 +34,7 @@ from dlt_worker.scheduler_state import SchedulerState
 from tests.test_main import (
     P0,
     P1,
+    P2,
     _Clock,
     _make_tconfig,
     _write_pipeline_yaml,
@@ -222,13 +223,13 @@ class TestRunWorkflows:
 
     # --- happy path / report sequence ---
 
-    def test_pipeline_step_found_by_the_name_the_api_serves(self) -> None:
-        """An API that serves ref_name is joined by it, not by ref_id: here
-        the file carries no id: at all."""
+    def test_pipeline_step_of_a_file_without_id(self) -> None:
+        """A file without id: runs as a step under the uid the poll serves
+        for its name; the step finds it by that uid."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
         order: list[str] = []
         self.p_run.side_effect = lambda cfg: order.append(cfg.name) or _p_report(cfg)
-        step = WorkflowStepConfig(0, "pipeline", P1, "Orders", True, ref_name="orders")
+        step = WorkflowStepConfig(0, "pipeline", P1, "Orders", True)
         rec = _Recorder([_wf(trigger_now=True, steps=[step])])
 
         self._tick(rec, triggers=[PipelineTrigger(id=P1, name="orders")])
@@ -735,9 +736,110 @@ class TestRunWorkflows:
 
         tick = self._tick(rec, transformations=[chained])
 
-        assert tick.succeeded == {"orders"}
+        assert tick.succeeded == {P1}
         self.t_run.assert_called_once()
         assert self.t_run.call_args[0][0].id == "t9"
+
+    def _recreate_orders_mid_run(self) -> None:
+        """``orders`` (P1, dlt_name pipeline_1) runs; while it does, it is
+        deleted and a new ``orders`` (P2, pipeline_2) is created, and the
+        checkout already has the new file. The transformation and workflow
+        configs, fetched after the pipelines phase, name the new one."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", P1, schedule=None, dlt_name="pipeline_1"
+        )
+
+        def run(cfg: PipelineConfig) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout, "orders.yaml", P2, schedule=None, dlt_name="pipeline_2"
+            )
+            return _p_report(cfg)
+
+        self.p_run.side_effect = run
+
+    def _orders_trigger(self) -> list[PipelineTrigger]:
+        return [
+            PipelineTrigger(
+                id=P1, name="orders", trigger_now=True, pending_run_id="r-old"
+            )
+        ]
+
+    def test_recreated_name_mid_run_chains_nothing_after_the_new_one(self) -> None:
+        """The old pipeline's success chains only what runs after its uid,
+        never what runs after the new pipeline under the same name."""
+        self._recreate_orders_mid_run()
+        after_new = _make_tconfig(id="t-new", trigger_after_pipeline_id=P2)
+        rec = _Recorder([])
+
+        tick = self._tick(
+            rec, transformations=[after_new], triggers=self._orders_trigger()
+        )
+
+        assert self.p_run.call_count == 1
+        assert tick.succeeded == {P1}
+        self.t_run.assert_not_called()
+        # Reported as the pipeline that ran: its uid and its dlt_name.
+        final = rec.client.report_pipeline_run.call_args[0][0]
+        assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
+
+    def test_recreated_name_mid_run_file_without_id(self) -> None:
+        """Same race with files that carry no id: (release B): the run went
+        under the uid the poll served when the tick started, and only that
+        uid succeeded."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_1"
+        )
+
+        def run(cfg: PipelineConfig) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_2"
+            )
+            return _p_report(cfg)
+
+        self.p_run.side_effect = run
+        after_new = _make_tconfig(id="t-new", trigger_after_pipeline_id=P2)
+        step = WorkflowStepConfig(0, "pipeline", P2, "orders", True)
+        rec = _Recorder([_wf(trigger_now=True, steps=[step])])
+
+        tick = self._tick(
+            rec, transformations=[after_new], triggers=self._orders_trigger()
+        )
+
+        assert self.p_run.call_count == 1
+        assert tick.succeeded == {P1}
+        self.t_run.assert_not_called()
+        assert rec.sent[-1].status == "failed"
+        final = rec.client.report_pipeline_run.call_args[0][0]
+        assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
+
+    def test_recreated_name_mid_run_is_not_the_new_ones_step(self) -> None:
+        """A step of the new pipeline neither reuses the old one's run nor
+        runs the old one's file: this tick's checkout has no file for the
+        new uid yet, so the step fails as not found."""
+        self._recreate_orders_mid_run()
+        step = WorkflowStepConfig(0, "pipeline", P2, "orders", True)
+        rec = _Recorder([_wf(trigger_now=True, steps=[step])])
+
+        self._tick(rec, transformations=[], triggers=self._orders_trigger())
+
+        assert self.p_run.call_count == 1  # the old one's own Run-now only
+        final = rec.sent[-1]
+        assert final.status == "failed"
+        assert final.step_runs[0].pipeline_run_id != "r-old"
+        assert "pipeline not found" in final.step_runs[0].error_message
+
+    def test_step_reuses_the_run_of_its_own_uid(self) -> None:
+        """The same pipeline's run this tick is the step's outcome, found by
+        the uid and not the name."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        step = WorkflowStepConfig(0, "pipeline", P1, "orders", True)
+        rec = _Recorder([_wf(trigger_now=True, steps=[step])])
+
+        self._tick(rec, transformations=[], triggers=self._orders_trigger())
+
+        assert self.p_run.call_count == 1
+        assert rec.sent[-1].status == "success"
+        assert rec.sent[-1].step_runs[0].pipeline_run_id == "r-old"
 
     def test_workflow_pipeline_success_moves_its_own_cron_baseline(self) -> None:
         """A workflow-run pipeline records last_run_at in scheduler.json,
@@ -756,7 +858,6 @@ class TestRunWorkflows:
         tick = main._Tick(
             pipelines={"orders": _load("orders")},
             polled=[PipelineTrigger(id=P1, name="orders")],
-            names_by_id={P1: "orders"},
             state=state,
         )
         main._creds_cache["orders"] = {}
@@ -782,7 +883,6 @@ class TestRunWorkflows:
         tick = main._Tick(
             pipelines={"orders": _load("orders")},
             polled=[PipelineTrigger(id=P1, name="orders")],
-            names_by_id={P1: "orders"},
             state=SchedulerState.load(str(self.state_dir)),
         )
         main._creds_cache["orders"] = {}

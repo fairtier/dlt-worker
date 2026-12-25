@@ -62,7 +62,9 @@ class TestNamesOnTheWire:
             "orders"
         )
 
-    def test_step_and_chain_names(self) -> None:
+    def test_step_and_chain_go_by_uid_only(self) -> None:
+        """A step and a chain keep the uid and nothing else: the slug the API
+        serves beside it passes to a new pipeline on a delete and re-create."""
         from dlt_worker.api_client import (
             _parse_transformation_record,
             _parse_workflow_record,
@@ -71,17 +73,21 @@ class TestNamesOnTheWire:
         wf = _parse_workflow_record(
             {
                 "id": "w1",
-                "steps": [
-                    {"kind": "pipeline", "refId": "p1", "refSlug": "orders"},
-                    {"position": 1, "kind": "pipeline", "refId": "p2"},
-                ],
+                "steps": [{"kind": "pipeline", "refId": "p1", "refSlug": "orders"}],
             }
         )
-        assert [s.ref_name for s in wf.steps] == ["orders", ""]
+        assert wf.steps[0].ref_id == "p1"
+        assert not hasattr(wf.steps[0], "ref_name")
         t = _parse_transformation_record(
-            {"id": "t1", "name": "marts", "triggerAfterPipelineSlug": "orders"}
+            {
+                "id": "t1",
+                "name": "marts",
+                "triggerAfterPipelineId": "p1",
+                "triggerAfterPipelineSlug": "orders",
+            }
         )
-        assert t.trigger_after_pipeline_name == "orders"
+        assert t.trigger_after_pipeline_id == "p1"
+        assert not hasattr(t, "trigger_after_pipeline_name")
 
 
 class TestCredentialDestinationParsing:
@@ -207,7 +213,7 @@ class TestReportPipelineRun:
 
     def test_success_returns_true(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         client._session = MagicMock()
         client._session.post.return_value = mock_resp
@@ -227,12 +233,60 @@ class TestReportPipelineRun:
         assert payload["pipelineId"] == "p1"
         assert payload["status"] == "success"
         assert payload["rowsLoaded"] == 42
-        # No name, no field: an API older than names sees what it always did.
+        # A file without dlt_name: no field. The slug is never sent: it
+        # passes to another pipeline on a delete and re-create.
+        assert "dltName" not in payload
         assert "pipelineSlug" not in payload
 
-        report.pipeline_name = "orders"
+        report.dlt_name = "pipeline_0123abcd"
         client.report_pipeline_run(report)
-        assert client._session.post.call_args.kwargs["json"]["pipelineSlug"] == "orders"
+        sent = client._session.post.call_args.kwargs["json"]
+        assert sent["dltName"] == "pipeline_0123abcd"
+        assert sent["pipelineId"] == "p1"
+        assert "pipelineSlug" not in sent
+
+    @pytest.mark.parametrize("code", ["not_found", "invalid_argument"])
+    def test_a_refusal_for_good_is_not_retried(self, code: str) -> None:
+        """NotFound is what a run gets whose dlt_name is not its uid's
+        pipeline's: sending it again fails the same way, and the API that
+        answered is not unhealthy."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": code, "message": "the run's dlt_name x is not that pipeline's"},
+            status_code=404 if code == "not_found" else 400,
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("refused")
+        )
+        report = PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+            dlt_name="x",
+        )
+
+        assert client.report_pipeline_run(report) is True
+        assert client.health_status()[0]
+
+    def test_an_unavailable_api_is_retried(self) -> None:
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": "unavailable"}, status_code=503
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("down")
+        )
+        report = PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+        )
+
+        assert client.report_pipeline_run(report) is False
 
     @staticmethod
     def _warned_report() -> PipelineRunReport:
@@ -638,7 +692,7 @@ class TestMalformedCentralResponses:
 
     def test_non_json_200_body_returns_none_and_unhealthy(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_resp.json.side_effect = ValueError("Expecting value: line 1 column 1")
         client._session = MagicMock()
@@ -669,7 +723,7 @@ class TestMalformedCentralResponses:
 
     def test_transformations_non_json_body_returns_empty(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_resp.json.side_effect = ValueError("not json")
         client._session = MagicMock()
