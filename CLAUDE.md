@@ -56,7 +56,8 @@ src/dlt_worker/       # Application source
   paginator_fallback.py   # Notices per resource when dlt fell back to reading a single page (no paginator set); the run report carries it as a `paginator_fallback` warning
   source_test.py      # "Test connection" probes (duckdb, sql_database, rest_api): read at most a row/page per table or resource, land nothing, scrubbed messages (README "Source tests")
   run_isolation.py    # Subprocess-per-run for pipelines AND dbt: releases post-run memory, contains OOM kills, keeps dlt out of the poll loop, and kills a run's whole process group at its deadline
-  memory.py           # release_memory(): gc + Arrow pool + glibc malloc_trim. Three holders, three separate asks — freeing one does not free the others
+  memory.py           # release_memory(): gc + Arrow pool + glibc malloc_trim. Three holders, three separate asks — freeing one does not free the others. Also the cgroup's limit and anon, which the merge and the extract budget from
+  sql_chunks.py       # sql_database chunks sized by bytes from the cgroup's free memory, not dlt's fixed 50,000 rows; source_config.chunk_size is the cap (README "Supported source types")
   transformation_runner.py  # dbt transformation execution: clone, profile, allowlisted env, the dbt-oss binary as a subprocess (child process only)
   dbt_runner.py       # Runs dbt in a container of its own: the server and one-run process there, and the worker's side that sends the checkout. Server half stays import-light: it never exits
   catalog_token.py    # dbt's own short-lived catalog token: reads it, checks access before a run, explains a run that outlived it. Never falls back to the OAuth client

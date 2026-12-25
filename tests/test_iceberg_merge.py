@@ -25,7 +25,7 @@ from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownExcept
 from pyiceberg.manifest import DataFileContent
 from pyiceberg.table import Table, Transaction
 
-from dlt_worker import iceberg_merge, iceberg_stream
+from dlt_worker import iceberg_merge, iceberg_stream, memory
 from tests._patching import patched_dlt
 from tests.test_iceberg_merge_guard import _delete, _read
 
@@ -878,7 +878,7 @@ def test_key_budget_uses_cgroup_anon(
     (tmp_path / "memory.stat").write_text(
         f"anon {200 * iceberg_merge.MIB}\nfile {300 * iceberg_merge.MIB}\n"
     )
-    monkeypatch.setattr(iceberg_merge, "CGROUP", tmp_path)
+    monkeypatch.setattr(memory, "CGROUP", tmp_path)
     expected = (640 - 200 - 240 - 65) * iceberg_merge.MIB / 3.5
     assert iceberg_merge.key_budget() == int(expected)
     (tmp_path / "memory.stat").write_text(f"anon {600 * iceberg_merge.MIB}\n")

@@ -14,6 +14,7 @@
 #   run.sh nested-verify <rounds> <orders> <changes>
 #   run.sh sts <seconds>              a warehouse `short` whose vended
 #                                     credentials last that long (WAREHOUSE=short)
+#   run.sh probe <table> <backend> <chunk> <read|extract|normalize>   what a chunk holds
 #   run.sh reset                      drop the destination tables and dlt state
 #   run.sh down                       remove everything, volumes included
 #
@@ -77,7 +78,7 @@ worker() {
     -e BENCH_DATASET="$BENCH" -e BENCH_TABLES="${TABLES:-orders}" \
     ${LOAD_WORKERS:+-e LOAD__WORKERS="$LOAD_WORKERS"} -e BENCH_TRACE="${BENCH_TRACE:-}" \
     -e SOURCE_URL=postgresql://postgres:postgres@source:5432/shop \
-    --entrypoint python "$IMAGE" /bench/bench.py "$@"
+    --entrypoint python "$IMAGE" "/bench/${SCRIPT:-bench.py}" "$@"
 }
 
 case ${1:-} in
@@ -153,6 +154,12 @@ case ${1:-} in
           "aws-secret-access-key": "minio-root-password"}}'
     echo
     ;;
+  probe)
+    # What one table's extract holds (extract_probe.py), outside a limit
+    # unless MEMORY is given.
+    shift
+    MEMORY=${MEMORY_PROBE:-4g} SCRIPT=extract_probe.py worker "$@" 2>&1 | grep '^PROBE\|^EXTRACT_PEAK\|Error\|Killed' | tee -a results.log
+    ;;
   reset)
     # Drop the destination table and the pipeline's state, keep the source.
     worker drop || true
@@ -166,6 +173,6 @@ case ${1:-} in
     docker volume ls -q | grep '^pg-merge-bench-state-' | xargs -r docker volume rm -f >/dev/null
     ;;
   *)
-    sed -n '2,29p' "$0"; exit 2
+    sed -n '2,30p' "$0"; exit 2
     ;;
 esac

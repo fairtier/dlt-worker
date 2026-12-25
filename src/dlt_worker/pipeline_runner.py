@@ -8,7 +8,7 @@ import os
 import re
 import traceback
 import uuid
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -244,18 +244,21 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
     # the whole connection URL in its message), and a span's recorded
     # exception is not something _scrub_credentials can reach. The one
     # message that lands on a span is the scrubbed one, set by hand.
-    with telemetry.tracer.start_as_current_span(
-        "dlt_worker.pipeline.execute",
-        attributes={
-            telemetry.ATTR_PIPELINE_ID: cfg.id,
-            telemetry.ATTR_PIPELINE_NAME: cfg.name,
-            telemetry.ATTR_SOURCE_TYPE: cfg.source_type,
-            telemetry.ATTR_DATASET: cfg.dataset_name,
-            telemetry.ATTR_WRITE_DISPOSITION: cfg.write_disposition,
-        },
-        record_exception=False,
-        set_status_on_exception=False,
-    ) as span:
+    with (
+        telemetry.tracer.start_as_current_span(
+            "dlt_worker.pipeline.execute",
+            attributes={
+                telemetry.ATTR_PIPELINE_ID: cfg.id,
+                telemetry.ATTR_PIPELINE_NAME: cfg.name,
+                telemetry.ATTR_SOURCE_TYPE: cfg.source_type,
+                telemetry.ATTR_DATASET: cfg.dataset_name,
+                telemetry.ATTR_WRITE_DISPOSITION: cfg.write_disposition,
+            },
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span,
+        _sql_writer_buffers(cfg),
+    ):
         try:
             fallbacks: paginator_fallback.FallbackWatch | None = None
             if cfg.source_type == "rest_api":
@@ -558,6 +561,7 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
 
     src_cfg = cfg.source_config
     backend = _sql_database_backend(cfg)
+    sizing = _sql_database_chunking(cfg)
 
     # Detailed per-table config with optional incremental loading
     tables_config = src_cfg.get("tables_config")
@@ -594,7 +598,10 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
             )
 
         source = sql_database(
-            credentials=connection_string, table_names=table_names, backend=backend
+            credentials=connection_string,
+            table_names=table_names,
+            backend=backend,
+            **sizing,
         )
 
         for tc in tables_config:
@@ -612,8 +619,57 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
     # Simple table list (full load)
     table_names = src_cfg.get("tables")
     return sql_database(
-        credentials=connection_string, table_names=table_names, backend=backend
+        credentials=connection_string,
+        table_names=table_names,
+        backend=backend,
+        **sizing,
     )
+
+
+def _sql_writer_buffers(cfg: PipelineConfig) -> AbstractContextManager[None]:
+    """dlt's writer buffers sized to the chunks for the run of a sql_database
+    pipeline (sql_chunks.writer_buffers), put back as they were after it."""
+    if cfg.source_type != "sql_database":
+        return nullcontext()
+    from dlt_worker.sql_chunks import writer_buffers
+
+    try:
+        name: str | None = dlt_pipeline_name(cfg)
+    except ValueError:
+        # Outside the run's error handling: run_pipeline refuses the name
+        # itself a moment later, with the message.
+        name = None
+    return writer_buffers(name)
+
+
+def _sql_database_chunking(cfg: PipelineConfig) -> dict[str, Any]:
+    """sql_database's chunks sized by bytes (sql_chunks), and at most
+    ``source_config.chunk_size`` rows when the pipeline sets one.
+
+    Without it the cap is dlt's own ``chunk_size``: its default of 50,000 or
+    dlt config (``SOURCES__SQL_DATABASE__CHUNK_SIZE``), which is not the
+    pipeline's and so is clamped without a warning.
+    """
+    from dlt_worker.sql_chunks import ByteBudgetTableLoader
+
+    chunk_size = cfg.source_config.get("chunk_size")
+    if chunk_size is None:
+        return {"table_loader_class": ByteBudgetTableLoader}
+    if (
+        isinstance(chunk_size, bool)
+        or not isinstance(chunk_size, int)
+        or chunk_size < 1
+    ):
+        raise ValueError(
+            f"Pipeline {cfg.name!r}: source_config.chunk_size must be a positive"
+            f" integer, not {chunk_size!r}"
+        )
+    return {
+        "chunk_size": chunk_size,
+        "table_loader_class": ByteBudgetTableLoader.loader_class(
+            explicit_chunk_size=True
+        ),
+    }
 
 
 # How sql_database reads rows. Absent means sqlalchemy, permanently: a table one
