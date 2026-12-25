@@ -302,6 +302,8 @@
         "headers": {
           "\u003c\u003c": "a",
           "=": "b",
+          "yes": "y",
+          "1:20": "t",
           "x": {
             "\u003c\u003c": "c"
           }
@@ -316,7 +318,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: rest_api\nsource_config:\n    client:\n        base_url: https://example.com\n        headers:\n            \"\u003c\u003c\": a\n            \"=\": b\n            x:\n                \"\u003c\u003c\": c\n    resources:\n        - endpoint:\n            path: r\n          name: r\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: rest_api\nsource_config:\n    client:\n        base_url: https://example.com\n        headers:\n            \"1:20\": t\n            \"\u003c\u003c\": a\n            \"=\": b\n            x:\n                \"\u003c\u003c\": c\n            \"yes\": \"y\"\n    resources:\n        - endpoint:\n            path: r\n          name: r\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": null
   },
   {
