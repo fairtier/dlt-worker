@@ -66,7 +66,7 @@ def check(pipeline: Any, resources: list[Any]) -> None:
     named = [r for r in resources if isinstance(r.table_name, str)]
     if not named:
         return
-    client = pipeline.destination_client()
+    client = _destination_client(pipeline)
     naming = client.schema.naming
     prefixes = tuple(
         f"{naming.normalize_table_identifier(resource.table_name)}{naming.PATH_SEPARATOR}"
@@ -91,6 +91,44 @@ def check(pipeline: Any, resources: list[Any]) -> None:
                 unmergeable.append(".".join(identifier))
     if unmergeable:
         raise NestedMergeError(_message(sorted(unmergeable)))
+
+
+def _destination_client(pipeline: Any) -> Any:
+    """The pipeline's destination client, also before it has a schema.
+
+    The guard runs before dlt has read the source, so a new pipeline (or one
+    whose state was lost) has no schema yet. dlt's ``destination_client()``
+    then makes one named exactly like the pipeline, which fails for any name
+    that isn't a Python identifier (``merge-check``, ``Orders 2024``), and every
+    run of such a pipeline with merge failed before it started. A run itself
+    names such a schema after the pipeline name normalized
+    (``make_schema_with_default_name`` in ``dlt.extract.extract``), so the guard
+    normalizes it too; the name affects neither the naming nor the dataset. Only naming and
+    the dataset are read from it, and it is not kept.
+    """
+    if pipeline.default_schema_name:
+        return pipeline.destination_client()
+
+    from dlt.common.configuration import inject_section
+    from dlt.common.configuration.specs.config_section_context import (
+        ConfigSectionContext,
+    )
+    from dlt.common.schema import Schema
+    from dlt.common.schema.utils import normalize_schema_name
+
+    # Pipeline.destination_client() of dlt 1.34 step by step, with private
+    # methods (_maybe_destination_capabilities, _get_destination_clients):
+    # re-diff on a dlt bump. The tests of an unnamed-identifier merge fail if
+    # they move.
+    section = ConfigSectionContext(
+        pipeline_name=pipeline.pipeline_name,
+        sections=(),
+        merge_style=ConfigSectionContext.prefer_existing,
+    )
+    with inject_section(section):
+        with pipeline._maybe_destination_capabilities():
+            schema = Schema(normalize_schema_name(pipeline.pipeline_name))
+        return pipeline._get_destination_clients(schema)[0]
 
 
 def _has_empty(table: Any, column: str) -> bool:

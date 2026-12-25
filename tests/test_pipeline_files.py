@@ -153,6 +153,24 @@ def test_missing_checkout_is_an_error(tmp_path: Path) -> None:
     assert result.configs == []
 
 
+def test_reads_the_dlt_name(tmp_path: Path) -> None:
+    d = _checkout(tmp_path)
+    (d / "p.yaml").write_text(
+        "id: 00000000-0000-4000-8000-000000000003\nname: merge-0.27-check\n"
+        "dlt_name: pipeline_00000000000040008000000000000003\n"
+        "source_type: rest_api\ndataset_name: raw\n"
+    )
+    cfg = load_pipeline_configs(str(tmp_path)).configs[0]
+    assert cfg.name == "merge-0.27-check"
+    assert cfg.dlt_name == "pipeline_00000000000040008000000000000003"
+
+
+def test_a_file_without_a_dlt_name_has_none(tmp_path: Path) -> None:
+    d = _checkout(tmp_path)
+    (d / "minimal.yaml").write_text(_MINIMAL_YAML)
+    assert load_pipeline_configs(str(tmp_path)).configs[0].dlt_name == ""
+
+
 def test_name_falls_back_to_file_stem(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
     (d / "fallback.yaml").write_text(

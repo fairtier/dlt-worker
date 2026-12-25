@@ -61,6 +61,12 @@ class PipelineConfig:
     write_disposition: Literal["skip", "append", "replace", "merge"]
     enabled: bool
     merge_strategy: str = ""
+    # The name dlt knows the pipeline by: its working directory, the state it
+    # restores from the destination (incremental cursors included) and, for a
+    # source without a schema of its own, the schema. Fixed when the pipeline
+    # is created, so a rename keeps all of that; "" when the file has none
+    # (see pipeline_runner.dlt_pipeline_name).
+    dlt_name: str = ""
     trigger_now: bool = False
     pending_run_id: str = ""
     last_run_at: datetime | None = None

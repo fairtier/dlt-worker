@@ -335,6 +335,24 @@ the list entries (see below).
 Why and how it is checked:
 [`iceberg_merge_guard.py`](./src/dlt_worker/iceberg_merge_guard.py).
 
+## Pipeline names
+
+dlt keeps a pipeline's working directory (`$DLT_STATE_DIR/<name>`), the state it
+restores from the destination (incremental cursors included) and, for a source
+without a schema of its own (`filesystem`, `google_sheets`), the schema under the
+pipeline's name, and it refuses a name with `. % { }` and other characters a file
+name can't have (`PV1100`). So the worker does not give dlt the display name
+(`name:`) but `dlt_name:` from the file (0.28.0). workspace-api writes it when it
+creates a pipeline, `pipeline_<the id as 32 hex digits>`, and never changes it, so
+renaming a pipeline keeps its state. A pipeline that existed before keeps the
+display name it ran under as its `dlt_name`.
+
+A file without `dlt_name` (written by hand, or by an older workspace-api) runs
+under its display name, as before, when dlt accepts that as a name, and otherwise
+under `pipeline_<id hex>`. Never change the line of a pipeline that has run: under
+another name dlt finds no state, and an incremental pipeline loads everything
+again. A `dlt_name` dlt refuses fails the run and says so.
+
 ## Switching a pipeline with nested data to merge
 
 A list inside a row becomes a table of its own (`orders__items`). If append or
@@ -360,6 +378,11 @@ Two cases this does not cover:
 - A pipeline that already failed this way on worker 0.20.1 or older has a merge
   waiting, which fails every later run, append and replace included. It needs a new
   pipeline too.
+
+Before 0.28.0 the check itself failed every merge run of a pipeline whose dlt name
+is not a Python identifier (`merge-check`, `NYC Taxi Trips`) and that had no schema
+yet, a new one or one whose state was lost, with dlt's `InvalidSchemaName`. It
+now names the schema it reads with the pipeline name normalized, as a run does.
 
 Why: [`nested_merge_guard.py`](./src/dlt_worker/nested_merge_guard.py).
 

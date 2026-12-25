@@ -25,6 +25,7 @@ from dlt_worker.pipeline_runner import (
     _rows_to_records,
     _scrub_credentials,
     _spreadsheet_id,
+    dlt_pipeline_name,
     run_pipeline,
 )
 
@@ -1486,3 +1487,37 @@ class TestPublicHttpFilesystemSource:
 
         with pytest.raises(ValueError, match="access_key_id"):
             _build_filesystem_source(cfg)
+
+
+class TestDltPipelineName:
+    """The name dlt gets is never just what the Console shows."""
+
+    _ID = "3f2b8c1e-0a4d-4b1e-9d3a-2c5e7f9a1b3d"
+
+    def test_the_files_own(self) -> None:
+        cfg = _make_config(id=self._ID, name="Orders", dlt_name="pipeline_abc")
+        assert dlt_pipeline_name(cfg) == "pipeline_abc"
+
+    @pytest.mark.parametrize(
+        "name", ["merge-check", "NYC Taxi Trips", "Basic Auth test", "test"]
+    )
+    def test_without_one_the_display_name_it_ran_under(self, name: str) -> None:
+        assert dlt_pipeline_name(_make_config(id=self._ID, name=name)) == name
+
+    @pytest.mark.parametrize("name", ["merge-0.27-check", "50%", "CON", "trail "])
+    def test_without_one_and_a_name_dlt_refuses_the_ids(
+        self, name: str, tmp_path: Any
+    ) -> None:
+        cfg = _make_config(id=self._ID, name=name)
+        # What workspace-api's IDDltName and migration 000013 derive.
+        assert dlt_pipeline_name(cfg) == "pipeline_3f2b8c1e0a4d4b1e9d3a2c5e7f9a1b3d"
+        dlt.pipeline(
+            pipeline_name=dlt_pipeline_name(cfg),
+            destination="filesystem",
+            pipelines_dir=str(tmp_path),
+        )
+
+    def test_one_dlt_refuses_is_an_error(self) -> None:
+        cfg = _make_config(id=self._ID, name="Orders", dlt_name="a.b")
+        with pytest.raises(ValueError, match="put back the dlt_name"):
+            dlt_pipeline_name(cfg)
