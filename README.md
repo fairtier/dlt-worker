@@ -621,6 +621,48 @@ REST calls with `urllib`.
 The worker refuses to start in pod mode when a required one is missing, or when
 `TRANSFORMATION_RUN_TIMEOUT_SECONDS` is 0: the token has to end.
 
+### Checking that dbt can't read the worker's secrets
+
+From 0.30.0, in the worker container of a running worker:
+
+```bash
+kubectl -n fairtier-system exec dlt-worker-0 -c dlt-worker -- python -m dlt_worker.probes dbt-isolation
+```
+
+It builds a dbt project of its own exactly where this worker builds
+transformations (a run pod in pod mode, the dbt container with `DBT_RUNNER_ADDR`)
+and asks from inside that build whether it can read the age key, the pipeline
+files, the dlt state, the worker's Kubernetes token, the `dlt-oidc` client (in
+dbt's environment or as the catalog client in its profile), the runner's own
+environment, and the storage key, git token and database password of the worker's
+environment. Each check is a singular test with `severity: warn` that returns a row
+only if the build read the thing's content, so only a test status comes back, and
+the probe prints nothing else: no content, no dbt output, no test messages. Three
+controls have to read (a file every container has, `PATH`, the run's own profile),
+or there is no answer. The `worker` column says whether the worker container has the
+thing at all.
+
+| Exit | Last line |
+| ---- | --------- |
+| 0 | `RESULT: isolated: ...` |
+| 1 | `RESULT: not isolated: ...`, naming what the build read; also when dbt runs in the worker's own container |
+| 2 | `no valid answer ...`: the run failed, a control didn't read, or a check didn't answer |
+
+What the checks had to learn: dbt-oss v2 reports a test whose query errors and
+one that returns rows both as `fail` with the same message, so the tests warn
+instead of failing. `count(*)` over a file doesn't open it, so a check needs
+content (`octet_length(content) > 0`). And `read_text` fails on the first file
+that isn't UTF-8, such as `.git/index` in the checkouts, so the checks use
+`read_blob`. An error on a single file is a refused read (`not readable`); on a
+directory it says nothing about the other files there, so it is `no answer`.
+
+In pod mode the probe makes one run Job like a transformation does and deletes it
+afterwards, also when the `kubectl exec` session drops. The worker deletes every
+run Job before it starts a transformation, so a transformation starting meanwhile
+ends the probe's run: that gives exit 2, and running it again is enough. The dbt
+container takes one run at a time, so there a transformation starting during the
+probe waits for it and fails after a minute: run it when none is due.
+
 ### When the catalog restarts during a run
 
 DuckDB repeats a failed request for about half a second. If that isn't enough, the
