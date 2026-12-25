@@ -89,6 +89,10 @@ class Entry:
     # Failed central attempts so far: a workflow is held back from running
     # again for a bounded number of them (main._run_due_workflows).
     attempts: int = 0
+    # When a flush last tried it (0: never): the flush goes least recently
+    # tried first, so one report that keeps failing cannot hold back the
+    # ones behind it.
+    tried_at: float = 0.0
     size: int = 0
 
     @property
@@ -128,12 +132,17 @@ class ReportOutbox:
         """Oldest first: the order they are sent in."""
         return sorted(self._entries.values(), key=lambda e: e.saved_at)
 
+    def due(self) -> list[Entry]:
+        """The order a flush sends them in: least recently tried first,
+        then oldest."""
+        return sorted(self._entries.values(), key=lambda e: (e.tried_at, e.saved_at))
+
     def run_ids(self) -> set[str]:
         return {e.run_id for e in self._entries.values()}
 
     def workflow_entry(self, workflow_id: str) -> Entry | None:
-        """The undelivered final report of a run of this workflow, if any."""
-        for entry in self.entries():
+        """The newest undelivered final report of a run of this workflow."""
+        for entry in reversed(self.entries()):
             report = entry.report
             if (
                 entry.kind == WORKFLOW
@@ -223,6 +232,7 @@ class ReportOutbox:
                 "central": entry.central,
                 "saved_at": entry.saved_at,
                 "attempts": entry.attempts,
+                "tried_at": entry.tried_at,
                 "report": asdict(entry.report),
             },
             sort_keys=True,
@@ -344,4 +354,5 @@ def _decode(data: dict[str, Any]) -> Entry:
         central=bool(data["central"]),
         saved_at=float(data["saved_at"]),
         attempts=int(data.get("attempts", 0)),
+        tried_at=float(data.get("tried_at", 0.0)),
     )

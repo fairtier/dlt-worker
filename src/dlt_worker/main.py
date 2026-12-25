@@ -2004,23 +2004,39 @@ def _as_result(result: object) -> ReportResult:
 
 def _flush_outbox(client: APIClient) -> None:
     """Send the final reports earlier ticks (or the last worker) could not
-    deliver, oldest first, one attempt each.
+    deliver, one attempt each, least recently tried first.
 
     Until the API takes or refuses one, or the database writes it, it stays.
     The first transient miss of a store ends that store's turn for this
     flush: when the database or the API is down, the rest would only fail
-    the same way, each after its own timeout.
+    the same way, each after its own timeout. The order is what keeps that
+    fair: a report that keeps failing while the API is up (an error the API
+    does not call permanent) was just tried, so it goes to the back, and
+    the next flush tries the others first.
+
+    Never raises: one entry the worker cannot send (a bug, a file it cannot
+    make sense of) must not stop startup or the tick.
     """
     _outbox.prune()
     local, central = True, True
-    for entry in _outbox.entries():
-        if not (local or central):
+    for entry in _outbox.due():
+        if not (local or central) or _shutdown:
             break
-        if _shutdown:
-            break
-        local_result, central_result = _send_entry(
-            entry, client, 1, local=local, central=central
-        )
+        if not ((entry.local and local) or (entry.central and central)):
+            continue  # what it owes waits for the store's next turn
+        entry.tried_at = time.time()
+        try:
+            local_result, central_result = _send_entry(
+                entry, client, 1, local=local, central=central
+            )
+        except Exception:
+            logger.exception(
+                "Could not send the kept final report of %s run %s",
+                entry.kind,
+                entry.run_id,
+            )
+            _outbox.save(entry)
+            continue
         if local_result is ReportResult.TRANSIENT:
             local = False
         if central_result is ReportResult.TRANSIENT:

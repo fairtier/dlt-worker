@@ -2574,3 +2574,58 @@ class TestUndeliveredFinalReports:
         client.report_pipeline_run.return_value = ReportResult.DELIVERED
         main._flush_outbox(client)
         assert main._outbox.run_ids() == {"kept-1"}  # its local write still owed
+
+    def test_one_report_that_keeps_failing_does_not_block_the_rest(self) -> None:
+        """The API is up but keeps failing one report with an error it does
+        not call permanent (``internal``, say). The flush still stops at the
+        first miss, but that report was just tried, so the next flush tries
+        the others first: they land, and the poison one is still sent."""
+
+        def report(n: int) -> PipelineRunReport:
+            return PipelineRunReport(
+                pipeline_id=P1,
+                status="success",
+                started_at="",
+                completed_at="",
+                run_id=f"run-{n}",
+            )
+
+        for n in range(3):
+            main._outbox.put(
+                report_outbox.Entry(
+                    report_outbox.PIPELINE, report(n), local=False, central=True
+                )
+            )
+        client = MagicMock()
+        client.report_pipeline_run.side_effect = lambda r: (
+            ReportResult.TRANSIENT if r.run_id == "run-0" else ReportResult.DELIVERED
+        )
+
+        for _ in range(3):
+            main._flush_outbox(client)
+
+        assert main._outbox.run_ids() == {"run-0"}
+        sent = [c[0][0].run_id for c in client.report_pipeline_run.call_args_list]
+        assert sent.count("run-0") >= 2  # still sent, every turn it gets
+
+    def test_a_report_that_cannot_be_sent_does_not_stop_the_flush(self) -> None:
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.PIPELINE,
+                PipelineRunReport(
+                    pipeline_id=P1,
+                    status="success",
+                    started_at="",
+                    completed_at="",
+                    run_id="run-x",
+                ),
+                local=False,
+                central=True,
+            )
+        )
+        client = MagicMock()
+        client.report_pipeline_run.side_effect = RuntimeError("bug")
+
+        main._flush_outbox(client)  # does not raise
+
+        assert main._outbox.run_ids() == {"run-x"}
