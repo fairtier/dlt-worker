@@ -270,6 +270,56 @@
     }
   },
   {
+    "name": "duckdb multi-line query starting with a line separator",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "tables": [
+        {
+          "name": "a",
+          "query": "\u2028SELECT 1\nFROM src.a"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\\LSELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        "\u2028SELECT 1\nFROM src.a"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "rest_api: YAML 1.1 special keys",
+    "source_type": "rest_api",
+    "source_config": {
+      "client": {
+        "base_url": "https://example.com",
+        "headers": {
+          "\u003c\u003c": "a",
+          "=": "b",
+          "x": {
+            "\u003c\u003c": "c"
+          }
+        }
+      },
+      "resources": [
+        {
+          "name": "r",
+          "endpoint": {
+            "path": "r"
+          }
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: rest_api\nsource_config:\n    client:\n        base_url: https://example.com\n        headers:\n            \"\u003c\u003c\": a\n            \"=\": b\n            x:\n                \"\u003c\u003c\": c\n    resources:\n        - endpoint:\n            path: r\n          name: r\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": null
+  },
+  {
     "name": "sql_database: no binding",
     "source_type": "sql_database",
     "source_config": {
