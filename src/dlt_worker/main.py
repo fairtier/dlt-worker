@@ -705,31 +705,34 @@ def _one_file_per_id(
     A copied file (``cp orders.yaml orders-copy.yaml``) is not a second
     pipeline: workspace-api does not import it and removes it at its next
     converge. Until then, running both would load twice into one dlt state.
-    The file at the name the API serves for the id (``served``) is kept,
-    else, with no poll, the first by path.
+    The file at the name the API serves for the id is kept; with no served
+    name (an older API, an outage), the shortest stem, which is the original
+    rather than a copy named after it.
     """
-    preferred = {c.id for c in configs if c.id and served.get(c.id) == c.name}
-    seen: dict[str, str] = {}
+    winner: dict[str, PipelineConfig] = {}
+    for cfg in configs:
+        if not cfg.id:
+            continue
+        best = winner.get(cfg.id)
+        if best is None or _better_file(cfg, best, served.get(cfg.id, "")):
+            winner[cfg.id] = cfg
     kept: list[PipelineConfig] = []
     for cfg in configs:
-        if cfg.id in preferred and served.get(cfg.id) != cfg.name:
+        if cfg.id and winner[cfg.id] is not cfg:
             logger.warning(
                 "Pipeline file %s carries the id of %s — not running it",
                 cfg.name,
-                served[cfg.id],
+                winner[cfg.id].name,
             )
             continue
-        if cfg.id and cfg.id in seen:
-            logger.warning(
-                "Pipeline file %s carries the id of %s — not running it",
-                cfg.name,
-                seen[cfg.id],
-            )
-            continue
-        if cfg.id:
-            seen[cfg.id] = cfg.name
         kept.append(cfg)
     return kept
+
+
+def _better_file(cfg: PipelineConfig, best: PipelineConfig, served: str) -> bool:
+    if (cfg.name == served) != (best.name == served):
+        return cfg.name == served
+    return (len(cfg.name), cfg.name) < (len(best.name), best.name)
 
 
 def _is_poll_of(p: PipelineTrigger, cfg: PipelineConfig) -> bool:

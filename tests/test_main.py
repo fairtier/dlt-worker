@@ -814,6 +814,16 @@ class TestRunDuePipelinesFiles:
         assert main._run_due_pipelines(client) == {"orders"}
         assert mock_run.call_count == 1
 
+        # No served name (an older API): the original, not the copy that
+        # sorts before it.
+        main._last_failure_at.clear()
+        mock_run.reset_mock()
+        old_api = self._client(
+            [_make_trigger(id=P1, trigger_now=True, pending_run_id="r2")]
+        )
+        assert main._run_due_pipelines(old_api) == {"orders"}
+        assert mock_run.call_count == 1
+
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
     def test_a_moved_file_keeps_its_schedule_during_an_outage(
