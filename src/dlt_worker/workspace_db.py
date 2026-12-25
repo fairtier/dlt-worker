@@ -15,14 +15,16 @@ never runs migrations and writes with explicit column lists only, so
 additive schema changes cannot break an older worker. Every write is
 fail-safe: a database error is logged loudly and swallowed — local
 recording must never skip or fail a run (degraded = central-only
-reporting, the pre-0.4.0 behavior). ``WORKSPACE_DB_URL`` unset = feature
-off entirely.
+reporting, the pre-0.4.0 behavior). A run's end write says whether it
+landed (``ReportResult``), so a final report kept in the worker's outbox
+(``report_outbox``) is written again until it does. ``WORKSPACE_DB_URL``
+unset = feature off entirely.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from typing import Any, LiteralString
 
@@ -34,6 +36,7 @@ from psycopg.types.json import Jsonb
 from dlt_worker import config, telemetry
 from dlt_worker.api_client import (
     PipelineRunReport,
+    ReportResult,
     TransformationRunReport,
     WorkflowRunReport,
     WorkflowStepRunReport,
@@ -119,7 +122,8 @@ class WorkspaceRecorder:
         operation: str,
         without_new_column: tuple[LiteralString, tuple[Any, ...]] | None = None,
     ) -> int | None:
-        """Run one statement; returns the affected row count, None on error.
+        """Run one statement; returns the affected row count, None on error
+        (``_write`` for what kind of error).
 
         ``desc`` identifies the individual write for the log (it carries the
         run id); ``operation`` is its low-cardinality kind, for the span and
@@ -127,13 +131,45 @@ class WorkspaceRecorder:
         a newer workspace-api migration adds: a worker can run against a
         database that has not got it yet, and the run row must still land.
         """
+        result = self._write(query, params, desc, operation, without_new_column)
+        return result if isinstance(result, int) else None
+
+    def _write(
+        self,
+        query: LiteralString,
+        params: tuple[Any, ...],
+        desc: str,
+        operation: str,
+        without_new_column: tuple[LiteralString, tuple[Any, ...]] | None = None,
+    ) -> int | Exception:
+        """``_execute``, returning the error instead of None."""
         if without_new_column is not None:
             try:
                 return self._execute_once(query, params, desc, operation, retry=True)
             except psycopg.errors.UndefinedColumn:
                 _log_missing_column_once(operation)
-                return self._execute(*without_new_column, desc, operation)
+                return self._write(*without_new_column, desc, operation)
         return self._execute_once(query, params, desc, operation, retry=False)
+
+    def _end_write(
+        self,
+        query: LiteralString,
+        params: tuple[Any, ...],
+        desc: str,
+        operation: str,
+        without_new_column: tuple[LiteralString, tuple[Any, ...]] | None = None,
+    ) -> ReportResult:
+        """A run's end write, as the outbox's retry decision: WRITTEN is
+        DELIVERED; a row the database refuses for its content (a constraint
+        or a value, SQLSTATE classes 23 and 22 — the pipeline row is gone,
+        say) is REJECTED and fails the same way every time; anything else
+        (no connection, a timeout) is TRANSIENT."""
+        result = self._write(query, params, desc, operation, without_new_column)
+        if isinstance(result, int):
+            return ReportResult.DELIVERED
+        if isinstance(result, (psycopg.IntegrityError, psycopg.DataError)):
+            return ReportResult.REJECTED
+        return ReportResult.TRANSIENT
 
     def _execute_once(
         self,
@@ -143,7 +179,7 @@ class WorkspaceRecorder:
         operation: str,
         *,
         retry: bool,
-    ) -> int | None:
+    ) -> int | Exception:
         with telemetry.tracer.start_as_current_span(
             "dlt_worker.workspace_db.write",
             kind=SpanKind.CLIENT,
@@ -176,7 +212,7 @@ class WorkspaceRecorder:
                     " centrally",
                     desc,
                 )
-                return None
+                return exc
             telemetry.workspace_db_operations.add(
                 1,
                 {
@@ -229,7 +265,9 @@ class WorkspaceRecorder:
             ),
         )
 
-    def record_pipeline_run_end(self, run_id: str, report: PipelineRunReport) -> None:
+    def record_pipeline_run_end(
+        self, run_id: str, report: PipelineRunReport
+    ) -> ReportResult:
         # Upsert, not UPDATE: if the start write failed (db blip), the end
         # write alone still leaves a complete row behind.
         values = (
@@ -244,7 +282,7 @@ class WorkspaceRecorder:
         # warnings is always written, [] included: a retried Run-now id
         # reuses its row, and must not keep the last attempt's warnings.
         warnings = Jsonb(run_warnings_json(report.warnings))
-        self._execute(
+        return self._end_write(
             """
             INSERT INTO pipeline_runs
                 (id, pipeline_id, status, started_at, completed_at,
@@ -303,13 +341,13 @@ class WorkspaceRecorder:
 
     def record_transformation_run_end(
         self, run_id: str, report: TransformationRunReport
-    ) -> None:
+    ) -> ReportResult:
         # model_results is a JSON string already. NULLIF keeps an empty
         # report out of the jsonb cast, and COALESCE turns that back into
         # an empty array — the column is NOT NULL, and a run that produced
         # no per-node results (a clone or profile failure, where the report
         # defaults to "") is exactly when this path is taken.
-        self._execute(
+        return self._end_write(
             """
             INSERT INTO transformation_runs
                 (id, transformation_id, status, started_at, completed_at,
@@ -346,14 +384,25 @@ class WorkspaceRecorder:
             operation="transformation_run_end",
         )
 
-    def finalize_stale_runs(self) -> None:
-        """Fail orphaned ``running`` rows older than 2 hours (periodic).
+    def finalize_stale_runs(
+        self, exclude: Collection[str] = ()
+    ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
+        """Fail orphaned ``running`` rows older than 2 hours (periodic), and
+        return each as the final report that says so.
 
         The central stuck-run sweep cannot see this database, so the worker
         finalizes its own orphans: all of them at startup
         (``claim_orphaned_runs``, no age margin — nothing can be in flight
         then), and these, older than 2 hours, between ticks — a backstop for
-        a startup claim that could not reach the database.
+        a startup claim that could not reach the database. The caller reports
+        the returned rows as it does the startup claim's, so the API raises
+        its usual failure notification for them too: failed here in SQL
+        alone, they would fail in silence, before the API's own sweep could
+        see them.
+
+        ``exclude`` is the run ids whose real final report the worker still
+        holds (``report_outbox``): their outcome is known and on its way, so
+        "worker restarted mid-run" would be a false guess.
 
         The 2-hour age is NOT a bound on how long a run may take: a pipeline
         run row stays ``running`` across all its attempts, each up to
@@ -374,49 +423,21 @@ class WorkspaceRecorder:
         worker pointed at the same database, a force-deleted pod). If they
         are, a live row older than 2 hours reads ``failed`` until its run's
         end write — an upsert of the real status — overwrites it.
+
+        A database error is logged and swallowed: ``([], [])``.
         """
-        # Two literal statements (not an f-string over the table name) so
-        # the SQL stays statically checkable.
-        sweeps: tuple[tuple[str, LiteralString], ...] = (
-            (
-                "pipeline_runs",
-                """
-                UPDATE pipeline_runs
-                   SET status = 'failed',
-                       completed_at = now(),
-                       error_message = 'worker restarted mid-run'
-                 WHERE status = 'running'
-                   AND started_at < now() - interval '2 hours'
-                """,
+        return self._fail_running(
+            exclude,
+            older_than="2 hours",
+            failure_log=(
+                "Workspace DB: the stale-run sweep could not fail the runs "
+                "left running — retrying at the next sweep"
             ),
-            (
-                "transformation_runs",
-                """
-                UPDATE transformation_runs
-                   SET status = 'failed',
-                       completed_at = now(),
-                       error_message = 'worker restarted mid-run'
-                 WHERE status = 'running'
-                   AND started_at < now() - interval '2 hours'
-                """,
-            ),
+            done_log="Finalized %d orphaned %s row(s) from a previous worker",
         )
-        for table, query in sweeps:
-            count = self._execute(
-                query,
-                (),
-                desc=f"stale-run sweep ({table})",
-                operation="stale_run_sweep",
-            )
-            if count:
-                logger.warning(
-                    "Finalized %d orphaned %s row(s) from a previous worker",
-                    count,
-                    table,
-                )
 
     def claim_orphaned_runs(
-        self,
+        self, exclude: Collection[str] = ()
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
         """At startup: fail EVERY ``running`` pipeline/transformation row,
         and return each as the final report that says so.
@@ -430,7 +451,9 @@ class WorkspaceRecorder:
         it ``running`` for the 2 h margin is not harmless: the API's
         ``TriggerPipeline`` answers Run now with the oldest pending-or-
         running run, so a dead row swallows every Run now until it is
-        failed, and the Console shows the dead run as running.
+        failed, and the Console shows the dead run as running. ``exclude``
+        as for ``finalize_stale_runs``: a run whose real report the worker
+        kept is not dead, only undelivered.
 
         One ``UPDATE ... RETURNING`` per table, so the claim is atomic: a
         row the API's stuck-run sweep failed first is no longer ``running``
@@ -450,6 +473,28 @@ class WorkspaceRecorder:
         A database error is logged and swallowed: ``([], [])``, and the
         periodic sweep fails the rows once they are 2 hours old.
         """
+        return self._fail_running(
+            exclude,
+            older_than=None,
+            failure_log=(
+                "Workspace DB: could not fail the runs a previous worker left "
+                "running — the periodic stale-run sweep will, after 2 hours"
+            ),
+            done_log="Failed %d %s row(s) a previous worker left running",
+        )
+
+    def _fail_running(
+        self,
+        exclude: Collection[str],
+        *,
+        older_than: str | None,
+        failure_log: str,
+        done_log: str,
+    ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
+        """Fail the ``running`` rows (started before ``older_than`` ago, when
+        given; never those in ``exclude``) and return them as reports."""
+        skip = sorted(exclude)
+        params = (older_than, older_than, skip)
         try:
             with self._connect() as conn:
                 pipeline_rows = conn.execute(
@@ -459,10 +504,13 @@ class WorkspaceRecorder:
                            completed_at = now(),
                            error_message = 'worker restarted mid-run'
                      WHERE status = 'running'
+                       AND (%s::interval IS NULL
+                            OR started_at < now() - %s::interval)
+                       AND id::text <> ALL(%s::text[])
                     RETURNING id::text, pipeline_id::text, started_at,
                               completed_at, rows_loaded
                     """,
-                    (),
+                    params,
                 ).fetchall()
                 transformation_rows = conn.execute(
                     """
@@ -471,19 +519,18 @@ class WorkspaceRecorder:
                            completed_at = now(),
                            error_message = 'worker restarted mid-run'
                      WHERE status = 'running'
+                       AND (%s::interval IS NULL
+                            OR started_at < now() - %s::interval)
+                       AND id::text <> ALL(%s::text[])
                     RETURNING id::text, transformation_id::text, started_at,
                               completed_at, commit_sha, models_total,
                               models_failed, tests_total, tests_failed,
                               model_results::text
                     """,
-                    (),
+                    params,
                 ).fetchall()
         except Exception:
-            logger.warning(
-                "Workspace DB: could not fail the runs a previous worker left "
-                "running — the periodic stale-run sweep will, after 2 hours",
-                exc_info=True,
-            )
+            logger.warning(failure_log, exc_info=True)
             return [], []
         pipelines = [
             PipelineRunReport(
@@ -521,11 +568,7 @@ class WorkspaceRecorder:
             ("transformation_runs", len(transformations)),
         ):
             if count:
-                logger.warning(
-                    "Failed %d %s row(s) a previous worker left running",
-                    count,
-                    table,
-                )
+                logger.warning(done_log, count, table)
         return pipelines, transformations
 
     def _workflow_tables_present(self) -> bool:
@@ -552,8 +595,12 @@ class WorkspaceRecorder:
             return False
         return bool(row and row[0])
 
-    def orphaned_workflow_runs(self) -> list[WorkflowRunReport]:
-        """Every ``running`` workflow run, as the report that fails it.
+    def orphaned_workflow_runs(
+        self, exclude: Collection[str] = ()
+    ) -> list[WorkflowRunReport]:
+        """Every ``running`` workflow run, as the report that fails it — but
+        those in ``exclude``, whose real final report the worker still holds
+        (``report_outbox``).
 
         For startup only (``main._finalize_orphaned_workflow_runs`` sends
         them through ``ReportWorkflowRun``, so the API's failed transition
@@ -577,9 +624,10 @@ class WorkspaceRecorder:
                     SELECT id::text, workflow_id::text, trigger, started_at
                       FROM workflow_runs
                      WHERE status = 'running'
+                       AND id::text <> ALL(%s::text[])
                      ORDER BY created_at
                     """,
-                    (),
+                    (sorted(exclude),),
                 ).fetchall()
                 if not runs:
                     return []

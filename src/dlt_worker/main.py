@@ -19,7 +19,7 @@ from typing import Any
 
 from croniter import croniter
 
-from dlt_worker import config, iceberg_stream, telemetry, workspace_db
+from dlt_worker import config, iceberg_stream, report_outbox, telemetry, workspace_db
 from dlt_worker.api_client import (
     APIClient,
     PipelineConfig,
@@ -35,6 +35,7 @@ from dlt_worker.api_client import (
 )
 from dlt_worker.health import start_health_server
 from dlt_worker.pipeline_files import load_pipeline_configs
+from dlt_worker.report_outbox import Entry, ReportOutbox
 from dlt_worker.run_isolation import (
     run_pipeline_isolated,
     run_source_test_isolated,
@@ -134,13 +135,17 @@ def _state_key(cfg: PipelineConfig) -> str:
 # landed, so a flapping API cannot make a scheduled workflow fire every tick.
 _workflow_started_at: dict[str, datetime] = {}
 
-# Workflows: final reports the API did not take, per workflow id, with the
-# number of delivery attempts so far. Flushed before every GetWorkflowConfigs
-# — until one lands, the server still shows the run as running (and withholds
-# the workflow from GetWorkflowConfigs), so it is held back here as well.
-# Only transient failures are kept: a report the API rejected for good
-# (InvalidArgument, NotFound) fails the same way every time and is dropped.
-_unsent_workflow_reports: dict[str, tuple[WorkflowRunReport, int]] = {}
+# Final reports (pipeline, transformation, workflow) not delivered yet, by
+# run id: each is kept here before its end write and its report are tried,
+# and removed once both landed or were refused for good (report_outbox).
+# Sent again at startup and at the start of every tick (_flush_outbox). In
+# memory until run() opens the one on the worker's volume.
+_outbox = ReportOutbox()
+# A workflow whose last run's final report is still undelivered is held back
+# — the server may still show that run pending, and running now could run
+# one Run-now twice — but only for this many failed attempts: a report the
+# API keeps failing must not stop the workflow for good. The report itself
+# is still sent until it lands.
 _WORKFLOW_REPORT_MAX_ATTEMPTS = 10
 
 
@@ -308,6 +313,7 @@ def run() -> None:
     _recorder = workspace_db.from_env()
     if _recorder:
         logger.info("Local-first run recording enabled (workspace database)")
+    _open_outbox()
 
     # Only the process that actually runs dlt needs the patch, and with
     # subprocess isolation that is the child — run_isolation applies it
@@ -337,9 +343,12 @@ def run() -> None:
             "tenant-bound auth"
         )
 
-    # Runs first, workflow runs second: an interrupted step's own run then
-    # already reads failed when the workflow run's final report (naming that
-    # run, failed) goes out and raises the workflow notification.
+    # What the last worker knew but could not deliver goes first: those runs
+    # are not orphans, and the claims below leave them alone. Runs next,
+    # workflow runs last: an interrupted step's own run then already reads
+    # failed when the workflow run's final report (naming that run, failed)
+    # goes out and raises the workflow notification.
+    _flush_outbox(client)
     _finalize_orphaned_runs(client)
     _finalize_orphaned_workflow_runs(client)
     _delete_leftover_run_jobs()
@@ -357,7 +366,7 @@ def run() -> None:
         _tick(client)
 
         if _recorder and time.monotonic() - last_sweep >= _STALE_SWEEP_INTERVAL:
-            _recorder.finalize_stale_runs()
+            _sweep_stale_runs(client)
             last_sweep = time.monotonic()
 
         # Sleep in small increments to respond to shutdown quickly — and to
@@ -446,6 +455,7 @@ def _poll_and_run(client: APIClient) -> None:
     transformations this tick, and a transformation a workflow already ran is
     not run again by its own schedule or chain.
     """
+    _flush_outbox(client)
     tick = _Tick()
     _run_due_pipelines(client, tick)
     transformations = _fetch_transformation_configs(client)
@@ -1109,11 +1119,14 @@ def _execute_transformation(
             span.set_status(telemetry.error_status(report.error_message))
         telemetry.record_transformation_run(cfg, report, time.monotonic() - started)
 
-        if _recorder:
-            _recorder.record_transformation_run_end(local_run_id, report)
-        _report_run_central(
-            lambda report=report: client.report_transformation_run(report),
-            f"transformation {report.transformation_id} (run_id={report.run_id})",
+        _deliver_final(
+            Entry(
+                report_outbox.TRANSFORMATION,
+                report,
+                local=_recorder is not None,
+                central=True,
+            ),
+            client,
         )
     return report
 
@@ -1168,40 +1181,6 @@ def _workflow_due(wf: WorkflowConfig, now: datetime) -> str | None:
     return "schedule" if now >= next_run else None
 
 
-def _flush_workflow_reports(client: APIClient) -> None:
-    """Re-send final workflow reports an earlier tick could not deliver.
-
-    A report the API rejects for good (InvalidArgument, NotFound — the
-    workflow was deleted, say) is dropped at once. Transient failures are
-    retried, bounded: after _WORKFLOW_REPORT_MAX_ATTEMPTS ticks the report is
-    dropped rather than holding its workflow back forever (the server's
-    stuck-run sweep then fails the run).
-    """
-    for workflow_id, (report, attempts) in list(_unsent_workflow_reports.items()):
-        result = client.report_workflow_run(report)
-        if result:
-            del _unsent_workflow_reports[workflow_id]
-            continue
-        if result is ReportResult.REJECTED:
-            del _unsent_workflow_reports[workflow_id]
-            _report_rejected(report)
-            continue
-        attempts += 1
-        if attempts >= _WORKFLOW_REPORT_MAX_ATTEMPTS:
-            del _unsent_workflow_reports[workflow_id]
-            telemetry.add_event(
-                "workflow.report_dropped",
-                {telemetry.ATTR_WORKFLOW_ID: workflow_id},
-            )
-            logger.error(
-                "Giving up on the final report of workflow run %s after %d attempts",
-                report.run_id,
-                attempts,
-            )
-        else:
-            _unsent_workflow_reports[workflow_id] = (report, attempts)
-
-
 def _finalize_orphaned_runs(client: APIClient) -> None:
     """At startup: fail the pipeline/transformation runs a killed worker left
     ``running``, and report each failure through the normal report path.
@@ -1210,9 +1189,12 @@ def _finalize_orphaned_runs(client: APIClient) -> None:
     ``WorkspaceRecorder.claim_orphaned_runs`` for the invariants), so every
     ``running`` row is dead — and a dead ``running`` pipeline row is what
     ``TriggerPipeline`` answers Run now with, so it must not wait for the
-    2 h stale sweep. The local SQL claim is the record (where this database
-    is the API's own, it IS the API's row); the report is what a run failing
-    any other way sends, so the API's ``notifyRun`` raises the usual
+    2 h stale sweep. Every row but the runs whose real final report the
+    outbox still holds: those are not dead, only undelivered, and their
+    report (sent just before this) closes them with the real outcome. The
+    local SQL claim is the record (where this database is the API's own, it
+    IS the API's row); the report is what a run failing any other way
+    sends, so the API's ``notifyRun`` raises the usual
     "pipeline/transformation failed" notification once, and a standalone
     store's central row is finalized too. An interrupted workflow step thus
     yields exactly what a step failing for any other reason does: its run's
@@ -1220,25 +1202,45 @@ def _finalize_orphaned_runs(client: APIClient) -> None:
     (``_finalize_orphaned_workflow_runs``, which runs after this).
 
     One attempt per report, no retry sleeps: startup must not stall on an
-    unreachable API, and a miss costs only that notification (or, with a
-    standalone store, the central row's freshness — the API's stuck
-    pipeline-run sweep still covers pipelines there).
+    unreachable API. A report that misses waits in the outbox like any
+    other undelivered final report, and goes out with the next tick.
     """
     if _recorder is None:
         return
-    pipelines, transformations = _recorder.claim_orphaned_runs()
+    pipelines, transformations = _recorder.claim_orphaned_runs(_outbox.run_ids())
+    _report_claimed(client, pipelines, transformations)
+
+
+def _sweep_stale_runs(client: APIClient) -> None:
+    """Between ticks: fail the ``running`` rows older than 2 hours
+    (``WorkspaceRecorder.finalize_stale_runs``) and report each, as the
+    startup claim does — failed in SQL alone, they would raise no
+    notification, and the API's own sweep never sees them once they are
+    failed."""
+    if _recorder is None:
+        return
+    pipelines, transformations = _recorder.finalize_stale_runs(_outbox.run_ids())
+    _report_claimed(client, pipelines, transformations)
+
+
+def _report_claimed(
+    client: APIClient,
+    pipelines: list[PipelineRunReport],
+    transformations: list[TransformationRunReport],
+) -> None:
+    """Report runs the worker failed in SQL: their local write is done."""
     for report in pipelines:
-        if not client.report_pipeline_run(report):
-            logger.error(
-                "Could not report orphaned pipeline run %s as failed",
-                report.run_id,
-            )
+        _deliver_final(
+            Entry(report_outbox.PIPELINE, report, local=False, central=True),
+            client,
+            attempts=1,
+        )
     for t_report in transformations:
-        if not client.report_transformation_run(t_report):
-            logger.error(
-                "Could not report orphaned transformation run %s as failed",
-                t_report.run_id,
-            )
+        _deliver_final(
+            Entry(report_outbox.TRANSFORMATION, t_report, local=False, central=True),
+            client,
+            attempts=1,
+        )
 
 
 def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
@@ -1247,32 +1249,25 @@ def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
     Through ``ReportWorkflowRun``, not SQL, so the API's transition into
     ``failed`` raises the one failure notification (and a run the API's own
     stuck-run sweep already failed is no longer ``running``, so it is not
-    found here: no second notification). A report that does not land waits
-    in ``_unsent_workflow_reports`` like any undelivered final report — the
-    next ticks retry it — and if it never lands, the API's sweep fails the
-    run and notifies. Needs the workspace database to find the runs
+    found here: no second notification). A run whose real final report the
+    outbox holds is left out: that report says how it ended. A report that
+    does not land waits in the outbox like any undelivered final report —
+    the next ticks retry it — and if it never lands, the API's sweep fails
+    the run and notifies. Needs the workspace database to find the runs
     (``WorkspaceRecorder.orphaned_workflow_runs``); without one, the API's
     sweep is the only path.
     """
     if _recorder is None:
         return
-    for report in _recorder.orphaned_workflow_runs():
-        result = _send_workflow_report(client, report)
-        if result:
+    for report in _recorder.orphaned_workflow_runs(_outbox.run_ids()):
+        entry = Entry(report_outbox.WORKFLOW, report, local=False, central=True)
+        _, result = _deliver_final(entry, client, attempts=1)
+        if result is ReportResult.DELIVERED:
             logger.warning(
                 "Failed workflow run %s (workflow %s), left running by a "
                 "previous worker",
                 report.run_id,
                 report.workflow_id,
-            )
-        elif result is ReportResult.REJECTED:
-            _report_rejected(report)
-        else:
-            _unsent_workflow_reports.setdefault(report.workflow_id, (report, 1))
-            logger.error(
-                "Could not report orphaned workflow run %s as failed; "
-                "retrying next tick",
-                report.run_id,
             )
 
 
@@ -1288,7 +1283,6 @@ def _run_due_workflows(
     others or the transformations that follow.
     """
     try:
-        _flush_workflow_reports(client)
         workflows = client.get_workflow_configs()
     except Exception:
         logger.warning("Failed to fetch workflow configs", exc_info=True)
@@ -1301,7 +1295,7 @@ def _run_due_workflows(
         if _shutdown:
             break
         try:
-            if wf.id in _unsent_workflow_reports:
+            if _held_back(wf):
                 # The API has not taken the last run's outcome, so this
                 # config may still show it pending — running now could run
                 # one Run-now twice.
@@ -1323,14 +1317,23 @@ def _run_due_workflows(
             )
 
 
+def _held_back(wf: WorkflowConfig) -> bool:
+    entry = _outbox.workflow_entry(wf.id)
+    return (
+        entry is not None
+        and entry.central
+        and entry.attempts < _WORKFLOW_REPORT_MAX_ATTEMPTS
+    )
+
+
 def _iso_now() -> str:
     return _utcnow().isoformat()
 
 
 def _send_workflow_report(client: APIClient, report: WorkflowRunReport) -> ReportResult:
     """One best-effort attempt. A miss is not retried here: the next
-    transition re-sends the whole run, and a transiently failed final one
-    falls back to _unsent_workflow_reports."""
+    transition re-sends the whole run, and the final one is kept in the
+    outbox until it lands."""
     result = client.report_workflow_run(report)
     if not result:
         telemetry.add_event(
@@ -1469,15 +1472,11 @@ def _execute_workflow(
         telemetry.workflow_runs.add(1, attrs)
         telemetry.workflow_run_duration.record(time.monotonic() - started_mono, attrs)
 
-        result = _send_workflow_report(client, report)
-        if result is ReportResult.REJECTED:
-            _report_rejected(report)
-        elif not result:
-            _unsent_workflow_reports[wf.id] = (report, 1)
-            logger.error(
-                "Failed to report the outcome of workflow run %s; retrying next tick",
-                run_id,
-            )
+        _deliver_final(
+            Entry(report_outbox.WORKFLOW, report, local=False, central=True),
+            client,
+            attempts=1,
+        )
 
     logger.info("Workflow %s: %s", wf.name, report.status)
     return report
@@ -1897,28 +1896,170 @@ def _run_with_retry(
 def _finalize_pipeline_run(
     report: PipelineRunReport, local_run_id: str, client: APIClient
 ) -> None:
-    """Record the finished run locally first, then report centrally."""
-    if _recorder:
-        _recorder.record_pipeline_run_end(local_run_id, report)
-    _report_run_central(
-        lambda: client.report_pipeline_run(report),
-        f"pipeline {report.pipeline_id} (run_id={report.run_id})",
+    """Keep the finished run's report, record it locally, report it
+    centrally (_deliver_final)."""
+    report.run_id = local_run_id
+    _deliver_final(
+        Entry(
+            report_outbox.PIPELINE, report, local=_recorder is not None, central=True
+        ),
+        client,
     )
 
 
-def _report_run_central(send: Callable[[], bool], desc: str) -> None:
-    """Report a finished run to the FairTier API, best-effort.
+def _open_outbox() -> None:
+    """Swap the in-memory outbox for the one on the worker's volume, keeping
+    anything already in it."""
+    global _outbox
+    held = _outbox.entries()
+    _outbox = ReportOutbox.in_state_dir(config.DLT_STATE_DIR)
+    for entry in held:
+        _outbox.put(entry)
 
-    With local-first recording active the local row is already the
-    record, so a central failure only costs Console freshness: retry a
-    bounded number of times with short pauses, then log-and-continue —
-    never block the run loop for long, never fail the run. Without the
-    recorder this stays a single attempt (legacy behavior).
+
+def _deliver_final(
+    entry: Entry, client: APIClient, attempts: int | None = None
+) -> tuple[ReportResult | None, ReportResult | None]:
+    """Keep a final report, then make the writes it owes.
+
+    The report is in the outbox before anything is tried, so a worker that
+    is cut off from both the database and the API (or killed right here)
+    still has it, and sends it again later. ``attempts`` is how many times
+    the central report is tried now, with short pauses between (default:
+    _CENTRAL_REPORT_ATTEMPTS with local-first recording on, else one, the
+    legacy behavior). Returns the local and central results, None for a
+    write the entry did not owe.
     """
-    attempts = _CENTRAL_REPORT_ATTEMPTS if _recorder else 1
+    _outbox.put(entry)
+    return _send_entry(entry, client, attempts or _central_attempts())
+
+
+def _central_attempts() -> int:
+    return _CENTRAL_REPORT_ATTEMPTS if _recorder else 1
+
+
+def _send_entry(
+    entry: Entry,
+    client: APIClient,
+    attempts: int,
+    *,
+    local: bool = True,
+    central: bool = True,
+) -> tuple[ReportResult | None, ReportResult | None]:
+    """Make the writes an outbox entry still owes (only those allowed by
+    ``local``/``central``), then save what it still owes, or remove it."""
+    local_result: ReportResult | None = None
+    central_result: ReportResult | None = None
+    report = entry.report
+    if entry.local and local:
+        if _recorder is None:
+            # Local-first recording was turned off since: nothing to write to.
+            entry.local = False
+        else:
+            if isinstance(report, PipelineRunReport):
+                local_result = _as_result(
+                    _recorder.record_pipeline_run_end(report.run_id, report)
+                )
+            elif isinstance(report, TransformationRunReport):
+                local_result = _as_result(
+                    _recorder.record_transformation_run_end(report.run_id, report)
+                )
+            # A row the database refuses for good stays as it is: the
+            # central report still goes out.
+            if local_result is not ReportResult.TRANSIENT:
+                entry.local = False
+    if entry.central and central:
+        central_result = _report_run_central(
+            lambda: _send_report(client, report),
+            f"{entry.kind} run {entry.run_id}",
+            attempts,
+        )
+        if central_result is ReportResult.REJECTED and isinstance(
+            report, WorkflowRunReport
+        ):
+            _report_rejected(report)
+        if central_result is ReportResult.TRANSIENT:
+            entry.attempts += 1
+        else:
+            entry.central = False
+    _outbox.save(entry)
+    return local_result, central_result
+
+
+def _send_report(client: APIClient, report: report_outbox.Report) -> ReportResult:
+    if isinstance(report, PipelineRunReport):
+        return _as_result(client.report_pipeline_run(report))
+    if isinstance(report, TransformationRunReport):
+        return _as_result(client.report_transformation_run(report))
+    return _as_result(_send_workflow_report(client, report))
+
+
+def _as_result(result: object) -> ReportResult:
+    """A write's outcome as a ReportResult: anything else answers only
+    landed or not, and "not" is worth trying again."""
+    if isinstance(result, ReportResult):
+        return result
+    return ReportResult.DELIVERED if result else ReportResult.TRANSIENT
+
+
+def _flush_outbox(client: APIClient) -> None:
+    """Send the final reports earlier ticks (or the last worker) could not
+    deliver, oldest first, one attempt each.
+
+    Until the API takes or refuses one, or the database writes it, it stays.
+    The first transient miss of a store ends that store's turn for this
+    flush: when the database or the API is down, the rest would only fail
+    the same way, each after its own timeout.
+    """
+    _outbox.prune()
+    local, central = True, True
+    for entry in _outbox.entries():
+        if not (local or central):
+            break
+        if _shutdown:
+            break
+        local_result, central_result = _send_entry(
+            entry, client, 1, local=local, central=central
+        )
+        if local_result is ReportResult.TRANSIENT:
+            local = False
+        if central_result is ReportResult.TRANSIENT:
+            central = False
+            if (
+                entry.kind == report_outbox.WORKFLOW
+                and entry.attempts == _WORKFLOW_REPORT_MAX_ATTEMPTS
+            ):
+                logger.error(
+                    "Final report of workflow run %s still undelivered after %d "
+                    "attempts — no longer holding its workflow back; still "
+                    "sending it",
+                    entry.run_id,
+                    entry.attempts,
+                )
+        elif entry.done:
+            logger.info(
+                "Delivered the kept final report of %s run %s (%s)",
+                entry.kind,
+                entry.run_id,
+                entry.report.status,
+            )
+
+
+def _report_run_central(
+    send: Callable[[], ReportResult], desc: str, attempts: int
+) -> ReportResult:
+    """Report a finished run to the FairTier API, a bounded number of times.
+
+    Short pauses between attempts, never long: the run loop must not block,
+    and a report that still misses is kept in the outbox and sent again by
+    the next ticks (_flush_outbox). A report the API refuses for good is not
+    tried again.
+    """
+    result = ReportResult.TRANSIENT
     for attempt in range(attempts):
-        if send():
-            return
+        result = send()
+        if result or result is ReportResult.REJECTED:
+            return result
         if _shutdown or attempt + 1 == attempts:
             break
         for _ in range(_CENTRAL_REPORT_RETRY_DELAY):
@@ -1926,4 +2067,8 @@ def _report_run_central(send: Callable[[], bool], desc: str) -> None:
                 break
             time.sleep(1)
     telemetry.add_event("central.report_failed", {"dlt_worker.attempts": attempts})
-    logger.error("Failed to report final result for %s", desc)
+    logger.error(
+        "Failed to report final result for %s — kept, sending it again next tick",
+        desc,
+    )
+    return result

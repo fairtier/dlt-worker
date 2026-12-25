@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from dlt_worker import config, workspace_db
 from dlt_worker.api_client import (
     PipelineRunReport,
+    ReportResult,
     RunWarning,
     TransformationRunReport,
 )
@@ -269,16 +270,83 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=False),
         ):
-            self.recorder.finalize_stale_runs()
+            self.recorder.finalize_stale_runs({"kept-2", "kept-1"})
 
         assert len(self.conn.executed) == 2
         queries = [q for q, _ in self.conn.executed]
         assert "UPDATE pipeline_runs" in queries[0]
         assert "UPDATE transformation_runs" in queries[1]
-        for query in queries:
+        for query, params in self.conn.executed:
             assert "status = 'failed'" in query
             assert "worker restarted mid-run" in query
-            assert "interval '2 hours'" in query
+            assert "started_at < now() - %s::interval" in query
+            assert "RETURNING" in query
+            # Older than 2 hours, and never a run whose real report the
+            # worker still holds.
+            assert params == ("2 hours", "2 hours", ["kept-1", "kept-2"])
+
+    def test_finalize_stale_runs_returns_the_failed_rows_as_reports(self) -> None:
+        """So main reports them and the API raises the failure notification:
+        failed in SQL alone, they would fail in silence."""
+        started = datetime(2026, 1, 1, 3, 0, tzinfo=UTC)
+        done = datetime(2026, 1, 1, 5, 5, tzinfo=UTC)
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        p_cur, t_cur = MagicMock(), MagicMock()
+        p_cur.fetchall.return_value = [("pr-1", "p1", started, done, 0)]
+        t_cur.fetchall.return_value = [
+            ("tr-1", "t1", started, done, "", 0, 0, 0, 0, "[]")
+        ]
+        conn.execute.side_effect = [p_cur, t_cur]
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            pipelines, transformations = self.recorder.finalize_stale_runs()
+
+        assert [(r.run_id, r.status, r.error_message) for r in pipelines] == [
+            ("pr-1", "failed", "worker restarted mid-run")
+        ]
+        assert [(r.run_id, r.transformation_id) for r in transformations] == [
+            ("tr-1", "t1")
+        ]
+
+    def test_finalize_stale_runs_swallows_db_errors(self) -> None:
+        with patch(
+            "dlt_worker.workspace_db.psycopg.connect",
+            side_effect=RuntimeError("connection refused"),
+        ):
+            assert self.recorder.finalize_stale_runs() == ([], [])
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (RuntimeError("connection refused"), ReportResult.TRANSIENT),
+            (psycopg.OperationalError("server closed"), ReportResult.TRANSIENT),
+            (psycopg.errors.ForeignKeyViolation("no pipeline"), ReportResult.REJECTED),
+            (psycopg.errors.InvalidDatetimeFormat("bad"), ReportResult.REJECTED),
+        ],
+    )
+    def test_end_writes_say_whether_to_write_again(
+        self, error: Exception, expected: ReportResult
+    ) -> None:
+        """The outbox writes an end write again only when that can help: a
+        database that is down, not a row it refuses for its content."""
+        with patch("dlt_worker.workspace_db.psycopg.connect", side_effect=error):
+            assert (
+                self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+                is expected
+            )
+            assert (
+                self.recorder.record_transformation_run_end(
+                    "run-1", _transformation_report()
+                )
+                is expected
+            )
+
+    def test_end_writes_that_land_are_delivered(self) -> None:
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            assert (
+                self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+                is ReportResult.DELIVERED
+            )
 
     def test_finalize_stale_runs_leaves_workflow_runs_alone(self) -> None:
         """Workflow runs are not swept by SQL: the orphans of a restart are
@@ -311,16 +379,17 @@ class TestWrites:
         ]
         conn.execute.side_effect = [p_cur, t_cur]
         with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
-            pipelines, transformations = self.recorder.claim_orphaned_runs()
+            pipelines, transformations = self.recorder.claim_orphaned_runs({"kept"})
 
-        queries = [c[0][0] for c in conn.execute.call_args_list]
-        assert "UPDATE pipeline_runs" in queries[0]
-        assert "UPDATE transformation_runs" in queries[1]
-        for query in queries:
+        calls = [c[0] for c in conn.execute.call_args_list]
+        assert "UPDATE pipeline_runs" in calls[0][0]
+        assert "UPDATE transformation_runs" in calls[1][0]
+        for query, params in calls:
             assert "WHERE status = 'running'" in query
-            assert "interval" not in query
             assert "RETURNING" in query
             assert "worker restarted mid-run" in query
+            # No age margin; a run whose real report is kept is left alone.
+            assert params == (None, None, ["kept"])
         assert pipelines == [
             PipelineRunReport(
                 pipeline_id="p1",
@@ -376,10 +445,14 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
         ):
-            reports = self.recorder.orphaned_workflow_runs()
+            reports = self.recorder.orphaned_workflow_runs({"kept"})
 
-        assert "status = 'running'" in conn.execute.call_args_list[0][0][0]
-        assert "interval" not in conn.execute.call_args_list[0][0][0]
+        query, params = conn.execute.call_args_list[0][0]
+        assert "status = 'running'" in query
+        assert "interval" not in query
+        # A run whose real final report the worker still holds is not an orphan.
+        assert "id::text <> ALL(%s::text[])" in query
+        assert params == (["kept"],)
         assert len(reports) == 1
         r = reports[0]
         assert (r.run_id, r.workflow_id, r.status, r.trigger) == (

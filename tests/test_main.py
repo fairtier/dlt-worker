@@ -13,11 +13,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main
+from dlt_worker import config, main, report_outbox
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
     PipelineTrigger,
+    ReportResult,
     TransformationConfig,
     TransformationRunReport,
 )
@@ -2095,13 +2096,14 @@ class TestStaleSweepNeverOverlapsARun:
         events: list[str] = []
         recorder = MagicMock()
 
-        def sweep() -> None:
+        def sweep(_exclude: Any) -> tuple[list[Any], list[Any]]:
             assert threading.get_ident() == loop_thread
             events.append("sweep")
+            return [], []
 
         recorder.finalize_stale_runs.side_effect = sweep
 
-        def claim() -> tuple[list[Any], list[Any]]:
+        def claim(_exclude: Any) -> tuple[list[Any], list[Any]]:
             assert threading.get_ident() == loop_thread
             events.append("claim")
             return [], []
@@ -2218,7 +2220,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         — never a failed step pointing at a run still `running`."""
         events: list[str] = []
         recorder = MagicMock()
-        recorder.claim_orphaned_runs.side_effect = lambda: (
+        recorder.claim_orphaned_runs.side_effect = lambda _exclude: (
             events.append("claim") or self._claimed()
         )
 
@@ -2341,3 +2343,234 @@ def test_the_poll_check_derives_the_dlt_name_the_run_uses(display: str) -> None:
 
     cfg = _make_config(id=P1, name="orders", display_name=display, dlt_name="")
     assert main._derived_dlt_name(cfg, P1) == dlt_pipeline_name(cfg)
+
+
+class TestUndeliveredFinalReports:
+    """2026-12-25: a node memory stall cut the worker off from workspace-api
+    and from Postgres; a dbt run failed, the worker knew it, and neither the
+    end write nor the reports got through, so the run stayed ``running``.
+    Every final report is now kept on the worker's volume before either write
+    is tried, sent again at startup and every tick until it lands or is
+    refused for good, and the startup claim and the stale sweep leave it
+    alone meanwhile."""
+
+    RUN = "11111111-2222-4333-8444-555555555555"
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path: Path) -> Any:
+        config.PIPELINE_MAX_RETRIES = 0
+        main._shutdown = False
+        self.state = tmp_path / "dlt-state"
+        config.DLT_STATE_DIR = str(self.state)
+        main._outbox = report_outbox.ReportOutbox.in_state_dir(str(self.state))
+        self.recorder = MagicMock()
+        self.recorder.record_transformation_run_end.return_value = (
+            ReportResult.TRANSIENT
+        )
+        self.recorder.record_pipeline_run_end.return_value = ReportResult.TRANSIENT
+        self.recorder.claim_orphaned_runs.return_value = ([], [])
+        self.recorder.orphaned_workflow_runs.return_value = []
+        main._recorder = self.recorder
+        with patch("dlt_worker.main.time.sleep"):
+            yield
+        main._recorder = None
+
+    def _files(self) -> list[str]:
+        directory = self.state / report_outbox.DIRNAME
+        return sorted(p.name for p in directory.iterdir()) if directory.exists() else []
+
+    def _cut_off_transformation(self) -> TransformationRunReport:
+        """A transformation that fails while neither store answers."""
+        cfg = _make_tconfig(trigger_now=True, pending_run_id=self.RUN)
+        client = MagicMock()
+        client.report_transformation_run.return_value = ReportResult.TRANSIENT
+        with patch(
+            "dlt_worker.main.run_transformation_isolated",
+            return_value=_transformation_report("failed"),
+        ):
+            report = main._execute_transformation(
+                cfg, datetime.now(UTC), client, "manual"
+            )
+        assert client.report_transformation_run.call_count == (
+            main._CENTRAL_REPORT_ATTEMPTS
+        )
+        return report
+
+    def test_the_outcome_survives_a_restart_and_closes_the_run(self) -> None:
+        report = self._cut_off_transformation()
+        assert self._files() == [f"transformation-{self.RUN}.json"]
+
+        # The pod restarts: a new process, the same volume.
+        main._outbox = report_outbox.ReportOutbox()
+        main._open_outbox()
+        assert main._outbox.run_ids() == {self.RUN}
+
+        # Both stores are back by the time the new worker starts.
+        self.recorder.record_transformation_run_end.reset_mock()
+        self.recorder.record_transformation_run_end.return_value = (
+            ReportResult.DELIVERED
+        )
+        client = MagicMock()
+        client.report_transformation_run.return_value = ReportResult.DELIVERED
+        main._flush_outbox(client)
+        main._finalize_orphaned_runs(client)
+
+        self.recorder.record_transformation_run_end.assert_called_once()
+        run_id, written = self.recorder.record_transformation_run_end.call_args[0]
+        assert (run_id, written.status) == (self.RUN, "failed")
+        [sent] = [c[0][0] for c in client.report_transformation_run.call_args_list]
+        assert sent == report
+        assert sent.error_message == report.error_message  # the real outcome
+        assert self._files() == []
+        assert len(main._outbox) == 0
+
+    def test_startup_claim_leaves_a_kept_run_alone(self) -> None:
+        """Still cut off at startup: the run's row reads ``running``, but it
+        is not dead — its real report is kept. "Worker restarted mid-run"
+        would be a false guess (and a false notification)."""
+        self._cut_off_transformation()
+        client = MagicMock()
+        client.report_transformation_run.return_value = ReportResult.TRANSIENT
+
+        main._flush_outbox(client)
+        main._finalize_orphaned_runs(client)
+        main._finalize_orphaned_workflow_runs(client)
+
+        self.recorder.claim_orphaned_runs.assert_called_once_with({self.RUN})
+        self.recorder.orphaned_workflow_runs.assert_called_once_with({self.RUN})
+        assert main._outbox.run_ids() == {self.RUN}
+
+    def test_resent_every_tick_until_it_lands(self) -> None:
+        self._cut_off_transformation()
+        down = MagicMock()
+        down.report_transformation_run.return_value = ReportResult.TRANSIENT
+        for _ in range(3):
+            main._flush_outbox(down)
+        assert down.report_transformation_run.call_count == 3
+        assert main._outbox.run_ids() == {self.RUN}
+
+        # The database comes back first: written once, never again.
+        self.recorder.record_transformation_run_end.return_value = (
+            ReportResult.DELIVERED
+        )
+        main._flush_outbox(down)
+        main._flush_outbox(down)
+        written = self.recorder.record_transformation_run_end.call_count
+        [entry] = main._outbox.entries()
+        assert (entry.local, entry.central) == (False, True)
+
+        up = MagicMock()
+        up.report_transformation_run.return_value = ReportResult.DELIVERED
+        main._flush_outbox(up)
+        main._flush_outbox(up)
+        up.report_transformation_run.assert_called_once()
+        assert self.recorder.record_transformation_run_end.call_count == written
+        assert self._files() == []
+
+    def test_a_report_rejected_for_good_is_not_sent_again(self) -> None:
+        """NotFound (the transformation was deleted meanwhile): the same
+        report fails the same way every time, so the outbox lets it go."""
+        self._cut_off_transformation()
+        self.recorder.record_transformation_run_end.return_value = (
+            ReportResult.DELIVERED
+        )
+        client = MagicMock()
+        client.report_transformation_run.return_value = ReportResult.REJECTED
+
+        main._flush_outbox(client)
+        main._flush_outbox(client)
+
+        client.report_transformation_run.assert_called_once()
+        assert self._files() == []
+
+    def test_a_row_the_database_refuses_still_gets_its_central_report(self) -> None:
+        self._cut_off_transformation()
+        self.recorder.record_transformation_run_end.return_value = ReportResult.REJECTED
+        client = MagicMock()
+        client.report_transformation_run.return_value = ReportResult.TRANSIENT
+        main._flush_outbox(client)
+        main._flush_outbox(client)
+        # The run's own write and the first flush's; never again after the
+        # refusal, while the central report is still sent every flush.
+        assert self.recorder.record_transformation_run_end.call_count == 2
+        assert client.report_transformation_run.call_count == 2
+        [entry] = main._outbox.entries()
+        assert (entry.local, entry.central) == (False, True)
+
+    def test_a_pipeline_run_is_kept_too(self) -> None:
+        cfg = _make_config(trigger_now=True, pending_run_id=self.RUN)
+        client = MagicMock()
+        client.report_pipeline_run.return_value = ReportResult.TRANSIENT
+        with patch(
+            "dlt_worker.main.run_pipeline_isolated",
+            return_value=_success_report(cfg),
+        ):
+            main._execute_pipeline(cfg, datetime.now(UTC), client)
+        assert self._files() == [f"pipeline-{self.RUN}.json"]
+
+    def test_one_miss_per_store_per_flush(self) -> None:
+        """When the API is down, every other report would fail the same way,
+        each after its own timeout: the flush stops trying it."""
+        for n in range(3):
+            main._outbox.put(
+                report_outbox.Entry(
+                    report_outbox.PIPELINE,
+                    PipelineRunReport(
+                        pipeline_id=P1,
+                        status="success",
+                        started_at="",
+                        completed_at="",
+                        run_id=f"run-{n}",
+                    ),
+                    local=True,
+                    central=True,
+                )
+            )
+        client = MagicMock()
+        client.report_pipeline_run.return_value = ReportResult.TRANSIENT
+
+        main._flush_outbox(client)
+
+        assert client.report_pipeline_run.call_count == 1
+        assert self.recorder.record_pipeline_run_end.call_count == 1
+        assert len(main._outbox) == 3
+
+    def test_the_stale_sweep_reports_what_it_fails(self) -> None:
+        """Failed in SQL alone, a stale row raised no notification; it is now
+        reported like the startup claim's, and kept if the API is down."""
+        stale = PipelineRunReport(
+            pipeline_id=P1,
+            status="failed",
+            started_at="2026-12-25T00:00:00+00:00",
+            completed_at="2026-12-25T02:00:00+00:00",
+            error_message="worker restarted mid-run",
+            run_id="stale-1",
+        )
+        self.recorder.finalize_stale_runs.return_value = ([stale], [])
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.PIPELINE,
+                PipelineRunReport(
+                    pipeline_id=P1,
+                    status="success",
+                    started_at="",
+                    completed_at="",
+                    run_id="kept-1",
+                ),
+                local=True,
+                central=True,
+            )
+        )
+        client = MagicMock()
+        client.report_pipeline_run.return_value = ReportResult.TRANSIENT
+
+        main._sweep_stale_runs(client)
+
+        self.recorder.finalize_stale_runs.assert_called_once_with({"kept-1"})
+        client.report_pipeline_run.assert_called_once_with(stale)
+        [entry] = [e for e in main._outbox.entries() if e.run_id == "stale-1"]
+        assert (entry.local, entry.central) == (False, True)
+
+        client.report_pipeline_run.return_value = ReportResult.DELIVERED
+        main._flush_outbox(client)
+        assert main._outbox.run_ids() == {"kept-1"}  # its local write still owed

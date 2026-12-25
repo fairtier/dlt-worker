@@ -14,6 +14,7 @@ import requests
 from dlt_worker.api_client import (
     APIClient,
     PipelineRunReport,
+    ReportResult,
     RunWarning,
     _parse_source_test,
     _parse_transformation_record,
@@ -227,7 +228,7 @@ class TestReportPipelineRun:
         )
         result = client.report_pipeline_run(report)
 
-        assert result is True
+        assert result is ReportResult.DELIVERED
         call_kwargs = client._session.post.call_args
         payload = call_kwargs.kwargs["json"]
         assert payload["pipelineId"] == "p1"
@@ -267,7 +268,7 @@ class TestReportPipelineRun:
             dlt_name="x",
         )
 
-        assert client.report_pipeline_run(report) is True
+        assert client.report_pipeline_run(report) is ReportResult.REJECTED
         assert client.health_status()[0]
 
     def test_an_unavailable_api_is_retried(self) -> None:
@@ -286,7 +287,7 @@ class TestReportPipelineRun:
             completed_at="2025-06-01T12:05:00Z",
         )
 
-        assert client.report_pipeline_run(report) is False
+        assert client.report_pipeline_run(report) is ReportResult.TRANSIENT
 
     @staticmethod
     def _warned_report() -> PipelineRunReport:
@@ -310,7 +311,9 @@ class TestReportPipelineRun:
         client._session = MagicMock()
         client._session.post.return_value = MagicMock(status_code=200)
 
-        assert client.report_pipeline_run(self._warned_report()) is True
+        assert (
+            client.report_pipeline_run(self._warned_report()) is ReportResult.DELIVERED
+        )
         payload = client._session.post.call_args.kwargs["json"]
         assert payload["warnings"] == [
             {
@@ -327,7 +330,7 @@ class TestReportPipelineRun:
         client._session.post.return_value = MagicMock(status_code=200)
         report = self._warned_report()
         report.warnings = []
-        assert client.report_pipeline_run(report) is True
+        assert client.report_pipeline_run(report) is ReportResult.DELIVERED
         assert "warnings" not in client._session.post.call_args.kwargs["json"]
 
     def test_warnings_only_add_a_field(self) -> None:
@@ -384,7 +387,7 @@ class TestReportPipelineRun:
         )
         result = client.report_pipeline_run(report)
 
-        assert result is False
+        assert result is ReportResult.TRANSIENT
         healthy, _ = client.health_status()
         assert healthy is False
 
@@ -478,7 +481,7 @@ class TestBearerAuth:
             started_at="2025-06-01T12:00:00Z",
             completed_at="2025-06-01T12:05:00Z",
         )
-        assert client.report_pipeline_run(report) is True
+        assert client.report_pipeline_run(report) is ReportResult.DELIVERED
 
         api_call = client._session.post.call_args_list[-1]
         assert api_call.kwargs["headers"]["Authorization"] == "Bearer tok-1"
@@ -660,7 +663,7 @@ class TestReportTransformationRun:
             model_results='[{"name":"m"}]',
             run_id="run-1",
         )
-        assert client.report_transformation_run(report) is True
+        assert client.report_transformation_run(report) is ReportResult.DELIVERED
 
         payload = client._session.post.call_args.kwargs["json"]
         assert payload["transformationId"] == "t1"
@@ -683,7 +686,50 @@ class TestReportTransformationRun:
             started_at="2025-06-01T12:00:00Z",
             completed_at="2025-06-01T12:05:00Z",
         )
-        assert client.report_transformation_run(report) is False
+        assert client.report_transformation_run(report) is ReportResult.TRANSIENT
+
+    @pytest.mark.parametrize("code", ["invalid_argument", "not_found"])
+    def test_a_report_refused_for_good_is_rejected(self, code: str) -> None:
+        """InvalidArgument and NotFound (the transformation is gone) fail the
+        same way every time: the outbox must stop sending it."""
+        from dlt_worker.api_client import TransformationRunReport
+
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": code, "message": "transformation not found"},
+            status_code=404 if code == "not_found" else 400,
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("refused")
+        )
+        report = TransformationRunReport(
+            transformation_id="t1",
+            status="failed",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+            run_id="run-1",
+        )
+        assert client.report_transformation_run(report) is ReportResult.REJECTED
+
+    def test_an_unavailable_api_is_transient(self) -> None:
+        from dlt_worker.api_client import TransformationRunReport
+
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": "unavailable"}, status_code=503
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("down")
+        )
+        report = TransformationRunReport(
+            transformation_id="t1",
+            status="failed",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+        )
+        assert client.report_transformation_run(report) is ReportResult.TRANSIENT
 
 
 class TestMalformedCentralResponses:

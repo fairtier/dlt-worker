@@ -301,7 +301,9 @@ class WorkflowRunReport:
 
 
 class ReportResult(enum.Enum):
-    """How one ReportWorkflowRun call ended — the caller's retry decision.
+    """How one run report (pipeline, transformation, workflow) ended — the
+    caller's retry decision. The workspace database's end writes answer in
+    the same terms (workspace_db).
 
     Truthy only when delivered, so ``if client.report_workflow_run(r):``
     still reads as "it landed".
@@ -322,7 +324,7 @@ class ReportResult(enum.Enum):
         return self is ReportResult.DELIVERED
 
 
-# Connect codes ReportWorkflowRun documents as "do not retry".
+# Connect codes the run reports document as "do not retry".
 _PERMANENT_REPORT_CODES = frozenset({"invalid_argument", "not_found"})
 
 
@@ -581,10 +583,14 @@ class APIClient:
                 )
         return configs
 
-    def report_transformation_run(self, report: TransformationRunReport) -> bool:
+    def report_transformation_run(
+        self, report: TransformationRunReport
+    ) -> ReportResult:
         """Report the result of a transformation run back to FairTier API.
 
-        Returns True on success, False on failure.
+        DELIVERED, TRANSIENT (worth sending again) or REJECTED (InvalidArgument,
+        NotFound: the transformation is gone or is another workspace's, and
+        sending it again fails the same way). Only DELIVERED is truthy.
         """
         url = (
             f"{self.base_url}"
@@ -608,13 +614,25 @@ class APIClient:
                     "runId": report.run_id,
                 },
             )
+            if resp.status_code >= 400:
+                code, message = _connect_error(resp)
+                if code in _PERMANENT_REPORT_CODES:
+                    logger.error(
+                        "FairTier API rejected the report of transformation run "
+                        "%s (transformation %s) as %s: %s — not retrying it",
+                        report.run_id,
+                        report.transformation_id,
+                        code,
+                        message or "no message",
+                    )
+                    return ReportResult.REJECTED
             resp.raise_for_status()
-            return True
+            return ReportResult.DELIVERED
         except requests.RequestException:
             logger.exception(
                 "Failed to report transformation run for %s", report.transformation_id
             )
-            return False
+            return ReportResult.TRANSIENT
 
     def get_workflow_configs(self) -> list[WorkflowConfig]:
         """Fetch this customer's workflows (enabled ones, plus disabled ones
@@ -781,12 +799,13 @@ class APIClient:
             logger.exception("Failed to report source test %s", report.id)
             return False
 
-    def report_pipeline_run(self, report: PipelineRunReport) -> bool:
+    def report_pipeline_run(self, report: PipelineRunReport) -> ReportResult:
         """Report the result of a pipeline run back to FairTier API.
 
-        Returns True when it landed or the API refused it for good
+        DELIVERED when it landed, REJECTED when the API refused it for good
         (InvalidArgument, NotFound: sending it again fails the same way), and
-        False when it is worth sending again. NotFound is what a run gets
+        TRANSIENT when it is worth sending again; only DELIVERED is truthy.
+        NotFound is what a run gets
         whose dlt_name is not its uid's pipeline's: it ran from a file that is
         not that pipeline's, and stays in the worker's own record only.
         """
@@ -825,14 +844,14 @@ class APIClient:
                         code,
                         message or "no message",
                     )
-                    return True
+                    return ReportResult.REJECTED
             resp.raise_for_status()
             self._mark_healthy()
-            return True
+            return ReportResult.DELIVERED
         except requests.RequestException as e:
             logger.exception("Failed to report pipeline run for %s", report.pipeline_id)
             self._mark_unhealthy(e)
-            return False
+            return ReportResult.TRANSIENT
 
 
 # proto3 JSON (Connect's default protojson codec) omits every zero-valued
