@@ -89,33 +89,56 @@ def test_no_temp_file_left_behind(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["scheduler.json"]
 
 
-def test_rekey_moves_id_entries_to_names(tmp_path: Path) -> None:
-    """Entries a worker wrote under pipeline ids move to the names, on disk."""
-    (tmp_path / "scheduler.json").write_text(
-        json.dumps({"00000000-0000-4000-8000-000000000001": _T1.isoformat()})
-    )
+_ID = "00000000-0000-4000-8000-000000000001"
+_NEW_ID = "00000000-0000-4000-8000-000000000002"
+
+
+def test_sync_ids_finds_an_older_workers_entry_under_the_name(tmp_path: Path) -> None:
+    """State an id-keyed worker wrote is found under the name, and the id
+    entry stays for a worker rolled back to that version."""
+    (tmp_path / "scheduler.json").write_text(json.dumps({_ID: _T1.isoformat()}))
     state = SchedulerState.load(str(tmp_path))
 
-    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
-    state.prune({"orders"})
+    state.sync_ids({_ID: "orders"})
+    state.prune({"orders", _ID})
 
     reloaded = SchedulerState.load(str(tmp_path))
     assert reloaded.get("orders") == _T1
-    assert "00000000-0000-4000-8000-000000000001" not in reloaded
+    assert reloaded.get(_ID) == _T1
 
 
-def test_rekey_keeps_the_later_stamp_when_both_exist(tmp_path: Path) -> None:
+def test_record_writes_the_name_and_the_id(tmp_path: Path) -> None:
     state = SchedulerState.load(str(tmp_path))
-    state.record("00000000-0000-4000-8000-000000000001", _T1)
-    state.record("orders", _T2)
-
-    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
-
-    assert state.get("orders") == _T2
-    assert "00000000-0000-4000-8000-000000000001" not in state
+    state.record("orders", _T1, _ID)
+    raw = json.loads((tmp_path / "scheduler.json").read_text())
+    assert raw == {"orders": _T1.isoformat(), _ID: _T1.isoformat()}
 
 
-def test_rekey_without_id_entries_writes_nothing(tmp_path: Path) -> None:
+def test_a_moved_file_keeps_its_last_run(tmp_path: Path) -> None:
+    """Same id, new stem (a rename on an older API, a converge move)."""
     state = SchedulerState.load(str(tmp_path))
-    state.rekey({"00000000-0000-4000-8000-000000000001": "orders"})
+    state.record("orders-old", _T1, _ID)
+
+    state.sync_ids({_ID: "orders"})
+    state.prune({"orders", _ID})
+
+    assert state.get("orders") == _T1
+    assert "orders-old" not in state
+
+
+def test_a_recreated_pipeline_under_the_name_starts_fresh(tmp_path: Path) -> None:
+    """orders deleted, orders created again: a new id, no last run."""
+    state = SchedulerState.load(str(tmp_path))
+    state.record("orders", _T1, _ID)
+
+    state.sync_ids({_NEW_ID: "orders"})
+    state.prune({"orders", _NEW_ID})
+
+    assert state.get("orders") is None
+    assert _ID not in state
+
+
+def test_sync_ids_with_nothing_to_change_writes_nothing(tmp_path: Path) -> None:
+    state = SchedulerState.load(str(tmp_path))
+    state.sync_ids({_ID: "orders"})
     assert not (tmp_path / "scheduler.json").exists()

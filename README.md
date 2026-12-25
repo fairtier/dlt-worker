@@ -455,23 +455,32 @@ failure backoff and the credential cache are keyed by it, the poll and
 `trigger_after_pipeline` and a workflow's pipeline steps are matched to it.
 `id:` (workspace-api's uid) is optional. When a file has one, it is used to:
 
-- re-key `scheduler.json`, which a worker before names keyed by uid: on every
-  load, before anything is pruned, an entry under a file's `id:` moves to the
-  file's name. This needs no API, so a worker started during an outage reads
-  every pipeline's last run and fires nothing early;
-- join a workspace-api that serves only uids (the poll, a transformation's
-  `trigger_after_pipeline_id`, a workflow step's `ref_id`); one that serves
-  names is joined by name;
+- keep `scheduler.json` under the uid as well as the name. A worker before
+  names keyed it by uid; on every load, before anything is pruned, the name's
+  entry is made the uid's (the later stamp when both are there). This needs no
+  API, so a worker started during an outage reads every pipeline's last run
+  and fires nothing early. The same entry follows a file that moved (a rename
+  on a workspace-api before names, or the one-off move after its migration),
+  and a worker image rolled back finds it under the uid;
+- join the API: the poll record, a transformation's `trigger_after_pipeline`
+  and a workflow's pipeline steps are matched through the `id:` first, so a
+  file runs from where it is also while the name workspace-api serves for it
+  differs from its stem (until the converge moves the file). An older API
+  serves only uids; without `id:` the match is by name;
+- run one file per uid: a copied file (two files, one `id:`) is not a second
+  pipeline. The file at the name the poll serves runs, else the first by path;
 - record the run in the workspace database, whose rows keep a uid.
 
 A file without `id:` runs under the uid the poll serves for its name (and,
 during an outage, the uid the last poll served). Until a poll has named it,
 workspace-api has not imported the file, so it is not run: the run could be
 neither recorded nor reported. A pipeline deleted and created again under the
-same name is a new pipeline: its old `scheduler.json` entry went with the file,
-and it runs under its own `dlt_name`, so no load state of the old one is
-restored into it. If both happen between two ticks the old entry survives,
-and the new pipeline waits for its next cron slot instead of running at once.
+same name is a new pipeline: its file has a new `id:`, which has no
+`scheduler.json` entry, so it reads as never run, and it runs under its own
+`dlt_name`, so no load state of the old one is restored into it. The credential
+cache is keyed by name and checked against the uid it was served for, so a
+re-created pipeline is never offered the old one's credentials. The failure
+backoff is in memory and keyed by name: a moved file loses its backoff once.
 
 ## Switching a pipeline with nested data to merge
 

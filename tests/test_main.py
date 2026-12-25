@@ -680,7 +680,7 @@ class TestRunDuePipelinesFiles:
 
         # Second tick: central down, schedule due again after 6 minutes.
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", datetime.now(UTC) - timedelta(minutes=6))
+        state.record("orders", datetime.now(UTC) - timedelta(minutes=6), P1)
         down = self._client(None)
         succeeded = main._run_due_pipelines(down)
 
@@ -717,7 +717,8 @@ class TestRunDuePipelinesFiles:
         state = SchedulerState.load(str(self.state_dir))
         assert state.get("orders") == ran_today
         assert state.get("sales") == ran_today
-        assert P1 not in state and P2 not in state
+        # Kept for a worker rolled back to the id-keyed version.
+        assert state.get(P1) == ran_today and state.get(P2) == ran_today
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -754,19 +755,82 @@ class TestRunDuePipelinesFiles:
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
-    def test_poll_names_win_over_an_unrelated_id(
+    def test_the_files_id_wins_over_the_served_name(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        """An API that serves names is joined by name: a trigger for
-        another pipeline is not taken because the uids happen to meet."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        """Migration 000015 may name a pipeline other than its file's stem
+        (a stem cut to 63, one that was no DNS label) until the converge
+        moves the file. Meanwhile the file is the pipeline: its run-now and
+        credentials are found through the id it carries."""
+        _write_pipeline_yaml(self.checkout, "Orders_EU.yaml", P1, schedule=None)
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client(
-            [_make_trigger(id=P1, name="sales", trigger_now=True, pending_run_id="r1")]
+            [
+                _make_trigger(
+                    id=P1,
+                    name="orders-eu",
+                    trigger_now=True,
+                    pending_run_id="r1",
+                    source_credentials={"key": "k"},
+                )
+            ]
         )
 
-        assert main._run_due_pipelines(client) == set()
+        assert main._run_due_pipelines(client) == {"Orders_EU"}
+        assert mock_run.call_args[0][0].source_credentials == {"key": "k"}
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_recreated_pipeline_gets_no_cached_credentials_of_the_old(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """orders re-created (a new id) while the API is down: the cache
+        holds the old orders' credentials, which are not this pipeline's."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        mock_run.side_effect = lambda c: _success_report(c)
+        main._run_due_pipelines(
+            self._client([_make_trigger(id=P1, source_credentials={"key": "old"})])
+        )
+        (self.checkout / "pipelines" / "orders.yaml").unlink()
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P2)
+        mock_run.reset_mock()
+
+        assert main._run_due_pipelines(self._client(None)) == set()
         mock_run.assert_not_called()
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_copied_file_does_not_run_twice(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """Two files with one id: one pipeline, run once."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        _write_pipeline_yaml(self.checkout, "orders-copy.yaml", P1, schedule=None)
+        mock_run.side_effect = lambda c: _success_report(c)
+        client = self._client(
+            [_make_trigger(id=P1, name="orders", trigger_now=True, pending_run_id="r1")]
+        )
+
+        assert main._run_due_pipelines(client) == {"orders"}
+        assert mock_run.call_count == 1
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_moved_file_keeps_its_schedule_during_an_outage(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """The converge moved a file (or an older API renamed one): same id,
+        new stem. Its last run follows it, with no API to re-seed from."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule="0 0 * * *")
+        ran_today = datetime.now(UTC) - timedelta(minutes=1)
+        SchedulerState.load(str(self.state_dir)).record("Orders_EU", ran_today, P1)
+        self._age_key({"orders": {"password": "x"}})
+
+        assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
+        state = SchedulerState.load(str(self.state_dir))
+        assert state.get("orders") == ran_today
+        assert "Orders_EU" not in state
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -909,7 +973,7 @@ class TestRunDuePipelinesFiles:
         schedule = f"{(now.minute + 30) % 60} * * * *"
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=schedule)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", now - timedelta(minutes=1))
+        state.record("orders", now - timedelta(minutes=1), P1)
         stale = now - timedelta(hours=2)
         client = self._client([_make_trigger(id=P1, last_run_at=stale)])
 
@@ -1037,15 +1101,15 @@ class TestRunDuePipelinesFiles:
     ) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
         state = SchedulerState.load(str(self.state_dir))
-        state.record("orders", datetime.now(UTC))
-        state.record("gone", datetime.now(UTC))
+        state.record("orders", datetime.now(UTC), P1)
+        state.record("gone", datetime.now(UTC), P2)
         client = self._client([])
 
         main._run_due_pipelines(client)
 
         reloaded = SchedulerState.load(str(self.state_dir))
-        assert reloaded.get("orders") is not None
-        assert reloaded.get("gone") is None
+        assert reloaded.get("orders") is not None and reloaded.get(P1) is not None
+        assert reloaded.get("gone") is None and reloaded.get(P2) is None
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")

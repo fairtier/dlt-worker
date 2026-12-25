@@ -538,18 +538,22 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         tick = _Tick()
 
     files = load_pipeline_configs(config.PIPELINES_DIR, config.AGE_KEY_FILE)
-    file_names = {c.name for c in files.configs}
     # From the ``id:`` the files still carry (written until names are the
     # only identity): enough to re-key old state and to join an API that
     # serves only ids, without asking the API.
-    names_by_id = {c.id: c.name for c in files.configs if c.id}
+    polled = client.try_get_pipeline_triggers()
+    configs = _one_file_per_id(
+        files.configs, {p.id: p.name for p in polled or [] if p.name}
+    )
+    file_names = {c.name for c in configs}
+    names_by_id = {c.id: c.name for c in configs if c.id}
+    file_ids = set(names_by_id)
     state = SchedulerState.load(config.DLT_STATE_DIR)
     # Before anything prunes: an entry still under its id is not in
     # file_names, and losing it would fire the pipeline at once.
-    state.rekey(names_by_id)
+    state.sync_ids(names_by_id)
 
-    polled = client.try_get_pipeline_triggers()
-    tick.pipelines = {c.name: c for c in files.configs}
+    tick.pipelines = {c.name: c for c in configs}
     tick.polled = polled
     tick.state = state
     tick.names_by_id = names_by_id
@@ -562,9 +566,12 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         )
     else:
         for p in polled:
-            # An API older than names serves only the id: name it through
-            # the files. One with neither has no file to run from.
-            p.name = p.name or names_by_id.get(p.id, "")
+            # The file decides while it carries an id: its stem is where the
+            # worker runs it from, also before the converge has moved a file
+            # whose name the API changed (migration 000015). An API older
+            # than names serves only the id. One with neither has no file
+            # to run from.
+            p.name = names_by_id.get(p.id) or p.name
             if not p.name:
                 if p.pending_run_id:
                     logger.warning(
@@ -589,7 +596,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     # partial read: a transiently broken file must not lose its
     # last_run_at and re-fire on repair.
     if not files.had_errors:
-        state.prune(file_names)
+        state.prune(file_names | file_ids)
         # Same standard of proof for cached credentials: evict only when
         # the pipeline is gone from this error-free file set AND from a
         # successful poll. Absence from just one poll keeps the entry for
@@ -605,7 +612,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                     # (disabled, deleted) has no saved destination to vouch for.
                     del _dest_cache[stale]
 
-    for cfg in files.configs:
+    for cfg in configs:
         if _shutdown:
             break
         # One broken config must not abandon the rest of the tick.
@@ -660,8 +667,11 @@ def _resolve_credentials(
     fallback), then the in-memory poll cache, else nothing. Either way the
     poll's destination for them comes along (credential_binding).
     """
+    # The caches are keyed by name; a pipeline re-created under the name
+    # (a new uid) must not be offered the old one's entries.
+    cached = _uid_cache.get(cfg.name, cfg.id) == cfg.id
     if polled is None:
-        cfg.served_destination = _dest_cache.get(cfg.name)
+        cfg.served_destination = _dest_cache.get(cfg.name) if cached else None
     else:
         cfg.served_destination = next(
             (p.credential_destination for p in polled if _is_poll_of(p, cfg)), None
@@ -674,7 +684,7 @@ def _resolve_credentials(
     if cfg.has_file_credentials:
         # Decrypted from the checkout — git truth wins; no fallback.
         return None
-    if cfg.name in _creds_cache:
+    if cached and cfg.name in _creds_cache:
         # A cached {} is a valid "known credential-less" entry.
         cfg.source_credentials = _creds_cache[cfg.name]
         return None
@@ -687,12 +697,48 @@ def _resolve_credentials(
     return "not_in_poll_response"
 
 
+def _one_file_per_id(
+    configs: list[PipelineConfig], served: dict[str, str]
+) -> list[PipelineConfig]:
+    """Keep one file per id.
+
+    A copied file (``cp orders.yaml orders-copy.yaml``) is not a second
+    pipeline: workspace-api does not import it and removes it at its next
+    converge. Until then, running both would load twice into one dlt state.
+    The file at the name the API serves for the id (``served``) is kept,
+    else, with no poll, the first by path.
+    """
+    preferred = {c.id for c in configs if c.id and served.get(c.id) == c.name}
+    seen: dict[str, str] = {}
+    kept: list[PipelineConfig] = []
+    for cfg in configs:
+        if cfg.id in preferred and served.get(cfg.id) != cfg.name:
+            logger.warning(
+                "Pipeline file %s carries the id of %s — not running it",
+                cfg.name,
+                served[cfg.id],
+            )
+            continue
+        if cfg.id and cfg.id in seen:
+            logger.warning(
+                "Pipeline file %s carries the id of %s — not running it",
+                cfg.name,
+                seen[cfg.id],
+            )
+            continue
+        if cfg.id:
+            seen[cfg.id] = cfg.name
+        kept.append(cfg)
+    return kept
+
+
 def _is_poll_of(p: PipelineTrigger, cfg: PipelineConfig) -> bool:
-    """Whether a poll record is this pipeline's: by name, or by uid from an
-    API that serves no name."""
-    if p.name:
-        return p.name == cfg.name
-    return bool(cfg.id) and p.id == cfg.id
+    """Whether a poll record is this pipeline's: by the id when both have
+    one (the file's stem may not be the name the API serves yet), else by
+    name."""
+    if p.id and cfg.id:
+        return p.id == cfg.id
+    return bool(p.name) and p.name == cfg.name
 
 
 def _process_file_pipeline(
@@ -714,7 +760,7 @@ def _process_file_pipeline(
     # One-time migration: adopt central's last_run_at so existing
     # pipelines don't re-fire on the first files-mode tick.
     if cfg.name not in state and api_cfg is not None and api_cfg.last_run_at:
-        state.seed(cfg.name, api_cfg.last_run_at)
+        state.seed(cfg.name, api_cfg.last_run_at, cfg.id)
     cfg.last_run_at = state.get(cfg.name)
 
     # Triggers are the only definition-adjacent data taken from the
@@ -783,7 +829,7 @@ def _record_pipeline_outcome(
     # central semantics (last_run_at = created_at of the last success).
     # Success-only: a failure backs off through _last_failure_at instead.
     if tick.state is not None:
-        tick.state.record(cfg.name, tick.now)
+        tick.state.record(cfg.name, tick.now, cfg.id)
     # Extra best-effort snapshot so scheduler.json lands in the
     # post-run commit instead of waiting for the autosave window
     # (a crash in between would re-fire the run once).
@@ -838,8 +884,8 @@ def _run_due_transformations(
         try:
             # succeeded_pipelines holds names. The API names the pipeline
             # too, or (older) only its uid, mapped through the files.
-            after = cfg.trigger_after_pipeline_name or names_by_id.get(
-                cfg.trigger_after_pipeline_id, ""
+            after = names_by_id.get(cfg.trigger_after_pipeline_id) or (
+                cfg.trigger_after_pipeline_name
             )
             chained = bool(cfg.enabled and after and after in succeeded_pipelines)
             due = _should_run(cfg, now)
@@ -1388,7 +1434,8 @@ def _run_pipeline_step(
     # own Run-now still fails the step, as a disabled target must.
     # By name: the step's own, or (an API older than names) its uid mapped
     # through the files.
-    name = step.ref_name or tick.names_by_id.get(step.ref_id, "")
+    # The file's stem for the id first, as in the poll join.
+    name = tick.names_by_id.get(step.ref_id) or step.ref_name
     found = tick.pipelines.get(name)
     if found is not None and not found.enabled:
         _fail_step(step_run, "pipeline is disabled (in its definition file)")
