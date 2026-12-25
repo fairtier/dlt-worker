@@ -8,6 +8,7 @@ SIGTERM/SIGINT for graceful shutdown (important in Kubernetes).
 from __future__ import annotations
 
 import logging
+import re
 import signal
 import time
 import uuid
@@ -79,9 +80,13 @@ _dest_cache: dict[str, Any] = {}
 # The server uid per pipeline name, as the last successful poll served it:
 # what a file without ``id:`` runs and reports under while the API is down.
 _uid_cache: dict[str, str] = {}
+# The dlt_name the last successful poll served per pipeline name ("" from a
+# workspace-api before 0.58.0), kept with _uid_cache: a file without ``id:``
+# is checked against it during an outage as against the poll (_joins_poll).
+_served_dlt_cache: dict[str, str] = {}
 
 # Failure-aware backoff: start time of the last *failed* run per config —
-# "pipeline/<name>" for a pipeline, the id for a transformation
+# "pipeline/<state key>" for a pipeline, the id for a transformation
 # (_failure_key). last_run_at only advances on success, so
 # a deterministically failing scheduled config would otherwise re-fire
 # every poll tick — thousands of attempts a day hammering the source and
@@ -93,11 +98,34 @@ _last_failure_at: dict[str, datetime] = {}
 
 
 def _failure_key(cfg: PipelineConfig | TransformationConfig) -> str:
-    """The backoff key: pipelines by name, transformations by id, in one map
-    that a pipeline name can never collide in."""
+    """The backoff key: pipelines by their state key, transformations by id,
+    in one map that a pipeline key can never collide in."""
     if isinstance(cfg, PipelineConfig):
-        return "pipeline/" + cfg.name
+        return "pipeline/" + _state_key(cfg)
     return cfg.id
+
+
+def _state_key(cfg: PipelineConfig) -> str:
+    """What scheduler.json and the failure backoff keep a pipeline under.
+
+    Its ``dlt_name``, not its name: a name passes to another pipeline when
+    one is deleted and another created under it, also while the old one's
+    run is still going, and that run's finish must not stamp (or back off)
+    the new one. A ``dlt_name`` stays with its pipeline, through a move and
+    an un-archive too. The prefix keeps it apart from a name (a legacy
+    ``dlt_name`` is a display name) and from an id; dlt refuses a ``/`` in
+    a name. A file without the line (written by hand, until workspace-api's
+    converge stamps it) is kept under the display name it runs under, which
+    is the line the converge writes, so the key stays when it does; under
+    its name only when dlt refuses the display name (then the run's name
+    comes from the uid, which a file without ``id:`` learns only from the
+    poll).
+    """
+    if not cfg.dlt_name and (legacy := _legacy_dlt_name(cfg)):
+        return "dlt/" + legacy
+    if cfg.dlt_name:
+        return "dlt/" + cfg.dlt_name
+    return cfg.name
 
 
 # Workflows: start time of the last run this process began, per workflow id.
@@ -549,12 +577,14 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     file_names = {c.name for c in configs}
     names_by_id = {c.id: c.name for c in configs if c.id}
     file_ids = set(names_by_id)
+    file_keys = {_state_key(c) for c in configs}
     state = SchedulerState.load(config.DLT_STATE_DIR)
-    # Before anything prunes: an entry still under its id is not in
-    # file_names, and losing it would fire the pipeline at once.
-    state.sync_ids(names_by_id)
+    # Before anything prunes: an entry an older worker wrote under the name
+    # or the id is not under the file's key, and losing it would fire the
+    # pipeline at once.
+    state.adopt_names({c.name: _state_key(c) for c in configs})
+    state.sync_ids({c.id: _state_key(c) for c in configs if c.id})
 
-    tick.pipelines = {c.name: c for c in configs}
     tick.polled = polled
     tick.state = state
     by_name: dict[str, PipelineTrigger] = {}
@@ -585,6 +615,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
             _creds_cache[p.name] = p.source_credentials
             _dest_cache[p.name] = p.credential_destination
             _uid_cache[p.name] = p.id
+            _served_dlt_cache[p.name] = p.dlt_name
             if p.pending_run_id and p.name not in file_names:
                 logger.warning(
                     "Pending run for pipeline %s has no definition file yet "
@@ -596,7 +627,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     # partial read: a transiently broken file must not lose its
     # last_run_at and re-fire on repair.
     if not files.had_errors:
-        state.prune(file_names | file_ids)
+        state.prune(file_keys | file_ids)
         # Same standard of proof for cached credentials: evict only when
         # the pipeline is gone from this error-free file set AND from a
         # successful poll. Absence from just one poll keeps the entry for
@@ -606,19 +637,42 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                 if stale not in file_names and stale not in by_name:
                     del _creds_cache[stale]
                     _uid_cache.pop(stale, None)
+                    _served_dlt_cache.pop(stale, None)
             for stale in list(_dest_cache):
                 if stale not in by_name:
                     # Unlike credentials: a pipeline the poll no longer lists
                     # (disabled, deleted) has no saved destination to vouch for.
                     del _dest_cache[stale]
 
+    joined: list[PipelineConfig] = []
     for cfg in configs:
         if not cfg.id:
             # A file without id: runs under the uid the poll serves for its
-            # name (or served last, while the API is down). Set for every
-            # file before any runs: workflow steps find their pipeline by it.
+            # name (or served last, while the API is down: never when the
+            # poll answered without it, a pipeline deleted since or not yet
+            # imported). Set for every file before any runs: workflow steps
+            # find their pipeline by it.
             served = by_name.get(cfg.name)
-            cfg.id = served.id if served is not None else _uid_cache.get(cfg.name, "")
+            if served is not None:
+                uid, served_dlt = served.id, served.dlt_name
+            elif polled is not None:
+                uid, served_dlt = "", ""
+            else:
+                uid = _uid_cache.get(cfg.name, "")
+                served_dlt = _served_dlt_cache.get(cfg.name, "")
+            if uid and not _joins_poll(cfg, uid, served_dlt):
+                # The checkout lags a delete and re-create under this name:
+                # the file is the old pipeline's, the uid the new one's. Not
+                # run, and its poll record (run now, last run) not taken,
+                # until the converge writes the new pipeline's file.
+                _skip_mismatched(cfg, uid, served_dlt)
+                by_name.pop(cfg.name, None)
+                continue
+            cfg.id = uid
+        _mismatch_reported.pop(cfg.name, None)
+        joined.append(cfg)
+    configs = joined
+    tick.pipelines = {c.name: c for c in configs}
 
     for cfg in configs:
         if _shutdown:
@@ -743,6 +797,75 @@ def _better_file(cfg: PipelineConfig, best: PipelineConfig, served: str) -> bool
     return (len(cfg.name), cfg.name) < (len(best.name), best.name)
 
 
+# The (uid, served dlt_name) a file's mismatch was last logged for, per name:
+# the check fails on every tick until the converge catches up.
+_mismatch_reported: dict[str, tuple[str, str]] = {}
+
+
+def _skip_mismatched(cfg: PipelineConfig, uid: str, served_dlt: str) -> None:
+    _skipped(cfg, "dlt_name_mismatch")
+    if _mismatch_reported.get(cfg.name) == (uid, served_dlt):
+        return
+    _mismatch_reported[cfg.name] = (uid, served_dlt)
+    logger.warning(
+        "Pipeline %s: the file's dlt name is not the one workspace-api keeps "
+        "for %s (%s) — the checkout has not caught up with a re-created "
+        "pipeline, or the file's dlt_name was edited; not running it",
+        cfg.name,
+        uid,
+        served_dlt,
+    )
+
+
+def _joins_poll(cfg: PipelineConfig, uid: str, served_dlt: str) -> bool:
+    """Whether a file without ``id:`` is the pipeline the poll serves under
+    its name: the dlt name the file would run under is the one workspace-api
+    keeps for ``uid``.
+
+    That is the file's ``dlt_name`` line, else what the worker derives
+    without one (``pipeline_runner.dlt_pipeline_name``: the display name, or
+    ``pipeline_<uid hex>`` when dlt refuses that), which is also what
+    workspace-api stamps when it imports such a file. An empty
+    ``served_dlt`` is a workspace-api before 0.58.0, which does not serve
+    it: the join cannot be checked, which is not a mismatch.
+    """
+    if not served_dlt:
+        return True
+    return (cfg.dlt_name or _derived_dlt_name(cfg, uid)) == served_dlt
+
+
+def _derived_dlt_name(cfg: PipelineConfig, uid: str) -> str:
+    """The dlt name a file without a ``dlt_name`` line runs under:
+    ``pipeline_runner.dlt_pipeline_name``'s fallback, without importing dlt
+    into the poll loop. The display name when dlt accepts it as a file name
+    component (``FileStorage.validate_file_name_component``: pathvalidate's
+    Universal rules, a too-long name allowed, and none of ``. % { }``), else
+    ``pipeline_<uid hex>``. For the latter the name comes from the uid it is
+    checked against, so such a file always joins; its display name is the
+    only thing that could tell two pipelines apart, and dlt cannot use it.
+    """
+    return _legacy_dlt_name(cfg) or "pipeline_" + uid.replace("-", "").lower()
+
+
+def _legacy_dlt_name(cfg: PipelineConfig) -> str:
+    """The display name (``display_name:``, else the older ``name:``) when
+    dlt accepts it as a pipeline name, else ""."""
+    import pathvalidate
+
+    legacy = cfg.display_name or cfg.name
+    valid = bool(legacy) and not _DLT_INVALID_CHARACTERS.search(legacy)
+    if valid:
+        try:
+            pathvalidate.validate_filename(legacy, platform="Universal")
+        except pathvalidate.ValidationError as exc:
+            valid = exc.reason == pathvalidate.ErrorReason.INVALID_LENGTH
+    return legacy if valid else ""
+
+
+# dlt's FILE_COMPONENT_INVALID_CHARACTERS (dlt.common.storages.file_storage).
+_DLT_INVALID_CHARACTERS = re.compile(r"[.%{}]")
+
+
 def _is_poll_of(p: PipelineTrigger, cfg: PipelineConfig) -> bool:
     """Whether a poll record is this pipeline's: by the id when both have
     one (the file's stem may not be the name the API serves yet), else by
@@ -766,9 +889,10 @@ def _process_file_pipeline(
 
     # One-time migration: adopt central's last_run_at so existing
     # pipelines don't re-fire on the first files-mode tick.
-    if cfg.name not in state and api_cfg is not None and api_cfg.last_run_at:
-        state.seed(cfg.name, api_cfg.last_run_at, cfg.id)
-    cfg.last_run_at = state.get(cfg.name)
+    key = _state_key(cfg)
+    if key not in state and api_cfg is not None and api_cfg.last_run_at:
+        state.seed(key, api_cfg.last_run_at, cfg.id)
+    cfg.last_run_at = state.get(key)
 
     # Triggers are the only definition-adjacent data taken from the
     # poll; polled schedule/enabled/definitions are ignored.
@@ -836,7 +960,7 @@ def _record_pipeline_outcome(
     # central semantics (last_run_at = created_at of the last success).
     # Success-only: a failure backs off through _last_failure_at instead.
     if tick.state is not None:
-        tick.state.record(cfg.name, tick.now, cfg.id)
+        tick.state.record(_state_key(cfg), tick.now, cfg.id)
     # Extra best-effort snapshot so scheduler.json lands in the
     # post-run commit instead of waiting for the autosave window
     # (a crash in between would re-fire the run once).
@@ -1556,10 +1680,7 @@ def _same_pipeline(fresh: PipelineConfig, cfg: PipelineConfig) -> bool:
         return False
     if fresh.dlt_name == cfg.dlt_name:
         return True
-    return not cfg.dlt_name and fresh.dlt_name in {
-        cfg.display_name or cfg.name,
-        "pipeline_" + cfg.id.replace("-", "").lower(),
-    }
+    return not cfg.dlt_name and fresh.dlt_name == _derived_dlt_name(cfg, cfg.id)
 
 
 def _reload_definition(name: str) -> PipelineConfig | None:

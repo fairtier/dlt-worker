@@ -8,7 +8,7 @@ Worker that runs declarative data pipelines via [dlt](https://dlthub.com/), writ
 
 ## How it works
 
-1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); the file stem is the pipeline's name and the key of everything the worker keeps per pipeline (see [Pipeline names](#pipeline-names)); an `id:` that is there but not a UUID (the only kind workspace-api writes) makes the file broken
+1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); the file stem is the pipeline's name, and its `dlt_name` the key of its schedule state (see [Pipeline names](#pipeline-names)); an `id:` that is there but not a UUID (the only kind workspace-api writes) makes the file broken
 2. Evaluates cron schedules (or manual triggers) to decide which pipelines to run; the worker owns `last_run_at` locally (`scheduler.json` in the state dir), so scheduling keeps working when the control plane is unreachable
 3. Runs each due pipeline using [dlt](https://dlthub.com/) with Iceberg table format
 4. Runs due workflows — linear sequences of pipelines and transformations (see [Workflows](#workflows))
@@ -449,18 +449,24 @@ another name dlt finds no state, and an incremental pipeline loads everything
 again. A `dlt_name` dlt refuses fails the run and says so.
 
 **The name is the path.** A pipeline's name, the stem of
-`pipelines/<name>.yaml`, is how the worker keeps it: `scheduler.json`, the
-failure backoff and the credential cache are keyed by it, and the poll serves
-it beside the uid. `id:` (workspace-api's uid) is optional. When a file has one,
-it is used to:
+`pipelines/<name>.yaml`, is how the worker finds it: the credential cache is
+keyed by it, and the poll serves it beside the uid. `scheduler.json` and the
+failure backoff are keyed by the dlt name the file runs under instead
+(`dlt/<dlt_name>`, 0.34.0; for a file without the line, its display name when
+dlt accepts it, which is the line workspace-api's converge then writes, so the
+key stays; the name only when dlt refuses it), because a name can pass to
+another pipeline while a run of the old one is still going, and a `dlt_name`
+never does (see below). A worker before 0.34.0 kept them by name, or before
+that by uid; on every load, before anything is pruned, such an entry is moved
+to the file's key (the later stamp when both are there). This needs no API, so
+a worker upgraded during an outage reads every pipeline's last run and fires
+nothing early.
 
-- keep `scheduler.json` under the uid as well as the name. A worker before
-  names keyed it by uid; on every load, before anything is pruned, the name's
-  entry is made the uid's (the later stamp when both are there). This needs no
-  API, so a worker started during an outage reads every pipeline's last run
-  and fires nothing early. The same entry follows a file that moved (a rename
-  on a workspace-api before names, or the one-off move after its migration),
-  and a worker image rolled back finds it under the uid;
+`id:` (workspace-api's uid) is optional, and workspace-api stops writing it in
+release B of workspace as code. When a file has one, it is used to:
+
+- keep `scheduler.json` under the uid as well, which a worker image rolled
+  back to one before 0.34.0 finds;
 - join the poll: its record is matched through the `id:` first, so a file runs
   from where it is also while the name workspace-api serves for it differs
   from its stem (until the converge moves the file). An older API serves only
@@ -470,15 +476,25 @@ it is used to:
 - record the run in the workspace database, whose rows keep a uid.
 
 A file without `id:` runs under the uid the poll serves for its name (and,
-during an outage, the uid the last poll served). Until a poll has named it,
-workspace-api has not imported the file, so it is not run: the run could be
-neither recorded nor reported. A pipeline deleted and created again under the
-same name is a new pipeline: its file has a new `id:`, which has no
-`scheduler.json` entry, so it reads as never run, and it runs under its own
+during an outage, the uid the last poll served), once the join is checked:
+the dlt name the file would run under (its `dlt_name` line, else the display
+name or `pipeline_<uid hex>` as below, which is also what workspace-api stamps
+when it imports such a file) must be the `dlt_name` the poll serves for that
+uid (workspace-api 0.58.0 and later; an older one serves none, which is not a
+mismatch). It is not, while the checkout lags a delete and re-create under the
+same name (a minute or so): the file is the old pipeline's and the uid the new
+one's. Then the file is not run and the poll record's run now and last run
+are not taken, until the converge writes the new pipeline's file. Until a poll
+has named it, workspace-api has not imported the file, so it is not run: the
+run could be neither recorded nor reported. A pipeline deleted and created again under the
+same name is a new pipeline: its file has a new `dlt_name` (and, from a
+release A workspace-api, a new `id:`), which has no `scheduler.json` entry, so
+it reads as never run, and it runs under its own
 `dlt_name`, so no load state of the old one is restored into it. The credential
 cache is keyed by name and checked against the uid it was served for, so a
 re-created pipeline is never offered the old one's credentials. The failure
-backoff is in memory and keyed by name: a moved file loses its backoff once.
+backoff is in memory and keyed like `scheduler.json` (`pipeline/<key>`), so a
+late failure of the old pipeline backs off its `dlt_name`, not the new one.
 
 **A run is matched by its uid, never by its name.** A name passes to another
 pipeline when one is deleted and another created under it, and that can happen
@@ -505,19 +521,25 @@ poll served for its name when the tick started):
   and not sent again: a run whose `dlt_name` is not its uid's pipeline's ran
   from a file that is not that pipeline's, and stays in the worker's own record.
 
-Two things still go by name, and what that costs:
+One case keeps the name: a file with neither `dlt_name` nor `id:` whose
+display name dlt refuses is kept under its name. Delete such a pipeline and
+create another under the name, and the new one may take the old one's last
+run once and wait for its next slot (late, never early); its failure backoff
+is lost once when the converge stamps the file's `dlt_name`.
 
-- `scheduler.json` and the failure backoff. The old pipeline's run, finishing
-  after the new one was created, stamps the name's entry. A new pipeline whose
-  file has `id:` has no entry under its uid, so the stamp is dropped on the
-  next load; one whose file has no `id:` reads as having run then (or backs
-  off), so its first scheduled run waits for its next slot.
-- A file without `id:` takes its uid from the poll by name. While the checkout
-  lags the API (a minute or so), a re-created pipeline's uid is served for the
-  old pipeline's file. With a `dlt_name` line the API refuses the report;
-  without one the run lands in the new pipeline's history and counts as its
-  run this tick. The poll does not serve `dlt_name`, so the worker cannot tell;
-  files workspace-api writes carry `id:` until release B of workspace as code.
+What the name still keys, and why that is safe: the credential cache (checked
+against the uid it was served for), and the poll join of a file without `id:`
+(checked against the `dlt_name` as above). `scheduler.json` and the failure
+backoff no longer do (0.34.0): the old pipeline's run, finishing after a new
+one was created under its name, stamps the old `dlt_name`'s entry, which the
+next prune drops, so the new pipeline still reads as never run.
+
+Rolling the worker back to 0.33.0: its `scheduler.json` entries are by name
+(and by uid for a file with `id:`), so a pipeline without `id:` finds no entry
+of its own. With the API reachable it takes the poll's last run (the
+one-time seed above) and fires nothing early; during an outage it reads as
+never run and fires once. The `dlt/` entries it does not know are pruned, and
+its name entries are moved again on the next upgrade.
 
 ## Switching a pipeline with nested data to merge
 

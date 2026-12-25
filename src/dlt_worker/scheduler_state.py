@@ -2,11 +2,19 @@
 
 In files mode the worker — not the central API — owns ``last_run_at``.
 It lives in ``<state_dir>/scheduler.json`` as a flat
-``{key: ISO-8601 UTC}`` object, keyed by the pipeline's name and, while the
-files still carry ``id:``, by its id too (``sync_ids``), deliberately inside the
-git-synced dlt state directory so it snapshots, restores, and (when
-needed) gets break-glass-edited together with the rest of the machine
-state.
+``{key: ISO-8601 UTC}`` object, deliberately inside the git-synced dlt state
+directory so it snapshots, restores, and (when needed) gets
+break-glass-edited together with the rest of the machine state.
+
+The key is the pipeline's data identity, ``dlt/<dlt_name>`` (``main._state_key``),
+and the file stem only for a file without a ``dlt_name`` line. A name passes
+to another pipeline when one is deleted and another created under it, also
+while the old one's run is still going; its ``dlt_name`` never does
+(workspace-api keeps it reserved while the archived row exists), so a late
+finish of the old run stamps the old pipeline's entry, which the next prune
+drops, and never the new one's. While a file carries ``id:`` the entry is
+kept under the id too (``sync_ids``), for a worker image rolled back to one
+that keys by id.
 
 Persistence is best-effort: a corrupt or unwritable file degrades to
 in-memory state and a log line, never a crashed scheduler.
@@ -63,55 +71,78 @@ class SchedulerState:
     def __contains__(self, pipeline_id: str) -> bool:
         return pipeline_id in self._entries
 
-    def seed(self, name: str, at: datetime, pipeline_id: str = "") -> None:
+    def seed(self, key: str, at: datetime, pipeline_id: str = "") -> None:
         """One-time migration: adopt the API's last_run_at, never overwrite."""
-        if name in self._entries:
+        if key in self._entries:
             return
-        self._set(name, at, pipeline_id)
+        self._set(key, at, pipeline_id)
         self._save()
 
-    def record(self, name: str, at: datetime, pipeline_id: str = "") -> None:
-        self._set(name, at, pipeline_id)
+    def record(self, key: str, at: datetime, pipeline_id: str = "") -> None:
+        self._set(key, at, pipeline_id)
         self._save()
 
-    def _set(self, name: str, at: datetime, pipeline_id: str) -> None:
-        # Under the id as well while files still carry one: the id entry
-        # follows the pipeline through a file move (sync_ids), tells a
-        # re-created pipeline of the same name from the old one, and is what
-        # an older worker reads if the image is rolled back.
-        self._entries[name] = at
-        if pipeline_id and pipeline_id != name:
+    def _set(self, key: str, at: datetime, pipeline_id: str) -> None:
+        # Under the id as well while a file carries one: it is what an older
+        # worker reads if the image is rolled back.
+        self._entries[key] = at
+        if pipeline_id and pipeline_id != key:
             self._entries[pipeline_id] = at
 
-    def sync_ids(self, names_by_id: dict[str, str]) -> None:
-        """Make each file's name entry the one its ``id:`` has.
+    def adopt_names(self, keys_by_name: dict[str, str]) -> None:
+        """Move an entry a worker before ``dlt_name`` keys wrote under a
+        file's name to the file's key.
 
-        Must run before ``prune``. ``names_by_id`` comes from the ``id:``
+        Must run before ``sync_ids`` and ``prune``. ``keys_by_name`` comes
+        from the files, so it needs no API: a worker upgraded during an
+        outage reads every pipeline's last run and fires nothing early. The
+        name entry goes, so it is not taken again. Both there: the later
+        stamp. This worker writes a name entry only for a file without
+        ``dlt_name`` whose display name dlt refuses; were such a pipeline
+        deleted and another created under the name, its last run would pass
+        to the new one, which then waits for its next slot.
+        """
+        changed = False
+        for name, key in keys_by_name.items():
+            if key == name or name not in self._entries:
+                continue
+            stamp = self._entries.pop(name)
+            current = self._entries.get(key)
+            if current is None or stamp > current:
+                self._entries[key] = stamp
+            changed = True
+        if changed:
+            self._save()
+
+    def sync_ids(self, keys_by_id: dict[str, str]) -> None:
+        """Make each file's entry the one its ``id:`` has.
+
+        Must run before ``prune``. ``keys_by_id`` comes from the ``id:``
         the files carry, so it needs no API. While files carry ids the id
-        entry is the truth and the name entry a copy of it:
+        entry is the truth and the key's entry a copy of it:
 
-        - state an older worker wrote (keyed by id) is found under the name;
+        - state an older worker wrote (keyed by id) is found under the key;
         - a file that moved (new stem, same id) keeps its last run;
-        - a file under a name whose entry has no id entry (the pipeline was
-          deleted and created again under that name: a new id) starts fresh.
+        - a file whose entry has no id entry (the pipeline was deleted and
+          created again under that name: a new id) starts fresh.
 
         Both entries there with different stamps: the later one wins.
         """
         changed = False
-        for pipeline_id, name in names_by_id.items():
-            if pipeline_id == name:
+        for pipeline_id, key in keys_by_id.items():
+            if pipeline_id == key:
                 continue
             stamp = self._entries.get(pipeline_id)
             if stamp is None:
-                if self._entries.pop(name, None) is not None:
+                if self._entries.pop(key, None) is not None:
                     changed = True
                 continue
             # Both there and apart (an operator's edit of one of them): the
             # later stamp, under both keys.
-            current = self._entries.get(name)
+            current = self._entries.get(key)
             latest = stamp if current is None or stamp > current else current
             if current != latest or stamp != latest:
-                self._entries[name] = latest
+                self._entries[key] = latest
                 self._entries[pipeline_id] = latest
                 changed = True
         if changed:
@@ -119,7 +150,7 @@ class SchedulerState:
 
     def prune(self, keep: set[str]) -> None:
         """Drop entries whose pipeline no longer has a definition file
-        (``keep`` is the set of names and of the ids the files carry)."""
+        (``keep`` is the set of the files' keys and of the ids they carry)."""
         stale = [pid for pid in self._entries if pid not in keep]
         if not stale:
             return
