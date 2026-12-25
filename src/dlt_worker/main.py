@@ -72,6 +72,10 @@ _STALE_SWEEP_INTERVAL = 3600
 # only: credentials decrypted from the checkout's .credentials.age files
 # take precedence.
 _creds_cache: dict[str, dict[str, Any]] = {}
+# The poll's credentialDestination per pipeline id, kept and evicted like
+# _creds_cache: a file with no binding of its own is checked against it
+# (credential_binding), and a workspace-api restart must not stop it.
+_dest_cache: dict[str, Any] = {}
 
 # Failure-aware backoff: start time of the last *failed* run per config id
 # (pipelines and transformations). last_run_at only advances on success, so
@@ -532,6 +536,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         for p in polled:
             by_id[p.id] = p
             _creds_cache[p.id] = p.source_credentials
+            _dest_cache[p.id] = p.credential_destination
             if p.pending_run_id and p.id not in file_ids:
                 logger.warning(
                     "Pending run for pipeline %s has no definition file yet "
@@ -552,6 +557,11 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
             for stale_id in list(_creds_cache):
                 if stale_id not in file_ids and stale_id not in by_id:
                     del _creds_cache[stale_id]
+            for stale_id in list(_dest_cache):
+                if stale_id not in by_id:
+                    # Unlike credentials: a pipeline the poll no longer lists
+                    # (disabled, deleted) has no saved destination to vouch for.
+                    del _dest_cache[stale_id]
 
     for cfg in files.configs:
         if _shutdown:
@@ -608,10 +618,12 @@ def _resolve_credentials(
     fallback), then the in-memory poll cache, else nothing. Either way the
     poll's destination for them comes along (credential_binding).
     """
-    for p in polled or []:
-        if p.id == cfg.id:
-            cfg.served_destination = p.credential_destination
-            break
+    if polled is None:
+        cfg.served_destination = _dest_cache.get(cfg.id)
+    else:
+        cfg.served_destination = next(
+            (p.credential_destination for p in polled if p.id == cfg.id), None
+        )
     if cfg.has_file_credentials:
         # Decrypted from the checkout — git truth wins; no fallback.
         return None
@@ -1430,6 +1442,7 @@ def _repoll(cfg: PipelineConfig, client: APIClient) -> PipelineTrigger | None:
     for p in polled:
         if p.id == cfg.id:
             _creds_cache[p.id] = p.source_credentials
+            _dest_cache[p.id] = p.credential_destination
             return p
     return None
 

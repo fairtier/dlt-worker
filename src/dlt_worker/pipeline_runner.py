@@ -264,11 +264,10 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
             fallbacks: paginator_fallback.FallbackWatch | None = None
             # Before anything is built: a credential goes only to the
             # destination it was saved for, whatever the repo file says.
-            binding_warnings = credential_binding.check(
+            credential_binding.check(
                 cfg.source_type,
                 cfg.source_config,
                 cfg.source_credentials,
-                from_file=cfg.has_file_credentials,
                 served=cfg.served_destination,
             )
             if cfg.source_type == "rest_api":
@@ -376,9 +375,7 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                 )
 
             warnings = _scrubbed(
-                binding_warnings
-                + (fallbacks.warnings() if fallbacks is not None else []),
-                cfg,
+                fallbacks.warnings() if fallbacks is not None else [], cfg
             )
             _report_warnings(cfg.name, warnings)
 

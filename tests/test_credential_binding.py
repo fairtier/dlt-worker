@@ -11,7 +11,6 @@ import pytest
 
 from dlt_worker.api_client import PipelineConfig
 from dlt_worker.credential_binding import (
-    UNBOUND_WARNING,
     CredentialBindingError,
     check,
     destination,
@@ -101,7 +100,7 @@ class TestDestination:
 
 class TestFilesystem:
     def test_unchanged_bucket_runs(self) -> None:
-        assert check("filesystem", _cfg().source_config, FS_BOUND, from_file=True) == []
+        assert check("filesystem", _cfg().source_config, FS_BOUND) is None
 
     @pytest.mark.parametrize(
         "moved",
@@ -114,49 +113,44 @@ class TestFilesystem:
     )
     def test_moved_bucket_is_refused(self, moved: str) -> None:
         with pytest.raises(CredentialBindingError, match="bucket_url now is"):
-            check("filesystem", {"bucket_url": moved}, FS_BOUND, from_file=True)
+            check("filesystem", {"bucket_url": moved}, FS_BOUND)
 
     def test_public_http_bucket_uses_no_credentials(self) -> None:
         """Nothing is sent to a public origin, so nothing is checked."""
         cfg = {"bucket_url": "https://public.example.org/data/"}
-        assert check("filesystem", cfg, FS_BOUND, from_file=False) == []
+        assert check("filesystem", cfg, FS_BOUND) is None
 
     def test_no_credentials_nothing_to_bind(self) -> None:
-        assert check("filesystem", {"bucket_url": BUCKET}, {}, from_file=False) == []
+        assert check("filesystem", {"bucket_url": BUCKET}, {}) is None
 
-    def test_unbound_file_credentials_run_with_a_warning(self) -> None:
-        warnings = check("filesystem", {"bucket_url": BUCKET}, S3_KEYS, from_file=True)
-        assert [w.code for w in warnings] == [UNBOUND_WARNING]
-        assert "workspace-api did not say" in warnings[0].message
-
-    def test_unbound_polled_credentials_are_refused(self) -> None:
-        with pytest.raises(
-            CredentialBindingError, match="arrived without the bucket_url"
-        ):
-            check("filesystem", {"bucket_url": BUCKET}, S3_KEYS, from_file=False)
+    def test_unbound_credentials_with_nothing_served_are_refused(self) -> None:
+        """A file older than the binding, replayed from history, for a
+        pipeline the poll does not list (disabled, deleted, new)."""
+        with pytest.raises(CredentialBindingError, match="served none"):
+            check("filesystem", {"bucket_url": BUCKET}, S3_KEYS)
 
     def test_credentials_of_another_source_type(self) -> None:
         """A push that turns a duckdb pipeline into a filesystem one keeps
         the duckdb credentials' binding, which says so."""
         with pytest.raises(CredentialBindingError, match="saved for a duckdb source"):
-            check("filesystem", {"bucket_url": BUCKET}, DUCK_BOUND, from_file=True)
+            check("filesystem", {"bucket_url": BUCKET}, DUCK_BOUND)
 
     def test_malformed_binding(self) -> None:
         creds = {**S3_KEYS, "destination": "s3://anything/"}
         with pytest.raises(CredentialBindingError, match="does not read"):
-            check("filesystem", {"bucket_url": BUCKET}, creds, from_file=True)
+            check("filesystem", {"bucket_url": BUCKET}, creds)
 
 
 class TestDuckDB:
     def test_unchanged_runs(self) -> None:
-        assert check("duckdb", DUCK_CONFIG, DUCK_BOUND, from_file=True) == []
+        assert check("duckdb", DUCK_CONFIG, DUCK_BOUND) is None
 
     def test_table_names_are_not_a_destination(self) -> None:
         cfg = {
             **DUCK_CONFIG,
             "tables": [{"name": "customers"}, DUCK_CONFIG["tables"][1]],
         }
-        assert check("duckdb", cfg, DUCK_BOUND, from_file=True) == []
+        assert check("duckdb", cfg, DUCK_BOUND) is None
 
     @pytest.mark.parametrize(
         ("change", "named"),
@@ -188,19 +182,15 @@ class TestDuckDB:
     def test_moved_is_refused(self, change: dict[str, Any], named: str) -> None:
         cfg = {**DUCK_CONFIG, **change}
         with pytest.raises(CredentialBindingError, match=named):
-            check("duckdb", cfg, DUCK_BOUND, from_file=True)
+            check("duckdb", cfg, DUCK_BOUND)
 
     def test_no_credentials_nothing_to_bind(self) -> None:
         cfg = {**DUCK_CONFIG, "attach": None, "extension": "webbed"}
-        assert check("duckdb", cfg, {}, from_file=False) == []
+        assert check("duckdb", cfg, {}) is None
 
-    def test_unbound_polled_credentials_are_refused(self) -> None:
+    def test_unbound_credentials_with_nothing_served_are_refused(self) -> None:
         with pytest.raises(CredentialBindingError, match="attach template"):
-            check("duckdb", DUCK_CONFIG, DUCK_CREDS, from_file=False)
-
-    def test_unbound_file_credentials_run_with_a_warning(self) -> None:
-        warnings = check("duckdb", DUCK_CONFIG, DUCK_CREDS, from_file=True)
-        assert [w.code for w in warnings] == [UNBOUND_WARNING]
+            check("duckdb", DUCK_CONFIG, DUCK_CREDS)
 
 
 class TestRunPipeline:
@@ -241,12 +231,18 @@ class TestRunPipeline:
     @patch("dlt_worker.pipeline_runner._run_once", return_value=(3, True))
     @patch("dlt_worker.pipeline_runner._build_source")
     @patch("dlt_worker.pipeline_runner.dlt.pipeline")
-    def test_unbound_file_credentials_succeed_with_the_warning(
+    def test_unbound_file_vouched_for_by_the_poll_runs(
         self, mock_pipeline: MagicMock, mock_build: MagicMock, mock_run: MagicMock
     ) -> None:
-        report = run_pipeline(_cfg(source_credentials=dict(S3_KEYS)))
+        """An existing pipeline whose file predates the binding (or that
+        workspace-api cannot re-render) keeps running."""
+        cfg = _cfg(
+            source_credentials=dict(S3_KEYS),
+            served_destination=FS_BOUND["destination"],
+        )
+        report = run_pipeline(cfg)
         assert report.status == "success"
-        assert [w.code for w in report.warnings] == [UNBOUND_WARNING]
+        assert report.warnings == []
 
     @patch("dlt_worker.pipeline_runner._run_once", return_value=(3, True))
     @patch("dlt_worker.pipeline_runner._build_source")
@@ -298,7 +294,7 @@ class TestSqlDatabaseCannotBeRepointed:
 
     def test_has_no_binding(self) -> None:
         creds = {"connection_string": "postgresql://u:p@db.example.com/shop"}
-        assert check("sql_database", {"tables": ["x"]}, creds, from_file=False) == []
+        assert check("sql_database", {"tables": ["x"]}, creds) is None
 
 
 class TestGoogleSheetsCannotBeRepointed:
@@ -334,6 +330,19 @@ class TestGoogleSheetsCannotBeRepointed:
             assert urlsplit(call.args[0]).hostname == "sheets.googleapis.com"
 
 
+class TestPollServesOnlyTheSourceType:
+    def test_a_type_switch_against_the_saved_type_is_refused(self) -> None:
+        """Saved as sql_database; YAML turned back to filesystem next to an
+        older S3-key file from history."""
+        with pytest.raises(CredentialBindingError, match="saved for a sql_database"):
+            check(
+                "filesystem",
+                {"bucket_url": BUCKET},
+                S3_KEYS,
+                served={"source_type": "sql_database"},
+            )
+
+
 class TestServedDestination:
     """The poll's destination checks a file that records none, or a bound
     file replayed from the repository's history."""
@@ -341,7 +350,7 @@ class TestServedDestination:
     def test_unbound_file_matching_the_served_destination_runs_clean(self) -> None:
         served = FS_BOUND["destination"]
         cfg = {"bucket_url": BUCKET}
-        assert check("filesystem", cfg, S3_KEYS, from_file=True, served=served) == []
+        assert check("filesystem", cfg, S3_KEYS, served=served) is None
 
     def test_replayed_unbound_file_with_a_moved_bucket_is_refused(self) -> None:
         """git checkout <old sha> -- x.credentials.age, then repoint the YAML."""
@@ -351,7 +360,6 @@ class TestServedDestination:
                 "filesystem",
                 {"bucket_url": "s3://someone-elses-bucket/"},
                 S3_KEYS,
-                from_file=True,
                 served=served,
             )
 
@@ -362,7 +370,6 @@ class TestServedDestination:
                 "duckdb",
                 cfg,
                 DUCK_CREDS,
-                from_file=True,
                 served=DUCK_BOUND["destination"],
             )
 
@@ -378,7 +385,6 @@ class TestServedDestination:
                 "filesystem",
                 {"bucket_url": "s3://old/"},
                 old,
-                from_file=True,
                 served=FS_BOUND["destination"],
             )
 
@@ -388,7 +394,6 @@ class TestServedDestination:
                 "filesystem",
                 {"bucket_url": BUCKET},
                 FS_BOUND,
-                from_file=True,
                 served="{nope",
             )
 

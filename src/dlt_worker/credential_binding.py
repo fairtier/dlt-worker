@@ -40,11 +40,10 @@ Before a run, :func:`check`:
   filesystem source over a public ``http(s)`` URL);
 - refuses the run when the destination differs from the one in the
   credentials or the one the poll served;
-- with neither, refuses a polled credential (a current workspace-api always
-  binds what it serves) and runs a ``.credentials.age`` one with a
-  ``credentials_unbound`` warning: that is a file with no binding while
-  workspace-api is unreachable or older than the binding, and refusing it
-  would stop pipelines that ran yesterday.
+- refuses the run when there is neither. The poll's destination is cached
+  like the credentials, so a workspace-api restart does not stop a pipeline
+  whose file has no binding; one the poll does not list (disabled, deleted)
+  does not run with such a file.
 
 Nothing here imports dlt.
 """
@@ -53,11 +52,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from dlt_worker.api_client import RunWarning
-
 DESTINATION_KEY = "destination"
-
-UNBOUND_WARNING = "credentials_unbound"
 
 _BOUND_TYPES = ("filesystem", "duckdb")
 
@@ -131,18 +126,17 @@ def check(
     source_config: dict[str, Any],
     credentials: Any,
     *,
-    from_file: bool,
     served: Any = None,
-) -> list[RunWarning]:
+) -> None:
     """Raise :class:`CredentialBindingError` when the credentials may not be
-    used with this definition; return the warnings a run with them carries.
+    used with this definition.
 
     ``served`` is the destination the poll served for this pipeline, None
     when it served none."""
     if source_type not in _BOUND_TYPES or not isinstance(credentials, dict):
-        return []
+        return
     if not _uses_credentials(source_type, source_config, credentials):
-        return []
+        return
     want = destination(source_type, source_config)
     assert want is not None  # every _BOUND_TYPES entry has one
     refs = [r for r in (credentials.get(DESTINATION_KEY), served) if r is not None]
@@ -150,14 +144,14 @@ def check(
         if ref != want:
             raise CredentialBindingError(_moved_message(source_type, ref, want))
     if refs:
-        return []
-    if from_file:
-        return [_unbound_warning(source_type)]
+        return
     raise CredentialBindingError(
-        f"{source_type}: the credentials of this pipeline arrived without the"
-        f" {_FIELDS[source_type]} they were saved for, so the worker cannot"
-        " tell whether they still go there. Update workspace-api, or enter"
-        " the credentials again in the Console."
+        f"{source_type}: the worker cannot check that the credentials of this"
+        f" pipeline go to the {_FIELDS[source_type]} they were saved for: they"
+        " record none, and workspace-api served none for this pipeline (not"
+        " reachable since the worker started, not listing the pipeline, or"
+        " older than 0.50.0). Enter the credentials again in the Console to"
+        " bind them."
     )
 
 
@@ -165,18 +159,6 @@ _FIELDS = {
     "filesystem": "bucket_url",
     "duckdb": "attach template, extensions and table queries",
 }
-
-
-def _unbound_warning(source_type: str) -> RunWarning:
-    return RunWarning(
-        code=UNBOUND_WARNING,
-        message=(
-            f"The worker could not check that the credentials of this pipeline"
-            f" go to the {_FIELDS[source_type]} they were saved for: they record"
-            " none, and workspace-api did not say (unreachable, or older than"
-            " 0.50.0)."
-        ),
-    )
 
 
 def _moved_message(source_type: str, bound: Any, want: dict[str, Any]) -> str:

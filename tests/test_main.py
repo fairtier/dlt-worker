@@ -1740,3 +1740,24 @@ class TestServedDestinationReachesTheRun:
         assert len(seen) == 3
         assert seen[0] is None
         assert seen[-1] == new
+
+
+class TestDestinationCache:
+    def setup_method(self) -> None:
+        main._dest_cache.clear()
+
+    def teardown_method(self) -> None:
+        main._dest_cache.clear()
+
+    def test_outage_uses_the_last_served_destination(self) -> None:
+        dest = {"source_type": "filesystem", "bucket_url": "s3://b/"}
+        main._dest_cache[P1] = dest
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        assert main._resolve_credentials(cfg, None) is None
+        assert cfg.served_destination == dest
+
+    def test_a_poll_that_does_not_list_the_pipeline_vouches_for_nothing(self) -> None:
+        main._dest_cache[P1] = {"source_type": "filesystem", "bucket_url": "s3://b/"}
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        main._resolve_credentials(cfg, [_make_trigger(id="other")])
+        assert cfg.served_destination is None

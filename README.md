@@ -195,12 +195,16 @@ not a secret, so error messages are not scrubbed of it.
 The poll's destination is what checks a file with no `destination` of its own:
 one rendered before 0.50.0, one workspace-api cannot read (a pipeline imported
 from the repository), or an older file pushed back from the repository's
-history. With neither destination:
-
-- credentials from the poll are refused: a current workspace-api binds what it serves;
-- credentials from a `.credentials.age` file run, with a `credentials_unbound`
-  run warning. That happens only while workspace-api is unreachable or older
-  than 0.50.0.
+history. For a source type without a binding the poll serves only the saved
+`source_type`, so a definition switched to `filesystem` or `duckdb` next to an
+older credential file of that type is refused too. The last destination each
+pipeline was served is kept in memory, like its credentials, for while
+workspace-api is unreachable. With neither destination the run is refused:
+that is a file with no binding for a pipeline the poll does not list (disabled
+or deleted there), one workspace-api created from a file in the repository and
+nobody has entered credentials for since (it serves no destination for those),
+or a worker that has not reached a workspace-api 0.50.0 or later since it
+started.
 
 What this changes for existing pipelines:
 
@@ -210,8 +214,11 @@ What this changes for existing pipelines:
 - A duckdb query or attach template changed in the repository, which
   workspace-api already refused to adopt, used to run from the checkout anyway;
   it is now refused until the credentials are entered again in the Console.
+- A `filesystem` `file_glob` with a leading `/` is refused. It used to name a
+  bucket, not a path inside `bucket_url`, so it never read what it seemed to.
 - Roll out workspace-api 0.50.0 before this worker: an older one serves no
-  destination, and its polled credentials are refused.
+  destination, and every `filesystem` or `duckdb` pipeline with credentials
+  would be refused.
 
 Source tests take their definition and credentials from one workspace-api
 request, not from the repository, and are not checked here.
