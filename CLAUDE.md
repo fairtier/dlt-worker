@@ -63,6 +63,7 @@ src/dlt_worker/       # Application source
   catalog_token.py    # dbt's own short-lived catalog token: reads it, checks access before a run, explains a run that outlived it. Never falls back to the OAuth client
   dbt_runner.py       # The dbt container's runner, and with --once the runner of a run pod (nonce + network check)
   dbt_job.py          # DBT_RUN_MODE=pod: one Kubernetes Job per dbt run, over plain REST (no kubernetes package)
+  probes.py           # Operator checks run with kubectl exec (`python -m dlt_worker.probes dbt-isolation`): statuses only, never content (README "Checking that dbt can't read the worker's secrets")
   dbt_project.py      # Makes the run's clone v2-ready: lake catalog merge, v2 flags when missing, on-run-start SET GLOBAL + setting guards, the create_table_as macro
   dbt_macros/         # dbt-oss's duckdb__create_table_as + Iceberg write.parquet.row-group-size, written into the clone (DuckDB 2.0 buffers 128 MB row groups otherwise). Follows DBT_VERSION in the Dockerfile
   dbt_results.py      # Reads target/run_results.json into the per-node report
