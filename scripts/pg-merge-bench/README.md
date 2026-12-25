@@ -161,7 +161,8 @@ on its own bucket whose vended credentials last that long (MinIO's minimum is
 Built locally from the merge branch (dlt 1.34.0, PyIceberg 0.12.0, pyarrow
 26.0.1), iceberg-maintenance 0.13.0, Lakekeeper 0.12.4, 640Mi, 1 CPU pinned
 to two, other engineers' test suites on the host. Every row below verified
-(DuckDB, PyIceberg and Postgres agree) unless it says otherwise. Peak is the
+(DuckDB, PyIceberg and Postgres agree). The wide rows ran with
+`SOURCES__SQL_DATABASE__CHUNK_SIZE=10000` (below). Peak is the
 cgroup's anon memory at 250 ms, of the whole run (extract and normalize
 included); "merge" is the merge step's own time from its log.
 
@@ -183,11 +184,14 @@ included); "merge" is the merge step's own time from its log.
 | wide (65 columns, ~1.2 KB a row) 2M initial, `pyarrow` | 139 s | 24 s | 453 MiB | 0 (19 written) | 1161 MB / 0 |
 | wide 100k uniform | 51 s | 37.6 s | 519 MiB (merge step 503) | 19 of 19 | 1255 MB / 1161 MB |
 | wide 1k recent | 26 s | 16.5 s | 513 MiB (merge step 508) | 7 of 19 | 444 MB / 463 MB |
+| wide 2M initial, `sqlalchemy` | 630 s | 24 s | 523 MiB (merge step 455) | 0 (19 written) | 1230 MB / 0 |
+| wide 100k uniform, `sqlalchemy` | 119 s | 60.1 s | 534 MiB (merge step 521) | 19 of 19 | 1301 MB / 1230 MB |
+| wide 1k recent, `sqlalchemy` | 28 s | 16.8 s | 538 MiB (merge step 532) | 8 of 19 | 531 MB / 546 MB |
 | nested, 200k orders (500k items, 500k notes) | 28 s | | 237 MiB | | |
 | nested, 3 rounds of 20k changed orders | 10-14 s | | 248-253 MiB | | |
 | a kill 8 s into a 100k uniform rewrite (`sqlalchemy` table), then the rerun | 22 s | 16.7 s | 392 MiB | 13 of 13 | the killed run's 7 files (272 MB) are orphans |
 | iceberg-maintenance compacts during a slowed (0.25 CPU) 100k rewrite | 217 s | 79 s | 436 MiB | conflict, files deleted, dlt retried: 13 of 13 | 598 MB / 479 MB |
-STS_ROW
+| credentials valid 900 s, a 200k uniform merge slowed to 0.02 CPU, `CREDENTIAL_REFRESH=300` | 1650 s | 1068 s | 382 MiB | 10 of 10 | 472 MB / 470 MB; re-opened at 7 and 6 min, at file boundaries |
 
 The 100k uniform case was 80 minutes and 56 GB written with dlt's merge
 (`docs/dlt-architecture.md` in the platform repo, 2026-12-19); the initial
@@ -200,12 +204,15 @@ What the numbers say:
   and 1k recent ones the last one or two files. That stays in storage until
   the snapshots expire (7 days) and the orphan sweep, off unless armed, takes
   it. A kill leaves what the killed attempt wrote, reachable from nothing.
-- **The wide table's merge fits, with ~120 MiB to spare; its extract at dlt's
-  default chunk does not.** At `sql_database`'s default `chunk_size` (50,000
+- **The wide table's merge fits, with ~100-120 MiB to spare (merge step
+  503-532 MiB, sampled each second); its extract at dlt's default chunk does
+  not.** The merge step's peak is the rewrite of one wide file (65 columns,
+  ~60 MB) whatever the package size: 1k changes peak as high as 100k. At `sql_database`'s default `chunk_size` (50,000
   rows) every run on the wide table, `append` on the released 0.26.0
   included, was OOM-killed in extract after 6-12 s at 611-636 MiB, with either
   backend, before any merge ran. With 10,000-row chunks the same table loads
-  and merges at a 453-519 MiB peak. That is not the merge's: the chunk size
+  and merges at a 453-538 MiB peak, `sqlalchemy` (two more string columns)
+  the higher. That is not the merge's: the chunk size
   (or a size-aware limit) is its own item.
 - **Initial merges** make K passes over the keys for the duplicate check
   (20 at 10M keys) and probe nothing; the cost over an append is ~20-30 s.

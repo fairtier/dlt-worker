@@ -286,8 +286,8 @@ What it does:
 
 What it costs: the replaced files stay in object storage until the snapshots that
 reference them expire and the orphan sweep removes them, which is off unless armed
-per machine. On the bench, 100k changes spread over a compacted 10M-row table make
-the whole table (~350 MB) unreachable once per merge; 100k recent changes, ~23 MB.
+per machine. On the bench, 100k changes spread over a 10M-row table make
+the whole table (~460 MB) unreachable once per merge; 100k recent changes, ~55 MB.
 The delete files a merge leaves behind name no live file any more, and
 iceberg-maintenance from 0.13.0 compacts such a table; older versions skip it from
 then on. A partitioned table, or one written in another format than Parquet, is
@@ -297,7 +297,11 @@ Memory: the merge budgets its key passes from the cgroup's anonymous memory
 (`memory.max` minus `anon`, minus 240 MiB for the rewrite and 65 MiB for reading
 a file's keys, over 3.5). Outside a cgroup limit it uses `MERGE_KEY_BUDGET_MIB`
 (default 64) of keys per pass. Measured numbers are in
-[`scripts/pg-merge-bench`](./scripts/pg-merge-bench/README.md) ("The merge").
+[`scripts/pg-merge-bench`](./scripts/pg-merge-bench/README.md) ("The merge"):
+100k changes into a 10M-row table in 24 s at a 383 MiB peak, a 65-column table
+with ~100 MiB to spare. That 65-column table's *extract*, though, is OOM-killed
+at `sql_database`'s default `chunk_size` (50,000 rows, which the worker does not
+set) whatever the disposition, and fits at 10,000.
 
 ## Merging into a table somebody deleted rows from
 
