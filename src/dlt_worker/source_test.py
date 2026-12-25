@@ -80,7 +80,9 @@ def _scrub_set(test: SourceTest) -> dict[str, Any]:
         from dlt_worker.rest_api_config import scrubbable
 
         return scrubbable(test.source_credentials)
-    return test.source_credentials
+    from dlt_worker.credential_binding import without_binding
+
+    return without_binding(test.source_credentials)
 
 
 def _failed(test: SourceTest, message: str) -> SourceTestReport:

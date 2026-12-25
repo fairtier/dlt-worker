@@ -150,6 +150,59 @@ The control plane provides pipeline configurations that specify one of these sou
 - **`duckdb`** -- Reads through a [DuckDB extension](https://duckdb.org/docs/stable/core_extensions/overview) and streams Arrow batches into the normal dlt load path. Config: `extension` (the image bakes `mysql`, `mssql`, `pdf`, `webbed`, `gdrive` (a `gdrive://` virtual filesystem for the readers), and the `httpfs` helper, loaded for every source; besides those, only what the `duckdb` wheel links in statically (`json`, `parquet`, `icu`, `core_functions`). Any other name fails the run before anything connects: nothing is installed or autoloaded at run time) or `extensions` (a list, for when one extension's reader has to run over another's filesystem: `["gdrive", "pdf"]` reads a PDF in Google Drive, because DuckDB autoloads no community extension's functions — ordered, the first is the ATTACH `TYPE` and a secret's default type). Exactly one of the two, never both. `attach` (optional ATTACH template with `{placeholder}`s, attached read-only as `src`), `tables` (required; each with `name`, optional `query` defaulting to `SELECT * FROM src."<name>"` and refused before anything runs unless DuckDB parses it as one read (SELECT in any form: WITH, FROM-first, VALUES, PIVOT, ...; a trailing `;` or comment is fine; a `WITH` clause that writes, such as `COPY` or `INSERT`, is refused too, and so are functions that write, change the engine, hand out secrets or run SQL from a string (`mssql_scan*`, `mssql_exec*`, `mysql_query`, `mysql_execute`, `write_blob`, `remove_file`, `move_file`, the `pdf_*` tools that take an output path, `query`, `enable_logging`, `duckdb_secrets`, …; the list is `_WRITE_FUNCTIONS` in `duckdb_source.py`, and the image build fails if a baked extension adds a function that is classified neither as a read nor a write) — `mssql_scan` and `mysql_query` write even through the read-only `src`, so a source's tables are read as `src.<table>`), optional `cursor_column`/`initial_value` for incremental loading, optional `primary_key` for merge). Credentials: `attach_params` (fills the ATTACH `{placeholder}`s) and/or `secret` (rendered as a DuckDB `CREATE SECRET`, `type` defaulting to the extension name). Extensions open a file named in a secret or connection-string parameter themselves, before the lock below (gdrive's `KEY_FILE`, mssql's `krb5_*file`, mysql's `ssl_*`), so before anything connects the options known to read a file or start Kerberos are refused by name wherever they appear (mysql `ssl_*` and `socket`, mssql `krb5_*`, `authenticator`, integrated/trusted auth; `ssl_ca` may name the system CA bundle), and so is a local path as the value of any other parameter but the opaque credentials (`password`, `*_token`, `*_secret`, ...). Give a key's content, not a path to it. Extraction runs in a bounded in-memory DuckDB (`PIPELINE_DUCKDB_*` knobs) that spills to disk rather than growing. Once the extensions are loaded, the secret created and the source attached, that DuckDB is locked: no local file is readable but its own spill directory and the CA bundle (so not the worker's environment or files), remote reads go only through `http(s)://`, the object-store schemes and `gdrive://`, and a query cannot change a setting, load an extension or reopen external access. The worker's own storage keys, which httpfs picks up from `AWS_*`, are cleared before the lock: an object-store read is signed only with the keys the pipeline's own `secret` names. What stays open is the network: an `http(s)://` read reaches whatever the worker pod can reach. All of this keeps a query away from the worker's files and keys, not from the source: the checks are a guard, and the boundary is the database user in `attach_params`/`secret`. Give the source a user that can only read what the pipeline should load; with that user, a query that slips past the checks still cannot change the source. That DuckDB is the image's `duckdb` wheel, 2.x since 0.24.0, so a `query` is DuckDB 2.0 SQL: a few 1.5 expressions now mean something else or fail (`~`, `!`, `X'…'` literals, lambdas with `->`; the [migration guide](https://duckdb.org/docs/2.0/operations_manual/migration) has the list).
 - **`google_sheets`** -- Reads spreadsheet ranges via the [Google Sheets API v4](https://developers.google.com/sheets/api) (read-only scope). Config: `spreadsheet_url_or_id` (required), `range_names` (optional -- tab names, `Tab!A1:D` ranges, or named ranges; defaults to every tab). Credentials: exactly one of `oauth` (a `{client_id, client_secret, refresh_token}` delegated-user grant from the "Sign in with Google" flow — the FairTier API injects the central client pair before serving) or `service_account_key` (a GCP service-account key JSON; share the spreadsheet read-only with the key's `client_email`). The first row of each range is used as the header row; one table is loaded per range.
 
+### Where a credential may go
+
+A credential is only ever sent to the destination it was saved for, whatever the
+pipeline's file in the repository says. A push to the `pipelines` repository can
+change a definition without going through workspace-api, which refuses to keep
+stored credentials for an edit that sends them elsewhere; so before every run the
+worker checks again ([`credential_binding.py`](./src/dlt_worker/credential_binding.py)):
+
+| Source | Bound to | How |
+| --- | --- | --- |
+| `rest_api` | the origins of `base_url` and `access_token_url` | `origins` in the credentials ([The rest_api format](#the-rest_api-format)) |
+| `filesystem` (also a Console file upload) | `bucket_url` | `destination` in the credentials |
+| `duckdb` | `attach`, the extensions, each table's `query` | `destination` in the credentials |
+| `sql_database` | nothing to bind: host, port and database are in `connection_string`, and nothing in `source_config` reaches the connection | |
+| `google_sheets` | nothing to bind: requests go to the Sheets API whatever `spreadsheet_url_or_id` holds | |
+
+workspace-api (0.50.0 and later) adds `destination` to a `filesystem` or `duckdb`
+credential when it serves it, in the poll and in the `.credentials.age` file it
+renders:
+
+```json
+{"access_key_id": "…", "secret_access_key": "…", "endpoint_url": "…",
+ "destination": {"source_type": "filesystem", "bucket_url": "s3://bucket/prefix/"}}
+{"attach_params": {…},
+ "destination": {"source_type": "duckdb", "attach": "host={host} …",
+                 "extensions": ["mysql"], "queries": ["", "SELECT * FROM src.items"]}}
+```
+
+`extensions` lists the configured names in order, each once; `queries` has one
+entry per table, `""` where the table uses the default query. A filesystem
+source's endpoint is in the credentials, so it is bound already. A run whose
+definition differs fails before anything is built, naming what moved
+(`filesystem: the credentials of this pipeline were saved for bucket_url …; its
+bucket_url now is …`); enter the credentials again in the Console to use them
+there. The check is skipped when the run uses no credentials (none stored, or a
+public `http(s)` `bucket_url`). `destination` is an address and queries, not a
+secret, so error messages are not scrubbed of it.
+
+A credential without `destination`:
+
+- from the poll is refused: a current workspace-api always binds what it serves.
+- from a `.credentials.age` file runs, with a `credentials_unbound` run warning.
+  Files rendered before 0.50.0 have none until workspace-api renders them again
+  (it does on its next sync, for every file it can read), and neither does a file
+  workspace-api cannot read, such as one of a pipeline imported from the
+  repository. Entering the credentials again in the Console binds them. Until
+  then such a pipeline is open to a push that points it elsewhere, and so is a
+  bound one whose older, unbound file is still in the repository's history and
+  is pushed back: rotate a key whose unbound file was ever committed.
+
+Source tests take their definition and credentials from one workspace-api
+request, not from the repository, and are not checked here.
+
 ## The rest_api format
 
 workspace-api owns the format: what a `rest_api` pipeline's `source_config` and
