@@ -46,11 +46,12 @@ changed since that dataset's last run.
 defaults. `MEMORY=8g` shows what a run needs when the limit is not what
 stops it.
 
-The `pyarrow` backend is passed as `SOURCES__SQL_DATABASE__BACKEND`, which
-`sql_database` reads when the caller leaves `backend` out, as the worker
-does. A table loaded by one backend cannot be merged into by the other: the
-`sqlalchemy` backend's tables require dlt's `_dlt_load_id` and `_dlt_id`
-columns, and `pyarrow` data has neither. Give each backend its own `BENCH`.
+The backend goes into the pipeline's `source_config.backend`, which the
+worker reads from 0.27.0, and into `SOURCES__SQL_DATABASE__BACKEND` for older
+images, which leave `backend` out so that `sql_database` reads it from config.
+Before 0.27.0 a table loaded by one backend could not be merged into by the
+other (the `sqlalchemy` backend's tables required dlt's `_dlt_load_id` and
+`_dlt_id`, and `pyarrow` data has neither); from 0.27.0 it can, both ways.
 
 `CPUSET` (default `0,1`) pins the worker to two CPUs, as many as the machine
 has: PyIceberg's and Arrow's thread pools size themselves from the CPUs a
@@ -65,10 +66,11 @@ come back in the order they were written, and that is the order dlt cuts its
 hash join does that) make each batch touch one or two files, the best case;
 random order makes each batch touch every file its rows can be in.
 
-The cost of a merge is in the load step, where dlt reads the whole load
-package into memory and calls PyIceberg's `upsert` once per 1,000 rows; each
-upsert rewrites every data file holding one of its rows. `STATS` is where
-that shows.
+Before 0.27.0 the cost of a merge was in the load step, where dlt read the
+whole load package into memory and called PyIceberg's `upsert` once per 1,000
+rows, each rewriting every data file holding one of its rows. From 0.27.0 the
+worker's own merge rewrites each such file once (see "The merge" below).
+`STATS` is where either shows.
 
 `rows` is 0 for a run that only finished an earlier run's pending package:
 the worker counts those rows from the package's files, which
@@ -121,6 +123,94 @@ the platform repo's `docs/dlt-architecture.md` (10M, `pyarrow`, on 0.24.4: 3.6
 min, 181 CPU s, 556 MiB peak): one table is one load job, so pinning the
 workers changes nothing there, and 0.26.0 matches them. The 0.25.1 row ran
 while the host was busiest (34 s of CPU wait), which is why it is the slowest.
+
+## The merge
+
+The worker's own merge (0.27.0, `src/dlt_worker/iceberg_merge.py`, the
+worker's README "Merge") under the chart's limits. `verify` checks a dataset
+against Postgres after every run: count, distinct keys and sums over the
+columns `update` changes, read by DuckDB through the catalog (deletes applied
+by path) and by PyIceberg (by pairing); all three must agree.
+
+```sh
+./run.sh seed 10000000 && ./run.sh seed-many 1000000 && ./run.sh seed-wide 2000000
+BENCH=mpa ./run.sh run merge pyarrow && BENCH=mpa ./run.sh verify     # initial
+./run.sh update uniform 100000 && BENCH=mpa ./run.sh run merge pyarrow && BENCH=mpa ./run.sh verify
+BENCH=mpa ./run.sh run merge sqlalchemy                               # backend switch
+./spike.sh py delete mpa.orders --where "id % 1000 = 7" --save d.parquet
+BENCH=mpa ./run.sh verify d.parquet                                   # deleted rows stay gone
+TABLES=orders_a,orders_b,orders_c BENCH=three_m ./run.sh run merge pyarrow
+TABLE=orders_a ./run.sh update uniform 10000                          # per table
+TABLES=wide BENCH=wide WORKER_ENV="-e SOURCES__SQL_DATABASE__CHUNK_SIZE=10000" ./run.sh run merge pyarrow
+BENCH=nest ./run.sh nested 0 200000 && BENCH=nest ./run.sh nested-verify 0 200000
+BENCH=nest ./run.sh nested 1 200000 20000 && BENCH=nest ./run.sh nested-verify 1 200000 20000
+./run.sh sts 900 && WAREHOUSE=short BUCKET=short BENCH=sts CPUS=0.02 CREDENTIAL_REFRESH=300 ./run.sh run merge pyarrow
+WORKER_NAME=k BENCH=mpa ./run.sh run merge &  sleep 60; docker kill k  # then run again
+```
+
+`nested <round> <orders> <changes>` loads generated orders (0-5 items, each
+with 0-2 notes; round 0 all orders, round r `changes` of them, rewritten with
+new lists) through the worker's patched dlt; `nested-verify` checks the three
+tables against what the generator says they must hold: no child of an old
+version, none whose root is gone. `sts <seconds>` adds a warehouse `short`
+on its own bucket whose vended credentials last that long (MinIO's minimum is
+900 s). `WORKER_ENV` passes dlt config to the worker.
+
+### Results, 2026-12-25: 0.27.0
+
+Built locally from the merge branch (dlt 1.34.0, PyIceberg 0.12.0, pyarrow
+26.0.1), iceberg-maintenance 0.13.0, Lakekeeper 0.12.4, 640Mi, 1 CPU pinned
+to two, other engineers' test suites on the host. Every row below verified
+(DuckDB, PyIceberg and Postgres agree) unless it says otherwise. Peak is the
+cgroup's anon memory at 250 ms, of the whole run (extract and normalize
+included); "merge" is the merge step's own time from its log.
+
+| Case | Wall | Merge | Peak anon | Files rewritten | Written / made unreachable |
+|---|---|---|---|---|---|
+| 10M initial, `pyarrow` | 92 s | 28 s | 402 MiB | 0 (10 written) | 446 MB / 0 |
+| 10M initial, `sqlalchemy` | 497 s | 19 s | 456 MiB | 0 (12 written) | 595 MB / 0 |
+| 1k recent | 17 s | 2.0 s | 356 MiB | 2 of 11 | 55 MB / 54 MB |
+| 1k uniform | 36 s | 19.9 s | 368 MiB | 10 of 11 | 460 MB / 447 MB |
+| 100k recent | 13 s | 2.7 s | 390 MiB | 4 of 12 | 56 MB / 55 MB |
+| 100k uniform | 24 s | 14.9 s | 383 MiB | 13 of 13 | 468 MB / 460 MB |
+| switch: `pyarrow` table, `sqlalchemy` run, 1k | 14 s | 3.5 s | 366 MiB | 5 of 15 | 61 MB / 61 MB |
+| switch: `sqlalchemy` table, `pyarrow` run, 2k | 14 s | 4.2 s | 383 MiB | 2 of 13 | 60 MB / 60 MB |
+| after a DuckDB DELETE of 10k rows (position deletes in every file), 395k changes | 31 s | 16.2 s | 402 MiB | 15 of 15 | 472 MB / 468 MB |
+| then iceberg-maintenance 0.13.0 | | | | compacted 16 → 11 | |
+| then 1k recent | 12 s | 3.1 s | 377 MiB | 3 of 12 | 117 MB / 92 MB |
+| 3 × 1M initial, one package | 28 s | 3 × 1.2 s | 532 MiB | 0 | 3 × 45 MB / 0 |
+| 3 × 10k uniform | 16 s | 3 × 1.5-1.7 s | 367 MiB | 1 of 1 each | 3 × 47 MB / 45 MB |
+| wide (65 columns, ~1.2 KB a row) 2M initial, `pyarrow` | 139 s | 24 s | 453 MiB | 0 (19 written) | 1161 MB / 0 |
+| wide 100k uniform | 51 s | 37.6 s | 519 MiB (merge step 503) | 19 of 19 | 1255 MB / 1161 MB |
+| wide 1k recent | 26 s | 16.5 s | 513 MiB (merge step 508) | 7 of 19 | 444 MB / 463 MB |
+| nested, 200k orders (500k items, 500k notes) | 28 s | | 237 MiB | | |
+| nested, 3 rounds of 20k changed orders | 10-14 s | | 248-253 MiB | | |
+| a kill 8 s into a 100k uniform rewrite (`sqlalchemy` table), then the rerun | 22 s | 16.7 s | 392 MiB | 13 of 13 | the killed run's 7 files (272 MB) are orphans |
+| iceberg-maintenance compacts during a slowed (0.25 CPU) 100k rewrite | 217 s | 79 s | 436 MiB | conflict, files deleted, dlt retried: 13 of 13 | 598 MB / 479 MB |
+STS_ROW
+
+The 100k uniform case was 80 minutes and 56 GB written with dlt's merge
+(`docs/dlt-architecture.md` in the platform repo, 2026-12-19); the initial
+10M merge was OOM-killed.
+
+What the numbers say:
+
+- **What a merge makes unreachable is the files it touches**, whole: 100k
+  changes spread over a 10M-row table replace the whole table (~460 MB) once,
+  and 1k recent ones the last one or two files. That stays in storage until
+  the snapshots expire (7 days) and the orphan sweep, off unless armed, takes
+  it. A kill leaves what the killed attempt wrote, reachable from nothing.
+- **The wide table's merge fits, with ~120 MiB to spare; its extract at dlt's
+  default chunk does not.** At `sql_database`'s default `chunk_size` (50,000
+  rows) every run on the wide table, `append` on the released 0.26.0
+  included, was OOM-killed in extract after 6-12 s at 611-636 MiB, with either
+  backend, before any merge ran. With 10,000-row chunks the same table loads
+  and merges at a 453-519 MiB peak. That is not the merge's: the chunk size
+  (or a size-aware limit) is its own item.
+- **Initial merges** make K passes over the keys for the duplicate check
+  (20 at 10M keys) and probe nothing; the cost over an append is ~20-30 s.
+- **The maintenance race** costs one retry: the merge's commit finds the head
+  moved, deletes what it wrote and dlt runs the job again.
 
 ## Spike: a two-phase merge
 

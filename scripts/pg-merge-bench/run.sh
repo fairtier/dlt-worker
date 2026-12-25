@@ -19,7 +19,8 @@
 #
 # BENCH names the dataset and state (default shop). TABLES lists the
 # source tables of the pipeline (default orders). WORKER_NAME names the
-# worker's container, for `docker kill` mid-run. LOAD_WORKERS sets dlt's
+# worker's container, for `docker kill` mid-run. WORKER_ENV adds -e options
+# to the worker (dlt config, for instance SOURCES__SQL_DATABASE__CHUNK_SIZE). LOAD_WORKERS sets dlt's
 # load.workers (default: dlt's, 20) for images before 0.26.0, which pins it
 # to 1. IMAGE, MEMORY,
 # MEMORY_REQUEST, CPUS, CPUSET and TIMEOUT override the defaults,
@@ -72,6 +73,7 @@ worker() {
     -e LOAD__DELETE_COMPLETED_JOBS=true \
     -e PIPELINE_RUN_TIMEOUT_SECONDS="$TIMEOUT" \
     ${CREDENTIAL_REFRESH:+-e ICEBERG_CREDENTIAL_REFRESH_SECONDS="$CREDENTIAL_REFRESH"} \
+    ${WORKER_ENV:-} \
     -e BENCH_DATASET="$BENCH" -e BENCH_TABLES="${TABLES:-orders}" \
     ${LOAD_WORKERS:+-e LOAD__WORKERS="$LOAD_WORKERS"} -e BENCH_TRACE="${BENCH_TRACE:-}" \
     -e SOURCE_URL=postgresql://postgres:postgres@source:5432/shop \
