@@ -7,7 +7,9 @@
 #   spike.sh py <spike.py args>              anything else, no memory limit
 #   spike.sh compact <namespace.table>       iceberg-maintenance's compaction
 #
-# IMAGE, MAINTENANCE_IMAGE, MEMORY, CPUS and CPUSET override the defaults.
+# IMAGE, MAINTENANCE_IMAGE, MEMORY, CPUS and CPUSET override the defaults;
+# CPUSET_ORACLE (default 2-5) is where the unlimited commands run, and
+# COMPACT_ENV adds -e options to the compaction.
 # Results go to stdout and, for the lines that carry them, to results.log.
 set -euo pipefail
 
@@ -66,6 +68,6 @@ case ${1:-} in
       --entrypoint python "$MAINTENANCE_IMAGE" /bench/compact.py "${2:?table}" 2>&1 | log
     ;;
   *)
-    sed -n '2,12p' "$0"; exit 2
+    sed -n '2,14p' "$0"; exit 2
     ;;
 esac

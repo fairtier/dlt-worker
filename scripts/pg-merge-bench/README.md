@@ -166,20 +166,20 @@ load varied (wall and CPU seconds of the 47 s run were taken on a host at load
   table); with 200k-row chunks 592-603. The headroom at 640Mi is tens of MiB,
   not the ~150 the design assumed.
 - The design's Arrow hash join (`--probe join`) rebuilds its hash table for
-  every probe batch: 3M keys (24 MB) took 236 MiB above the index and 63 s.
-  A binary search in the sorted partition took 14 MiB and 3 s. Reading the
+  every probe batch: 3M keys (24 MB) took 236 MiB above the index and a 58 s
+  probe. A binary search in the sorted partition took 14 MiB and 0.6 s. Reading the
   keys with `read_table` and checking them with `pc.count_distinct` took
-  ~600 MiB for those 3M keys; streamed batches and a sort take 85 MiB.
+  ~600 MiB for those 3M keys; streamed batches and a sort take ~125 MiB.
 - The budget needs anon, not `memory.current`: page cache counts there, and
   at 640Mi it left a budget of 0.
-- `gc.collect()` after every chunk cost 18 s of a 98 s rewrite on a table of
-  100 files (0.2 s each); the chunks are freed by reference counting anyway.
+- `gc.collect()` after every chunk cost 18 s of a 98 s run under cProfile on a
+  table of 100 files (0.2 s each); the chunks are freed by reference counting anyway.
 - Every rewrite splits a file into chunk-sized ones: 100k uniform changes made
   10 files into 100, and the smaller files compress worse (468 MB written for
   342 MB replaced). A merge into a table of 100 small files costs 2-3 times
   the CPU of one into 10.
 
-**Bytes.** 100k uniform changes write 453-468 MB and make 342-352 MB
+**Bytes.** 100k uniform changes write 453-486 MB (more with smaller chunks) and make 342-354 MB
 unreachable (all 10 files, the whole table); 100k recent ones write 23 MB and
 make 23 MB unreachable. The current path took 80 min and wrote 56 GB for the
 same 100k uniform changes.

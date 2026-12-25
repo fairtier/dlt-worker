@@ -2,7 +2,7 @@
 
 Not the worker's merge, and not wired into dlt: a standalone run of the
 design in the FairTier platform repo, docs/plans/merge-at-real-size.md, to
-measure whether it fits the dlt chart's limits (640Mi, 2 CPUs) before any of
+measure whether it fits the dlt chart's limits (640Mi, 1 CPU pinned to 2) before any of
 it is built. Runs inside the dlt-worker image (spike.sh mounts this directory
 at /bench and a work volume at /work):
 
@@ -598,6 +598,7 @@ def merge(args: argparse.Namespace) -> None:
     import numpy as np
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.expressions import AlwaysTrue
     from pyiceberg.io.pyarrow import (
         ArrowScan,
@@ -840,6 +841,9 @@ def merge(args: argparse.Namespace) -> None:
         txn.commit_transaction()
     except _NoCommit:
         _delete_written(table, written)
+    except CommitStateUnknownException:
+        # The commit may have landed: its files may be the table's now.
+        raise
     except BaseException:
         _delete_written(table, written)
         raise
