@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -188,6 +189,48 @@ def _run_once(
     return rows, _extracted(pipeline, prior_trace_id)
 
 
+def dlt_pipeline_name(cfg: PipelineConfig) -> str:
+    """The name dlt knows the pipeline by, never just what the Console shows.
+
+    dlt keys the pipeline's working directory, the state it restores from the
+    destination (incremental cursors included) and, for a source without a
+    schema of its own, the schema name by it, and refuses a name with
+    ``. % { }`` and other characters a file name can't have. So the display
+    name is not it: workspace-api writes a ``dlt_name`` into the file when it
+    creates the pipeline (``pipeline_<id as hex>``) and never changes it, also
+    not on a rename. A pipeline that already ran under its display name keeps
+    that name as its ``dlt_name``, and with it its state.
+
+    A file without one (written by hand, or by an older workspace-api) runs
+    under its display name, as before, when dlt can use that as a name, and
+    otherwise under the name derived from its id, which is what workspace-api
+    gives such a pipeline when it takes the file over.
+    """
+    from dlt.common.storages import FileStorage
+
+    if cfg.dlt_name:
+        try:
+            FileStorage.validate_file_name_component(cfg.dlt_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Pipeline {cfg.name!r}: dlt_name {cfg.dlt_name!r} cannot be used as"
+                f" the name of a dlt pipeline ({exc}). It names the pipeline's load"
+                " state: put back the dlt_name the file had."
+            ) from None
+        return cfg.dlt_name
+    try:
+        FileStorage.validate_file_name_component(cfg.name)
+    except ValueError:
+        return id_dlt_name(cfg.id)
+    return cfg.name
+
+
+def id_dlt_name(pipeline_id: str) -> str:
+    """The dlt name of a pipeline workspace-api created: from its id, so it is
+    a valid dlt name and schema name whatever the pipeline is called."""
+    return "pipeline_" + uuid.UUID(pipeline_id).hex
+
+
 def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
     """Build and run a dlt pipeline from the given config. Returns a run report."""
     started_at = datetime.now(UTC)
@@ -223,7 +266,7 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
             # destination="filesystem" writes Iceberg files to S3; unrelated to
             # source_type="filesystem" which *reads* files from S3.
             pipeline = dlt.pipeline(
-                pipeline_name=cfg.name,
+                pipeline_name=dlt_pipeline_name(cfg),
                 destination="filesystem",
                 dataset_name=cfg.dataset_name,
                 pipelines_dir=config.DLT_STATE_DIR,

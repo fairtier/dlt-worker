@@ -239,6 +239,7 @@ def _load_one(path: str) -> PipelineConfig | None:
         schedule=schedule,
         write_disposition=data.get("write_disposition") or "append",
         merge_strategy=str(data.get("merge_strategy") or ""),
+        dlt_name=str(data.get("dlt_name") or ""),
         enabled=bool(data.get("enabled", True)),
     )
 

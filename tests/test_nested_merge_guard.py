@@ -54,9 +54,10 @@ class Lake:
         name: str = "p",
         dataset: str = "ds",
         source: Any = None,
+        dlt_name: str = "",
     ) -> PipelineRunReport:
         cfg = PipelineConfig(
-            id="p1",
+            id="00000000-0000-4000-8000-000000000001",
             name=name,
             source_type="test",
             source_config={},
@@ -65,6 +66,7 @@ class Lake:
             schedule=None,
             write_disposition=disposition,
             enabled=True,
+            dlt_name=dlt_name,
         )
         with patch(
             "dlt_worker.pipeline_runner._build_source",
@@ -405,3 +407,39 @@ def test_merging_resources() -> None:
         )
         == 4
     )
+
+
+# A display name is not a dlt identifier: these are what the Console accepts.
+
+
+@pytest.mark.parametrize("name", ["merge-check", "Orders 2024", "merge-0.27-check"])
+def test_merge_works_whatever_the_pipeline_is_called(lake: Lake, name: str) -> None:
+    """A new pipeline has no schema when the guard runs. The guard made one
+    named like the pipeline, which dlt refuses unless the name is a Python
+    identifier, and a name with a dot is no dlt pipeline name at all."""
+    _ok(lake.run("merge", range(10), "old", name=name))
+    _ok(lake.run("merge", range(5, 12), "new", name=name))
+    lake.check(dict.fromkeys(range(5), "old") | dict.fromkeys(range(5, 12), "new"))
+
+
+def test_a_refusal_works_for_a_name_that_is_no_identifier(lake: Lake) -> None:
+    _ok(lake.run("append", range(10), "old", name="orders-append"))
+    before = lake.snapshots()
+    report = lake.run("merge", range(5, 12), "new", name="merge-check")
+    assert "ds.orders__items" in report.error_message
+    assert lake.snapshots() == before
+
+
+def test_a_rename_keeps_the_load_state(lake: Lake) -> None:
+    """The dlt name, not the display name, is what dlt keeps the state under."""
+    dlt_name = "pipeline_0123456789abcdef0123456789abcdef"
+    _ok(lake.run("merge", range(10), "old", name="merge-check", dlt_name=dlt_name))
+    _ok(lake.run("merge", range(5, 12), "new", name="Renamed", dlt_name=dlt_name))
+    lake.check(dict.fromkeys(range(5), "old") | dict.fromkeys(range(5, 12), "new"))
+    assert os.listdir(config.DLT_STATE_DIR) == [dlt_name]
+
+
+def test_a_dlt_name_dlt_refuses_fails_the_run_and_says_so(lake: Lake) -> None:
+    report = lake.run("append", range(3), "old", dlt_name="orders.v2")
+    assert report.status == "failed"
+    assert "dlt_name 'orders.v2' cannot be used" in report.error_message

@@ -45,7 +45,7 @@ src/dlt_worker/       # Application source
   main.py             # Main poll loop with graceful shutdown; a tick runs pipelines → workflows → transformations (README "Workflows" for the dedupe rules). Runs stamp their own start via the _utcnow() seam; the schedule baseline is _Tick.now (README "Run start vs. schedule baseline")
   pipeline_files.py   # Files mode: load pipeline definitions from a git checkout
   scheduler_state.py  # Files mode: worker-owned last_run_at (scheduler.json)
-  pipeline_runner.py  # dlt pipeline execution (child process only); pins dlt's load.workers to 1 (README "One table at a time")
+  pipeline_runner.py  # dlt pipeline execution (child process only); dlt_pipeline_name: dlt gets the file's dlt_name, never just the display name (README "Pipeline names"); pins dlt's load.workers to 1 (README "One table at a time")
   iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with the columns they lack made nullable (README "Schema changes between runs"); hands a merge to iceberg_merge
   iceberg_merge.py    # The worker's own merge (README "Merge"): one job per table chain, key ranges under the cgroup-anon budget, sorted probe, one streamed rewrite per file with existing position deletes applied, one overwrite commit per table with a replay marker, nested tables, insert-only, hard_delete. Built on PyIceberg private helpers, so pyiceberg is pinned exactly
   iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back (one of iceberg_merge's gates)
