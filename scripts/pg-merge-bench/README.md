@@ -212,7 +212,7 @@ What the numbers say:
   included, was OOM-killed in extract after 6-12 s at 611-636 MiB, with either
   backend, before any merge ran. With 10,000-row chunks the same table loads
   and merges at a 453-538 MiB peak, `sqlalchemy` (two more string columns)
-  the higher. That is not the merge's: from 0.28.0 the worker sizes the chunks
+  the higher. That is not the merge's: from 0.29.0 the worker sizes the chunks
   by bytes, and the default config loads and merges it ("Extract" below).
 - **Initial merges** make K passes over the keys for the duplicate check
   (20 at 10M keys) and probe nothing; the cost over an append is ~20-30 s.
@@ -222,7 +222,7 @@ What the numbers say:
 ## Extract
 
 What a `sql_database` chunk holds, and the worker's chunks sized by bytes
-(0.28.0, `src/dlt_worker/sql_chunks.py`, the worker's README "Supported source
+(0.29.0, `src/dlt_worker/sql_chunks.py`, the worker's README "Supported source
 types"). `run.sh probe` runs `extract_probe.py` in the image without a limit
 (4g; `MEMORY_PROBE` sets it) and prints the peak anon above the process's
 entry: `read` iterates the resource, `extract` adds dlt's writer, `normalize`
@@ -281,20 +281,20 @@ DuckDB and PyIceberg:
 | initial, `pyarrow` | 0.27.0 | 50,000 | 5.2 s | 601 MiB | OOM-killed in extract |
 | initial, `sqlalchemy`, factor 4.5, no heap trim | branch | 13,765 | 578 s | 611 MiB | OOM-killed in normalize |
 | initial, `sqlalchemy`, factor 4.5, heap trimmed | branch | 13,765 | 718 s | 630 MiB | loaded; merge began at 478 MiB |
-| initial, `pyarrow` | 0.28.0 build | 20,533 | 96.7 s | 510 MiB | loaded, 19 files |
-| initial, `sqlalchemy` | 0.28.0 build | 10,338 | 662 s | 544 MiB | loaded, 19 files |
-| 100k uniform, `pyarrow` | 0.28.0 build | 20,533 | 54.4 s | 503 MiB | merged, 19 of 19 files rewritten |
-| 100k uniform, `sqlalchemy` | 0.28.0 build | 10,338 | 74.2 s | 544 MiB | merged, 19 of 19 files rewritten |
+| initial, `pyarrow` | 0.29.0 build | 20,533 | 96.7 s | 510 MiB | loaded, 19 files |
+| initial, `sqlalchemy` | 0.29.0 build | 10,338 | 662 s | 544 MiB | loaded, 19 files |
+| 100k uniform, `pyarrow` | 0.29.0 build | 20,533 | 54.4 s | 503 MiB | merged, 19 of 19 files rewritten |
+| 100k uniform, `sqlalchemy` | 0.29.0 build | 10,338 | 74.2 s | 544 MiB | merged, 19 of 19 files rewritten |
 
 The narrow 10M `orders` keeps 50,000-row chunks (its rows fit ~80,000 with
-`sqlalchemy`, ~160,000 with `pyarrow`), so 0.28.0 changes nothing there:
+`sqlalchemy`, ~160,000 with `pyarrow`), so 0.29.0 changes nothing there:
 
-| 10M initial `merge` | 0.27.0 | 0.28.0 build |
+| 10M initial `merge` | 0.27.0 | 0.29.0 build |
 |---|---|---|
 | `pyarrow` | 76.8 s, 411 MiB | 76.3 s, 393 MiB |
 | `sqlalchemy` | 445.0 s, 447 MiB | 434.1 s, 446 MiB |
 
-The 0.28.0 build of the rows above predates three changes that act only on
+The 0.29.0 build of the rows above predates three changes that act only on
 chunks under 5,000 rows or outside a run (normalize's buffer, the buffers put
 back after the run, the pyarrow-import guard); the wide `pyarrow` initial
 on the final build: 110.0 s, 525 MiB, verified.

@@ -303,7 +303,7 @@ a file's keys, over 3.5). Outside a cgroup limit it uses `MERGE_KEY_BUDGET_MIB`
 100k changes into a 10M-row table in 24 s at a 383 MiB peak, a 65-column table
 with ~100 MiB to spare. That 65-column table's *extract*, though, is OOM-killed
 at `sql_database`'s default `chunk_size` (50,000 rows) whatever the disposition;
-from 0.28.0 the worker sizes the chunks by bytes ([Supported source types](#supported-source-types)).
+from 0.29.0 the worker sizes the chunks by bytes ([Supported source types](#supported-source-types)).
 
 ## Merging into a table somebody deleted rows from
 
