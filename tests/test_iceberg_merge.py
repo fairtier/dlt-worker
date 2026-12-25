@@ -692,6 +692,47 @@ def test_a_refusal_with_the_table_unmoved_keeps_the_files(
     assert len(direct.data_files() - before) == 2
 
 
+def test_an_interrupt_in_the_backoff_keeps_a_landed_commit(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attempt one lands but times out; the worker is interrupted while it
+    waits to retry. The files the table now points at must stay."""
+    import requests
+
+    original = Transaction.commit_transaction
+
+    def landed_then_timeout(self: Transaction) -> Table:
+        original(self)
+        raise requests.exceptions.Timeout("read timed out")
+
+    def interrupted(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Transaction, "commit_transaction", landed_then_timeout)
+    monkeypatch.setattr(iceberg_merge.time, "sleep", interrupted)
+    monkeypatch.setattr(iceberg_merge, "commit", _commit_sleeping_with(interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        direct.merge()
+    assert direct.values() == {**{i: "a" for i in range(10)}, 3: "b", 20: "b"}
+
+
+def _commit_sleeping_with(sleep: Any) -> Any:
+    original = iceberg_merge.commit
+
+    def commit(*args: Any, **kwargs: Any) -> None:
+        return original(*args, **kwargs, sleep=sleep)
+
+    return commit
+
+
+def test_wide_keys_are_encoded_in_smaller_batches() -> None:
+    narrow = iceberg_merge.KeyCodec([pa.int64()], [0])
+    wide = iceberg_merge.KeyCodec([pa.string()], [2048])
+    assert narrow.batch_rows == iceberg_merge.READ_ROWS
+    assert wide.batch_rows * 3 * wide.item_bytes <= iceberg_merge.READ_BYTES
+    assert wide.batch_rows >= 1024
+
+
 def test_an_unreachable_catalog_is_retried(
     direct: Direct, monkeypatch: pytest.MonkeyPatch
 ) -> None:

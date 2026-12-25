@@ -271,6 +271,13 @@ class KeyCodec:
     def item_bytes(self) -> int:
         return 8 if self.fast else self.width
 
+    @property
+    def batch_rows(self) -> int:
+        """Rows per batch to encode: an encoded batch is copied ~3 times
+        (payload, matrix, lookup), so wide keys (one long string in the
+        package widens every row) get fewer rows."""
+        return max(1024, min(READ_ROWS, READ_BYTES // (3 * self.item_bytes)))
+
     @staticmethod
     def byte_lengths(array: Any) -> int:
         """The longest value of a string or binary array, in bytes."""
@@ -549,7 +556,7 @@ class KeyIndex:
         step = max(1, self.count // (self.k * 2000))
         samples = []
         row = 0
-        for batch in self.package.batches(self.columns):
+        for batch in self.package.batches(self.columns, self.codec.batch_rows):
             encoded, valid = self.codec.encode(self._arrays(batch))
             take = np.arange((-row) % step, batch.num_rows, step)
             take = take[valid[take]]
@@ -574,7 +581,7 @@ class KeyIndex:
             keys_parts = []
             pos_parts = []
             row = 0
-            for batch in self.package.batches(self.columns):
+            for batch in self.package.batches(self.columns, self.codec.batch_rows):
                 encoded, valid = self.codec.encode(self._arrays(batch))
                 sel = valid
                 if lo is not None:
@@ -1087,69 +1094,79 @@ def commit(
             writer.delete_written()
         raise MergeConflict(f"{reason}; the merge starts over") from cause
 
-    for attempt in range(1, max(attempts, 1) + 1):
-        try:
-            table = open_table()
-        except unavailable as exc:
-            last = exc
-            _wait(name, attempt, attempts, backoff, exc, sleep)
-            continue
-        except BaseException:
-            writer.keep_written() if maybe_sent else writer.delete_written()
-            raise
-        head = _snapshot_id(table)
-        if head != base:
-            settle(f"{name} changed while merging (snapshot {base} -> {head})", None)
-            return
-        try:
-            _without_inner_retry(table)
-            txn = table.transaction()
-            update = txn.update_snapshot(snapshot_properties={MARKER: marker})
-            if replaced:
-                with update.overwrite() as overwrite:
-                    for data_file in replaced:
-                        overwrite.delete_data_file(data_file)
-                    for data_file in writer.files:
-                        overwrite.append_data_file(data_file)
-            else:
-                with update.fast_append() as append:
-                    for data_file in writer.files:
-                        append.append_data_file(data_file)
-        except BaseException:
-            # Nothing of this attempt was sent.
-            writer.keep_written() if maybe_sent else writer.delete_written()
-            raise
-        try:
-            txn.commit_transaction()
-            return
-        except (CommitFailedException, ValidationException) as exc:
-            settle(f"commit to {name} refused: {exc}", exc)
-            return
-        except unavailable as exc:
-            maybe_sent = True
-            last = exc
-            _wait(name, attempt, attempts, backoff, exc, sleep)
-        except Exception as exc:  # CommitStateUnknown and anything unforeseen
+    try:
+        for attempt in range(1, max(attempts, 1) + 1):
             try:
-                if landed(open_table(), marker):
-                    return
-            except Exception:  # noqa: BLE001, S110 - cannot tell: keep
-                pass
-            writer.keep_written()
-            raise MergeConflict(
-                f"the commit to {name} may or may not have landed"
-                f" ({type(exc).__name__}: {exc}); its files are kept and the"
-                " merge starts over"
-            ) from exc
-        except BaseException:
-            writer.keep_written()
-            raise
-    # The last attempt may have reached the catalog: keep what it points at.
-    writer.keep_written()
-    raise MergeConflict(
-        f"the catalog did not take the commit to {name} after {attempts}"
-        f" attempts ({type(last).__name__}: {last}); the merge starts over"
-    ) from last
+                table = open_table()
+            except unavailable as exc:
+                last = exc
+                _wait(name, attempt, attempts, backoff, exc, sleep)
+                continue
+            except BaseException:
+                writer.keep_written() if maybe_sent else writer.delete_written()
+                raise
+            head = _snapshot_id(table)
+            if head != base:
+                settle(
+                    f"{name} changed while merging (snapshot {base} -> {head})", None
+                )
+                return
+            try:
+                _without_inner_retry(table)
+                txn = table.transaction()
+                update = txn.update_snapshot(snapshot_properties={MARKER: marker})
+                if replaced:
+                    with update.overwrite() as overwrite:
+                        for data_file in replaced:
+                            overwrite.delete_data_file(data_file)
+                        for data_file in writer.files:
+                            overwrite.append_data_file(data_file)
+                else:
+                    with update.fast_append() as append:
+                        for data_file in writer.files:
+                            append.append_data_file(data_file)
+            except BaseException:
+                # Nothing of this attempt was sent.
+                writer.keep_written() if maybe_sent else writer.delete_written()
+                raise
+            try:
+                txn.commit_transaction()
+                return
+            except (CommitFailedException, ValidationException) as exc:
+                settle(f"commit to {name} refused: {exc}", exc)
+                return
+            except unavailable as exc:
+                maybe_sent = True
+                last = exc
+                _wait(name, attempt, attempts, backoff, exc, sleep)
+            except Exception as exc:  # CommitStateUnknown and anything unforeseen
+                try:
+                    if landed(open_table(), marker):
+                        return
+                except Exception:  # noqa: BLE001, S110 - cannot tell: keep
+                    pass
+                writer.keep_written()
+                raise MergeConflict(
+                    f"the commit to {name} may or may not have landed"
+                    f" ({type(exc).__name__}: {exc}); its files are kept and the"
+                    " merge starts over"
+                ) from exc
+            except BaseException:
+                writer.keep_written()
+                raise
+        # The last attempt may have reached the catalog: keep what it points at.
+        writer.keep_written()
+        raise MergeConflict(
+            f"the catalog did not take the commit to {name} after {attempts}"
+            f" attempts ({type(last).__name__}: {last}); the merge starts over"
+        ) from last
+    except BaseException:
+        # Anything not settled above (an interrupt in the backoff sleep, say):
+        # after a request that may have landed, keep; otherwise nothing of
+        # ours is in the table. Settled paths were already forgotten.
+        if writer.paths:
+            writer.keep_written() if maybe_sent else writer.delete_written()
+        raise
 
 
 def _wait(
@@ -1471,7 +1488,8 @@ def _probe_file(
     keys = part.keys
     path = task.file.file_path
     position = 0
-    for batch in stream_file(table, task, key_schema, np.array([], dtype=np.int64)):
+    empty = np.array([], dtype=np.int64)
+    for batch in stream_file(table, task, key_schema, empty, index.codec.batch_rows):
         n = batch.num_rows
         arrays = [batch.column(c) for c in columns]
         encoded, valid = index.codec.encode(arrays)
