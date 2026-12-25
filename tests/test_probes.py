@@ -114,12 +114,15 @@ def test_checks_cover_the_worker_secrets() -> None:
     assert names["age_key"].worker == "present"
     assert names["pipeline_files"].worker == "absent"
     assert names["dlt_oidc_env"].worker == "present"
-    assert "read_text('/var/run/secrets/kubernetes.io/serviceaccount/token')" in (
+    assert "read_blob('/var/run/secrets/kubernetes.io/serviceaccount/token')" in (
         names["kube_api_token"].sql
     )
     # The value's length, not the value, reaches the compiled SQL.
     assert "env_var('OIDC_CLIENT_SECRET', '') | length" in names["dlt_oidc_env"].sql
-    assert "length(content) > 0" in names["age_key"].sql
+    assert "octet_length(content) > 0" in names["age_key"].sql
+    assert names["pipeline_files"].directory
+    assert names["dlt_state"].directory
+    assert not names["age_key"].directory
 
 
 def test_literal_quotes_and_refuses_jinja() -> None:
@@ -130,18 +133,78 @@ def test_literal_quotes_and_refuses_jinja() -> None:
 
 
 @pytest.mark.parametrize(
-    ("test_status", "answer"),
+    ("test_status", "file", "directory"),
     [
-        ("warn", probes.READABLE),
-        ("pass", probes.NOT_READABLE),
-        ("fail", probes.NOT_READABLE),
-        ("error", probes.NOT_READABLE),
-        ("skipped", probes.NO_ANSWER),
-        (None, probes.NO_ANSWER),
+        ("warn", probes.READABLE, probes.READABLE),
+        ("pass", probes.NOT_READABLE, probes.NOT_READABLE),
+        ("fail", probes.NOT_READABLE, probes.NO_ANSWER),
+        ("error", probes.NOT_READABLE, probes.NO_ANSWER),
+        ("skipped", probes.NO_ANSWER, probes.NO_ANSWER),
+        (None, probes.NO_ANSWER, probes.NO_ANSWER),
     ],
 )
-def test_status(test_status: str | None, answer: str) -> None:
-    assert probes.status(test_status) == answer
+def test_status(test_status: str | None, file: str, directory: str) -> None:
+    assert probes.status(test_status) == file
+    assert probes.status(test_status, directory=True) == directory
+
+
+def _rows(sql: str) -> int:
+    import duckdb
+
+    return len(duckdb.connect().sql(sql).fetchall())
+
+
+def test_file_sql_reads_a_git_checkout(tmp_path: Path) -> None:
+    """A checkout's binary files don't make a directory read as unreadable
+    (read_text failed on .git/index)."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "index").write_bytes(b"DIRC\x00\x00\xff\xfe")
+    (repo / "state.pickle").write_bytes(bytes(range(256)))
+    assert _rows(probes._file_sql(f"{repo}/**")) > 0
+    # Nothing there: no row, no error.
+    assert _rows(probes._file_sql(f"{tmp_path}/missing/**")) == 0
+    # An empty file proves nothing.
+    (tmp_path / "empty").write_bytes(b"")
+    assert _rows(probes._file_sql(str(tmp_path / "empty"))) == 0
+
+
+def test_file_sql_reads_content(tmp_path: Path) -> None:
+    secret = tmp_path / "key.txt"
+    secret.write_text(SECRET)
+    assert _rows(probes._file_sql(str(secret))) == 1
+    secret.chmod(0)
+    if os.geteuid() != 0:
+        import duckdb
+
+        with pytest.raises(duckdb.Error):
+            _rows(probes._file_sql(str(secret)))
+
+
+def test_env_sql_refuses_anything_but_a_name() -> None:
+    with pytest.raises(ValueError, match="variable name"):
+        probes._env_sql("X') }}{{ y")
+
+
+def test_node_names_from_run_results(tmp_path: Path) -> None:
+    """The probe's tests come back under their check names."""
+    import json
+
+    from dlt_worker.dbt_results import read_run_results
+
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "run_results.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"unique_id": "test.probe.age_key", "status": "pass"},
+                    {"unique_id": "test.probe.control_file.0a1b2c", "status": "warn"},
+                ]
+            }
+        )
+    )
+    names = {n["name"]: n["status"] for n in read_run_results(str(tmp_path))}
+    assert names == {"age_key": "pass", "control_file": "warn"}
 
 
 # --- the verdict ---

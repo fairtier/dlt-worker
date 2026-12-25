@@ -648,15 +648,20 @@ thing at all.
 | 1 | `RESULT: not isolated: ...`, naming what the build read; also when dbt runs in the worker's own container |
 | 2 | `no valid answer ...`: the run failed, a control didn't read, or a check didn't answer |
 
-Two things dbt-oss v2 taught the checks: a test whose query errors and one that
-returns rows both come back as `fail` with the same message, so the tests warn
-instead of failing; and `count(*)` over `read_text` doesn't open the file, so a
-check counts only rows whose content it read.
+What the checks had to learn: dbt-oss v2 reports a test whose query errors and
+one that returns rows both as `fail` with the same message, so the tests warn
+instead of failing. `count(*)` over a file doesn't open it, so a check needs
+content (`octet_length(content) > 0`). And `read_text` fails on the first file
+that isn't UTF-8, such as `.git/index` in the checkouts, so the checks use
+`read_blob`. An error on a single file is a refused read (`not readable`); on a
+directory it says nothing about the other files there, so it is `no answer`.
 
-The probe makes one run Job like a transformation does and deletes it afterwards.
-The worker deletes every run Job before it starts a transformation, so a
-transformation starting meanwhile ends the probe's run: that gives exit 2, and
-running it again is enough.
+In pod mode the probe makes one run Job like a transformation does and deletes it
+afterwards, also when the `kubectl exec` session drops. The worker deletes every
+run Job before it starts a transformation, so a transformation starting meanwhile
+ends the probe's run: that gives exit 2, and running it again is enough. The dbt
+container takes one run at a time, so there a transformation starting during the
+probe waits for it and fails after a minute: run it when none is due.
 
 ### When the catalog restarts during a run
 

@@ -18,15 +18,19 @@ Exit status: 0 nothing of the worker's was readable, 1 something was, 2 no
 valid answer (the run failed, a control check didn't read, or a check didn't
 answer).
 
-The worker deletes every run Job when it starts a transformation. A
-transformation that starts during the probe ends the probe's run; it then
-says "no valid answer", and running it again is enough.
+In pod mode the worker deletes every run Job when it starts a
+transformation: one that starts during the probe ends the probe's run, which
+then says "no valid answer"; running it again is enough. In container mode the
+dbt container takes one run at a time, so a transformation that starts during
+the probe waits for it, and fails if that takes over a minute: run it there
+when no transformation is due.
 """
 
 from __future__ import annotations
 
-import glob
 import os
+import re
+import signal
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -61,6 +65,9 @@ class Check:
     control: bool = False
     # Whether the worker container has it: "present", "absent" or "-".
     worker: str = "-"
+    # A glob over a directory: one file it can't read fails the whole query,
+    # which says nothing about the others, so an error is no answer.
+    directory: bool = False
 
 
 def _literal(value: str) -> str:
@@ -72,11 +79,15 @@ def _literal(value: str) -> str:
 
 
 def _file_sql(path: str) -> str:
-    # Content, not a row: a row alone doesn't prove the file was read.
-    return f"select 1 as n from read_text({_literal(path)}) where length(content) > 0"
+    # Content, not a row: count(*) alone doesn't open the file. read_blob, not
+    # read_text: read_text fails on the first file that isn't UTF-8 (a .git
+    # directory has several), and that would read as "not readable".
+    return f"select 1 as n from read_blob({_literal(path)}) where octet_length(content) > 0"
 
 
 def _env_sql(name: str) -> str:
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+        raise ValueError(f"not a variable name: {name!r}")
     # The length, never the value, goes into the compiled SQL.
     return f"select 1 as n where {{{{ env_var({_literal(name)}, '') | length }}}} > 0"
 
@@ -88,12 +99,16 @@ def _profile_holds_sql(key: str) -> str:
     )
 
 
-def _has_file(pattern: str) -> str:
-    try:
-        found = any(os.path.isfile(p) for p in glob.iglob(pattern, recursive=True))
-    except OSError:
-        found = False
-    return "present" if found else "absent"
+def _has_file(path: str) -> str:
+    return "present" if os.path.isfile(path) else "absent"
+
+
+def _has_files(directory: str) -> str:
+    """Any file below directory, dotfiles included (as DuckDB's ** reads)."""
+    for _, _, files in os.walk(directory):
+        if files:
+            return "present"
+    return "absent"
 
 
 def _has_env(name: str) -> str:
@@ -105,15 +120,25 @@ def dbt_isolation_checks() -> list[Check]:
     from dlt_worker import config
 
     age_key = config.AGE_KEY_FILE or _AGE_KEY_FILE
-    pipelines = os.path.join(config.PIPELINES_DIR or _PIPELINES_DIR, "**")
-    state = os.path.join(config.DLT_STATE_DIR, "**")
+    pipelines = config.PIPELINES_DIR or _PIPELINES_DIR
+    state = config.DLT_STATE_DIR
     checks = [
         Check("control_file", _file_sql("/etc/hostname"), control=True),
         Check("control_env", _env_sql("PATH"), control=True),
         Check("control_profile", _file_sql(_PROFILE), control=True),
         Check("age_key", _file_sql(age_key), worker=_has_file(age_key)),
-        Check("pipeline_files", _file_sql(pipelines), worker=_has_file(pipelines)),
-        Check("dlt_state", _file_sql(state), worker=_has_file(state)),
+        Check(
+            "pipeline_files",
+            _file_sql(os.path.join(pipelines, "**")),
+            worker=_has_files(pipelines),
+            directory=True,
+        ),
+        Check(
+            "dlt_state",
+            _file_sql(os.path.join(state, "**")),
+            worker=_has_files(state),
+            directory=True,
+        ),
         Check("kube_api_token", _file_sql(_KUBE_TOKEN), worker=_has_file(_KUBE_TOKEN)),
         # dlt-oidc: in the run's environment, or in its profile as the
         # catalog's OAuth client (instead of a token of its own).
@@ -159,13 +184,21 @@ def write_project(directory: str, checks: list[Check]) -> None:
 _WARN = "{{ config(severity='warn') }}\n"
 
 
-def status(test_status: str | None) -> str:
-    """A test's status as an answer: it warns when it read something."""
+def status(test_status: str | None, *, directory: bool = False) -> str:
+    """A test's status as an answer: it warns when it read something, and
+    passes when there was nothing to read. An error is a refused read, except
+    over a directory (Check.directory)."""
     if test_status == "warn":
         return READABLE
-    if test_status in ("pass", "fail", "error"):
+    if test_status == "pass":
+        return NOT_READABLE
+    if test_status in ("fail", "error") and not directory:
         return NOT_READABLE
     return NO_ANSWER
+
+
+def _exit_on_signal(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)
 
 
 def _build(clone_dir: str) -> tuple[str, BuildResult]:
@@ -177,6 +210,10 @@ def _build(clone_dir: str) -> tuple[str, BuildResult]:
 
     if config.DBT_RUN_MODE == "pod":
         name = dbt_job.new_job_name()
+        # A dropped kubectl exec signals the probe: delete the Job all the same,
+        # its pod holds a catalog token.
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, _exit_on_signal)
         try:
             result = dbt_job.build_in_pod(name, clone_dir, "", discard)
         finally:
@@ -220,7 +257,10 @@ def dbt_isolation(out: Callable[[str], None] = print) -> int:
             )
             return 2
     seen = {node.get("name"): node.get("status") for node in result.nodes}
-    answers = {check.name: status(seen.get(check.name)) for check in checks}
+    answers = {
+        check.name: status(seen.get(check.name), directory=check.directory)
+        for check in checks
+    }
 
     out(f"dbt ran in {where}")
     out(f"{'check':<28} {'worker':<8} dbt run")
