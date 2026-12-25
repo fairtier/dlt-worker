@@ -648,11 +648,15 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     for cfg in configs:
         if not cfg.id:
             # A file without id: runs under the uid the poll serves for its
-            # name (or served last, while the API is down). Set for every
-            # file before any runs: workflow steps find their pipeline by it.
+            # name (or served last, while the API is down: never when the
+            # poll answered without it, a pipeline deleted since or not yet
+            # imported). Set for every file before any runs: workflow steps
+            # find their pipeline by it.
             served = by_name.get(cfg.name)
             if served is not None:
                 uid, served_dlt = served.id, served.dlt_name
+            elif polled is not None:
+                uid, served_dlt = "", ""
             else:
                 uid = _uid_cache.get(cfg.name, "")
                 served_dlt = _served_dlt_cache.get(cfg.name, "")

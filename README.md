@@ -521,6 +521,12 @@ poll served for its name when the tick started):
   and not sent again: a run whose `dlt_name` is not its uid's pipeline's ran
   from a file that is not that pipeline's, and stays in the worker's own record.
 
+One case keeps the name: a file with neither `dlt_name` nor `id:` whose
+display name dlt refuses is kept under its name. Delete such a pipeline and
+create another under the name, and the new one may take the old one's last
+run once and wait for its next slot (late, never early); its failure backoff
+is lost once when the converge stamps the file's `dlt_name`.
+
 What the name still keys, and why that is safe: the credential cache (checked
 against the uid it was served for), and the poll join of a file without `id:`
 (checked against the `dlt_name` as above). `scheduler.json` and the failure

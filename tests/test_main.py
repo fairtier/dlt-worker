@@ -1174,6 +1174,21 @@ class TestRunDuePipelinesFiles:
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_file_without_id_is_not_joined_to_a_uid_the_poll_no_longer_serves(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """The pipeline was deleted: the poll answers without it. The uid it
+        served last is not taken, though the file's dlt name would match."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule="0 0 * * *")
+        self._age_key({"orders": {"password": "x"}})
+        main._uid_cache["orders"] = P1
+        main._served_dlt_cache["orders"] = "orders"
+
+        assert main._run_due_pipelines(self._client([])) == set()
+        mock_run.assert_not_called()
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
     def test_a_mismatch_is_logged_once_and_not_offered_to_workflows(
         self,
         mock_run: MagicMock,
