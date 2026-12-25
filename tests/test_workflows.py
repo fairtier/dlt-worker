@@ -782,6 +782,36 @@ class TestRunWorkflows:
         final = rec.client.report_pipeline_run.call_args[0][0]
         assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
 
+    def test_recreated_name_mid_run_file_without_id(self) -> None:
+        """Same race with files that carry no id: (release B): the run went
+        under the uid the poll served when the tick started, and only that
+        uid succeeded."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_1"
+        )
+
+        def run(cfg: PipelineConfig) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_2"
+            )
+            return _p_report(cfg)
+
+        self.p_run.side_effect = run
+        after_new = _make_tconfig(id="t-new", trigger_after_pipeline_id=P2)
+        step = WorkflowStepConfig(0, "pipeline", P2, "orders", True)
+        rec = _Recorder([_wf(trigger_now=True, steps=[step])])
+
+        tick = self._tick(
+            rec, transformations=[after_new], triggers=self._orders_trigger()
+        )
+
+        assert self.p_run.call_count == 1
+        assert tick.succeeded == {P1}
+        self.t_run.assert_not_called()
+        assert rec.sent[-1].status == "failed"
+        final = rec.client.report_pipeline_run.call_args[0][0]
+        assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
+
     def test_recreated_name_mid_run_is_not_the_new_ones_step(self) -> None:
         """A step of the new pipeline neither reuses the old one's run nor
         runs the old one's file: this tick's checkout has no file for the

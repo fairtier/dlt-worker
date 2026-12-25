@@ -498,8 +498,26 @@ poll served for its name when the tick started):
   reuse, by the step's `ref_id`. A step of a pipeline created since the tick
   read the checkout fails as not found, and runs next tick.
 - A retry re-reads the file under the run's name only while it is still the
-  same pipeline: the same `id:` when it has one, and the same `dlt_name`.
-  Otherwise the retry keeps the run-start definition.
+  same pipeline: the same `id:` when it has one, and the same `dlt_name` (or,
+  for a file that had none, the line workspace-api writes for the name it ran
+  under). Otherwise the retry keeps the run-start definition.
+- A report the API refuses for good (`NotFound`, `InvalidArgument`) is logged
+  and not sent again: a run whose `dlt_name` is not its uid's pipeline's ran
+  from a file that is not that pipeline's, and stays in the worker's own record.
+
+Two things still go by name, and what that costs:
+
+- `scheduler.json` and the failure backoff. The old pipeline's run, finishing
+  after the new one was created, stamps the name's entry. A new pipeline whose
+  file has `id:` has no entry under its uid, so the stamp is dropped on the
+  next load; one whose file has no `id:` reads as having run then (or backs
+  off), so its first scheduled run waits for its next slot.
+- A file without `id:` takes its uid from the poll by name. While the checkout
+  lags the API (a minute or so), a re-created pipeline's uid is served for the
+  old pipeline's file. With a `dlt_name` line the API refuses the report;
+  without one the run lands in the new pipeline's history and counts as its
+  run this tick. The poll does not serve `dlt_name`, so the worker cannot tell;
+  files workspace-api writes carry `id:` until release B of workspace as code.
 
 ## Switching a pipeline with nested data to merge
 

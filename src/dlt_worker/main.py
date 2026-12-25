@@ -1548,10 +1548,18 @@ def _same_pipeline(fresh: PipelineConfig, cfg: PipelineConfig) -> bool:
     pipeline created again under a deleted one's name gets a new
     ``dlt_name``, and an edit of the line is refused by workspace-api, so a
     different one is another pipeline's file (or one the API will not take).
+    A file that gains the line keeps the name it ran under (workspace-api
+    writes the display name, or ``pipeline_<id hex>`` for one dlt refuses;
+    pipeline_runner.dlt_pipeline_name) and is the same pipeline.
     """
     if fresh.id and fresh.id != cfg.id:
         return False
-    return fresh.dlt_name == cfg.dlt_name
+    if fresh.dlt_name == cfg.dlt_name:
+        return True
+    return not cfg.dlt_name and fresh.dlt_name in {
+        cfg.display_name or cfg.name,
+        "pipeline_" + cfg.id.replace("-", "").lower(),
+    }
 
 
 def _reload_definition(name: str) -> PipelineConfig | None:

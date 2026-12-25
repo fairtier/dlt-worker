@@ -447,6 +447,40 @@ class TestRefreshBetweenRetries:
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_file_that_gains_its_dlt_name_line_is_still_taken_up(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        """workspace-api writing the dlt_name the pipeline already ran under
+        (its display name) is the same pipeline: the fix in the same window
+        reaches the retry."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dataset_name="typo")
+        cfg = _make_config(
+            id=P1, name="orders", display_name="Orders", dataset_name="typo"
+        )
+        seen: list[str] = []
+
+        def attempt(c: PipelineConfig) -> PipelineRunReport:
+            seen.append(c.dataset_name)
+            if len(seen) == 1:
+                _write_pipeline_yaml(
+                    self.checkout,
+                    "orders.yaml",
+                    P1,
+                    display_name="Orders",
+                    dataset_name="raw",
+                    dlt_name="Orders",
+                )
+                return _failure_report(c)
+            return _success_report(c)
+
+        mock_run.side_effect = attempt
+
+        main._run_with_retry(cfg, "local-1", self._client([]))
+
+        assert seen == ["typo", "raw"]
+
+    @patch("dlt_worker.main.time.sleep")
+    @patch("dlt_worker.main.run_pipeline_isolated")
     def test_credentials_are_repolled(
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:

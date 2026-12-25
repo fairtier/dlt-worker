@@ -213,7 +213,7 @@ class TestReportPipelineRun:
 
     def test_success_returns_true(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         client._session = MagicMock()
         client._session.post.return_value = mock_resp
@@ -244,6 +244,49 @@ class TestReportPipelineRun:
         assert sent["dltName"] == "pipeline_0123abcd"
         assert sent["pipelineId"] == "p1"
         assert "pipelineSlug" not in sent
+
+    @pytest.mark.parametrize("code", ["not_found", "invalid_argument"])
+    def test_a_refusal_for_good_is_not_retried(self, code: str) -> None:
+        """NotFound is what a run gets whose dlt_name is not its uid's
+        pipeline's: sending it again fails the same way, and the API that
+        answered is not unhealthy."""
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": code, "message": "the run's dlt_name x is not that pipeline's"},
+            status_code=404 if code == "not_found" else 400,
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("refused")
+        )
+        report = PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+            dlt_name="x",
+        )
+
+        assert client.report_pipeline_run(report) is True
+        assert client.health_status()[0]
+
+    def test_an_unavailable_api_is_retried(self) -> None:
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response(
+            {"code": "unavailable"}, status_code=503
+        )
+        client._session.post.return_value.raise_for_status.side_effect = (
+            requests.HTTPError("down")
+        )
+        report = PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at="2025-06-01T12:00:00Z",
+            completed_at="2025-06-01T12:05:00Z",
+        )
+
+        assert client.report_pipeline_run(report) is False
 
     @staticmethod
     def _warned_report() -> PipelineRunReport:
@@ -649,7 +692,7 @@ class TestMalformedCentralResponses:
 
     def test_non_json_200_body_returns_none_and_unhealthy(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_resp.json.side_effect = ValueError("Expecting value: line 1 column 1")
         client._session = MagicMock()
@@ -680,7 +723,7 @@ class TestMalformedCentralResponses:
 
     def test_transformations_non_json_body_returns_empty(self) -> None:
         client = _make_client()
-        mock_resp = MagicMock()
+        mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_resp.json.side_effect = ValueError("not json")
         client._session = MagicMock()

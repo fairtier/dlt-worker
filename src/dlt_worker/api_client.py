@@ -779,7 +779,11 @@ class APIClient:
     def report_pipeline_run(self, report: PipelineRunReport) -> bool:
         """Report the result of a pipeline run back to FairTier API.
 
-        Returns True on success, False on failure.
+        Returns True when it landed or the API refused it for good
+        (InvalidArgument, NotFound: sending it again fails the same way), and
+        False when it is worth sending again. NotFound is what a run gets
+        whose dlt_name is not its uid's pipeline's: it ran from a file that is
+        not that pipeline's, and stays in the worker's own record only.
         """
         url = f"{self.base_url}/pipeline.v1.PipelineService/ReportPipelineRun"
         payload: dict[str, Any] = {
@@ -802,6 +806,21 @@ class APIClient:
         # Connect JSON codec discards unknown fields.
         try:
             resp = self._post(url, payload)
+            if resp.status_code >= 400:
+                code, message = _connect_error(resp)
+                if code in _PERMANENT_REPORT_CODES:
+                    # The API answered: it is healthy, the report is not.
+                    self._mark_healthy()
+                    logger.error(
+                        "FairTier API rejected the report of pipeline run %s "
+                        "(pipeline %s, dlt_name %s) as %s: %s — not retrying it",
+                        report.run_id,
+                        report.pipeline_id,
+                        report.dlt_name or "none",
+                        code,
+                        message or "no message",
+                    )
+                    return True
             resp.raise_for_status()
             self._mark_healthy()
             return True
