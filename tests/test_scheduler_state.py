@@ -173,6 +173,33 @@ def test_adopt_names_keeps_the_later_stamp(tmp_path: Path) -> None:
     assert "orders" not in state
 
 
+def test_adopt_names_runs_once(tmp_path: Path) -> None:
+    """After the first adoption a name entry is this worker's own, for a
+    file without a dlt_name line (orders, run, then deleted). A pipeline
+    created again under the name with a dlt_name of its own does not get
+    that last run."""
+    state = SchedulerState.load(str(tmp_path))
+    state.adopt_names({})
+    state.record("orders", _T1)
+
+    reloaded = SchedulerState.load(str(tmp_path))
+    reloaded.adopt_names({"orders": "dlt/pipeline_new"})
+
+    assert reloaded.get("dlt/pipeline_new") is None
+
+
+def test_the_adoption_mark_survives_a_prune(tmp_path: Path) -> None:
+    state = SchedulerState.load(str(tmp_path))
+    state.adopt_names({})
+    state.record("orders", _T1)
+    state.prune(set())
+
+    reloaded = SchedulerState.load(str(tmp_path))
+    reloaded.record("orders", _T2)
+    reloaded.adopt_names({"orders": "dlt/pipeline_a"})
+    assert reloaded.get("dlt/pipeline_a") is None
+
+
 def test_a_late_finish_does_not_stamp_a_pipeline_recreated_under_the_name(
     tmp_path: Path,
 ) -> None:
@@ -186,3 +213,17 @@ def test_a_late_finish_does_not_stamp_a_pipeline_recreated_under_the_name(
 
     assert state.get("dlt/pipeline_b") is None
     assert "dlt/pipeline_a" not in state
+
+
+def test_a_tick_with_unreadable_files_does_not_finish_the_adoption(
+    tmp_path: Path,
+) -> None:
+    """A file that failed to parse keeps its old name entry; once it reads,
+    the entry is moved."""
+    state = SchedulerState.load(str(tmp_path))
+    state.record("orders", _T1)
+    state.adopt_names({}, complete=False)
+
+    reloaded = SchedulerState.load(str(tmp_path))
+    reloaded.adopt_names({"orders": "dlt/orders"})
+    assert reloaded.get("dlt/orders") == _T1

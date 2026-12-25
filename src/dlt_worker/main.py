@@ -8,6 +8,7 @@ SIGTERM/SIGINT for graceful shutdown (important in Kubernetes).
 from __future__ import annotations
 
 import logging
+import re
 import signal
 import time
 import uuid
@@ -575,10 +576,11 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     # Before anything prunes: an entry an older worker wrote under the name
     # or the id is not under the file's key, and losing it would fire the
     # pipeline at once.
-    state.adopt_names({c.name: _state_key(c) for c in configs})
+    state.adopt_names(
+        {c.name: _state_key(c) for c in configs}, complete=not files.had_errors
+    )
     state.sync_ids({c.id: _state_key(c) for c in configs if c.id})
 
-    tick.pipelines = {c.name: c for c in configs}
     tick.polled = polled
     tick.state = state
     by_name: dict[str, PipelineTrigger] = {}
@@ -655,19 +657,14 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                 # the file is the old pipeline's, the uid the new one's. Not
                 # run, and its poll record (run now, last run) not taken,
                 # until the converge writes the new pipeline's file.
-                logger.warning(
-                    "Pipeline %s: the file's dlt name is not the one "
-                    "workspace-api keeps for %s (%s) — the checkout has not "
-                    "caught up with a re-created pipeline; not running it",
-                    cfg.name,
-                    uid,
-                    served_dlt,
-                )
+                _skip_mismatched(cfg, uid, served_dlt)
                 by_name.pop(cfg.name, None)
                 continue
             cfg.id = uid
+        _mismatch_reported.pop(cfg.name, None)
         joined.append(cfg)
     configs = joined
+    tick.pipelines = {c.name: c for c in configs}
 
     for cfg in configs:
         if _shutdown:
@@ -792,6 +789,26 @@ def _better_file(cfg: PipelineConfig, best: PipelineConfig, served: str) -> bool
     return (len(cfg.name), cfg.name) < (len(best.name), best.name)
 
 
+# The (uid, served dlt_name) a file's mismatch was last logged for, per name:
+# the check fails on every tick until the converge catches up.
+_mismatch_reported: dict[str, tuple[str, str]] = {}
+
+
+def _skip_mismatched(cfg: PipelineConfig, uid: str, served_dlt: str) -> None:
+    _skipped(cfg, "dlt_name_mismatch")
+    if _mismatch_reported.get(cfg.name) == (uid, served_dlt):
+        return
+    _mismatch_reported[cfg.name] = (uid, served_dlt)
+    logger.warning(
+        "Pipeline %s: the file's dlt name is not the one workspace-api keeps "
+        "for %s (%s) — the checkout has not caught up with a re-created "
+        "pipeline, or the file's dlt_name was edited; not running it",
+        cfg.name,
+        uid,
+        served_dlt,
+    )
+
+
 def _joins_poll(cfg: PipelineConfig, uid: str, served_dlt: str) -> bool:
     """Whether a file without ``id:`` is the pipeline the poll serves under
     its name: the dlt name the file would run under is the one workspace-api
@@ -806,12 +823,35 @@ def _joins_poll(cfg: PipelineConfig, uid: str, served_dlt: str) -> bool:
     """
     if not served_dlt:
         return True
-    if cfg.dlt_name:
-        return cfg.dlt_name == served_dlt
-    return served_dlt in {
-        cfg.display_name or cfg.name,
-        "pipeline_" + uid.replace("-", "").lower(),
-    }
+    return (cfg.dlt_name or _derived_dlt_name(cfg, uid)) == served_dlt
+
+
+def _derived_dlt_name(cfg: PipelineConfig, uid: str) -> str:
+    """The dlt name a file without a ``dlt_name`` line runs under:
+    ``pipeline_runner.dlt_pipeline_name``'s fallback, without importing dlt
+    into the poll loop. The display name when dlt accepts it as a file name
+    component (``FileStorage.validate_file_name_component``: pathvalidate's
+    Universal rules, a too-long name allowed, and none of ``. % { }``), else
+    ``pipeline_<uid hex>``. For the latter the name comes from the uid it is
+    checked against, so such a file always joins; its display name is the
+    only thing that could tell two pipelines apart, and dlt cannot use it.
+    """
+    import pathvalidate
+
+    legacy = cfg.display_name or cfg.name
+    valid = bool(legacy) and not _DLT_INVALID_CHARACTERS.search(legacy)
+    if valid:
+        try:
+            pathvalidate.validate_filename(legacy, platform="Universal")
+        except pathvalidate.ValidationError as exc:
+            valid = exc.reason == pathvalidate.ErrorReason.INVALID_LENGTH
+    if valid:
+        return legacy
+    return "pipeline_" + uid.replace("-", "").lower()
+
+
+# dlt's FILE_COMPONENT_INVALID_CHARACTERS (dlt.common.storages.file_storage).
+_DLT_INVALID_CHARACTERS = re.compile(r"[.%{}]")
 
 
 def _is_poll_of(p: PipelineTrigger, cfg: PipelineConfig) -> bool:
@@ -1628,10 +1668,7 @@ def _same_pipeline(fresh: PipelineConfig, cfg: PipelineConfig) -> bool:
         return False
     if fresh.dlt_name == cfg.dlt_name:
         return True
-    return not cfg.dlt_name and fresh.dlt_name in {
-        cfg.display_name or cfg.name,
-        "pipeline_" + cfg.id.replace("-", "").lower(),
-    }
+    return not cfg.dlt_name and fresh.dlt_name == _derived_dlt_name(cfg, cfg.id)
 
 
 def _reload_definition(name: str) -> PipelineConfig | None:

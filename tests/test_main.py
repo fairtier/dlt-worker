@@ -715,6 +715,7 @@ class TestRunDuePipelinesFiles:
         main._creds_cache.clear()
         main._uid_cache.clear()
         main._served_dlt_cache.clear()
+        main._mismatch_reported.clear()
         main._last_failure_at.clear()
         yield
         config.PIPELINES_DIR = ""
@@ -998,12 +999,17 @@ class TestRunDuePipelinesFiles:
         assert (ran.id, ran.dlt_name) == (P2, "pipeline_new")
 
     @pytest.mark.parametrize(
-        ("served_dlt", "runs"),
+        ("display", "served_dlt", "runs"),
         [
-            ("", True),  # workspace-api before 0.58.0: nothing to check
-            ("orders", True),  # the display name, what the worker derives
-            ("pipeline_" + P1.replace("-", ""), True),  # from the uid
-            ("pipeline_other", False),
+            ("orders", "", True),  # workspace-api before 0.58.0: no check
+            ("orders", "orders", True),  # the display name dlt accepts
+            # A valid display name runs under itself, never the uid's name:
+            # this is the old pipeline's file, the uid a re-created one's.
+            ("orders", "pipeline_" + P1.replace("-", ""), False),
+            ("orders", "pipeline_other", False),
+            # One dlt refuses runs under the uid's name.
+            ("merge-0.27-check", "pipeline_" + P1.replace("-", ""), True),
+            ("merge-0.27-check", "merge-0.27-check", False),
         ],
     )
     @patch("dlt_worker.main.trigger_snapshot")
@@ -1012,10 +1018,13 @@ class TestRunDuePipelinesFiles:
         self,
         mock_run: MagicMock,
         mock_snapshot: MagicMock,
+        display: str,
         served_dlt: str,
         runs: bool,
     ) -> None:
-        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, name=display
+        )
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client(
             [
@@ -1078,10 +1087,38 @@ class TestRunDuePipelinesFiles:
     def test_a_late_failure_does_not_back_off_a_pipeline_recreated_under_its_name(
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
-        old = _make_config(id=P1, name="orders", dlt_name="pipeline_old")
-        new = _make_config(id=P2, name="orders", dlt_name="pipeline_new")
-        main._last_failure_at[main._failure_key(old)] = datetime.now(UTC)
-        assert main._failure_key(new) not in main._last_failure_at
+        """orders fails; while it ran it was deleted and created again. The
+        failure backs off the old dlt_name, so the new orders runs on its
+        first tick."""
+        _write_pipeline_yaml(
+            self.checkout,
+            "orders.yaml",
+            None,
+            schedule="0 0 * * *",
+            dlt_name="pipeline_old",
+        )
+        old = _make_trigger(id=P1, name="orders", dlt_name="pipeline_old")
+        new = _make_trigger(id=P2, name="orders", dlt_name="pipeline_new")
+
+        def fail_and_recreate(c: PipelineConfig) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout,
+                "orders.yaml",
+                None,
+                schedule="0 0 * * *",
+                dlt_name="pipeline_new",
+            )
+            return _failure_report(c)
+
+        mock_run.side_effect = fail_and_recreate
+        with patch("dlt_worker.main.time.sleep"):
+            assert main._run_due_pipelines(self._client([old])) == set()
+        assert "pipeline/dlt/pipeline_old" in main._last_failure_at
+
+        mock_run.reset_mock()
+        mock_run.side_effect = lambda c: _success_report(c)
+        assert main._run_due_pipelines(self._client([new])) == {P2}
+        assert mock_run.call_args[0][0].dlt_name == "pipeline_new"
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -2220,3 +2257,27 @@ class TestDestinationCache:
         cfg = _make_config(id=P1, has_file_credentials=True)
         main._resolve_credentials(cfg, [_make_trigger(id="other")])
         assert cfg.served_destination is None
+
+
+@pytest.mark.parametrize(
+    "display",
+    [
+        "orders",
+        "Sales 2026",
+        "merge-0.27-check",
+        "50%",
+        "a{b}",
+        "CON",
+        "trailing ",
+        "a/b",
+        'quo"te',
+        "x" * 300,
+        "Objednávky",
+    ],
+)
+def test_the_poll_check_derives_the_dlt_name_the_run_uses(display: str) -> None:
+    """The poll loop's copy of the fallback must name what the run uses."""
+    from dlt_worker.pipeline_runner import dlt_pipeline_name
+
+    cfg = _make_config(id=P1, name="orders", display_name=display, dlt_name="")
+    assert main._derived_dlt_name(cfg, P1) == dlt_pipeline_name(cfg)
