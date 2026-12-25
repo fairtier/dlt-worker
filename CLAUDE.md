@@ -53,6 +53,7 @@ src/dlt_worker/       # Application source
   rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")
   schemas/            # rest_api_source_config.schema.json — generated, committed, vendored by workspace-api; a test fails when it drifts from the installed dlt
   rest_api_config.py  # rest_api: old-format refusal, schema + rule checks, $secret resolution, origin binding, pipeline disposition injected as resource_defaults
+  credential_binding.py   # filesystem/duckdb: refuses a run whose definition sends the credentials elsewhere than the `destination` workspace-api bound them to (README "Where a credential may go")
   paginator_fallback.py   # Notices per resource when dlt fell back to reading a single page (no paginator set); the run report carries it as a `paginator_fallback` warning
   source_test.py      # "Test connection" probes (duckdb, sql_database, rest_api): read at most a row/page per table or resource, land nothing, scrubbed messages (README "Source tests")
   run_isolation.py    # Subprocess-per-run for pipelines AND dbt: releases post-run memory, contains OOM kills, keeps dlt out of the poll loop, and kills a run's whole process group at its deadline
@@ -73,6 +74,7 @@ src/dlt_worker/       # Application source
 tests/                # pytest test suite
   _patching.py        # What iceberg_stream.apply() does to dlt, undone after a test; every test that loads Iceberg uses it
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
+scripts/vendor-binding-fixture.sh  # vendors workspace-api's credential-binding fixture (tests/fixtures/credential_binding/) at the release tag in .workspace-api-version; CI fails on drift
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
 scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory, how much of the Iceberg table each merge rewrote, and `verify` against the source; `run.sh three`: the 3-table load; the merge's cases (README "The merge"); spike.py/spike.sh: the standalone spike it was designed from (README "Spike"). Re-run the merge cases on any change to iceberg_merge.py or a pyiceberg/pyarrow/dlt bump
 ```

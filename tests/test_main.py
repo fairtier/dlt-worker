@@ -467,7 +467,8 @@ class TestRefreshBetweenRetries:
     def test_file_credentials_are_not_overruled_by_the_poll(
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
-        """Git truth wins outright on a retry too — the poll isn't asked."""
+        """Git truth wins outright on a retry too: the poll is asked only for
+        the destination the credentials are checked against."""
         cfg = _make_config(id=P1, source_credentials={"token": "file"})
         client = self._client(
             [_make_trigger(id=P1, source_credentials={"token": "poll"})]
@@ -483,7 +484,6 @@ class TestRefreshBetweenRetries:
             main._run_with_retry(cfg, "local-1", client)
 
         assert cfg.source_credentials == {"token": "file"}
-        client.try_get_pipeline_triggers.assert_not_called()
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1699,3 +1699,65 @@ class TestFinalizeOrphanedRunsAtStartup:
 
         assert events == ["claim", "report run", "report run", "workflow orphans"]
         recorder.finalize_stale_runs.assert_not_called()
+
+
+class TestServedDestinationReachesTheRun:
+    """The poll's credentialDestination is put on the config whether the
+    credentials come from the file or the poll, and a retry refreshes it."""
+
+    def test_resolve_credentials_takes_it_for_file_credentials(self) -> None:
+        dest = {"source_type": "filesystem", "bucket_url": "s3://b/"}
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        trigger = _make_trigger(id=P1)
+        trigger.credential_destination = dest
+        assert main._resolve_credentials(cfg, [trigger]) is None
+        assert cfg.served_destination == dest
+
+    @patch("dlt_worker.main.time.sleep")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_retry_refreshes_it(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        new = {"source_type": "filesystem", "bucket_url": "s3://new/"}
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        trigger = _make_trigger(id=P1)
+        trigger.credential_destination = new
+        client = MagicMock()
+        client.try_get_pipeline_triggers.return_value = [trigger]
+        seen: list[Any] = []
+
+        def run(c: PipelineConfig) -> PipelineRunReport:
+            seen.append(c.served_destination)
+            return _failure_report(c)
+
+        mock_run.side_effect = run
+        fresh = _make_config(id=P1, has_file_credentials=True)
+        with (
+            patch("dlt_worker.main._reload_definition", return_value=fresh),
+            patch.object(config, "PIPELINE_MAX_RETRIES", 2),
+        ):
+            main._run_with_retry(cfg, "local-1", client)
+        assert len(seen) == 3
+        assert seen[0] is None
+        assert seen[-1] == new
+
+
+class TestDestinationCache:
+    def setup_method(self) -> None:
+        main._dest_cache.clear()
+
+    def teardown_method(self) -> None:
+        main._dest_cache.clear()
+
+    def test_outage_uses_the_last_served_destination(self) -> None:
+        dest = {"source_type": "filesystem", "bucket_url": "s3://b/"}
+        main._dest_cache[P1] = dest
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        assert main._resolve_credentials(cfg, None) is None
+        assert cfg.served_destination == dest
+
+    def test_a_poll_that_does_not_list_the_pipeline_vouches_for_nothing(self) -> None:
+        main._dest_cache[P1] = {"source_type": "filesystem", "bucket_url": "s3://b/"}
+        cfg = _make_config(id=P1, has_file_credentials=True)
+        main._resolve_credentials(cfg, [_make_trigger(id="other")])
+        assert cfg.served_destination is None

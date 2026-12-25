@@ -17,6 +17,7 @@ from dlt.common.schema.typing import TMergeDispositionDict, TWriteDispositionCon
 
 from dlt_worker import (
     config,
+    credential_binding,
     nested_merge_guard,
     paginator_fallback,
     pgurl,
@@ -261,6 +262,14 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
     ):
         try:
             fallbacks: paginator_fallback.FallbackWatch | None = None
+            # Before anything is built: a credential goes only to the
+            # destination it was saved for, whatever the repo file says.
+            credential_binding.check(
+                cfg.source_type,
+                cfg.source_config,
+                cfg.source_credentials,
+                served=cfg.served_destination,
+            )
             if cfg.source_type == "rest_api":
                 # Refused before anything is built: no dlt pipeline, no state,
                 # no request. The message says what to change.
@@ -426,10 +435,11 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
 def _scrub_set(cfg: PipelineConfig) -> dict[str, Any]:
     """The credential values to scrub error text with. A rest_api pipeline's
     ``origins`` are addresses, not secrets: scrubbing them would hide the base
-    URL from every one of its error messages."""
+    URL from every one of its error messages; nor is the ``destination`` a
+    filesystem or duckdb credential is bound to (credential_binding)."""
     if cfg.source_type == "rest_api":
         return rest_api_config.scrubbable(cfg.source_credentials)
-    return cfg.source_credentials
+    return credential_binding.without_binding(cfg.source_credentials)
 
 
 def _observe(watch: paginator_fallback.FallbackWatch | None) -> Any:
@@ -1028,6 +1038,21 @@ def _check_bucket_url(pipeline_name: str, bucket_url: Any) -> None:
         )
 
 
+def _check_file_glob(pipeline_name: str, field: str, glob: Any) -> None:
+    """Refuse a glob that leaves bucket_url. dlt joins it onto the bucket
+    with posixpath.join, so one that starts with "/" replaces the bucket and
+    prefix outright, and the source's keys (a file upload's are the
+    workspace's own storage keys) would read another bucket. The same rule
+    as workspace-api's validateFileGlob, for a definition that arrives by git.
+    """
+    text = str(glob)
+    if text.startswith("/") or "://" in text or ".." in text.split("/"):
+        raise ValueError(
+            f"Pipeline {pipeline_name!r}: {field} must be relative to "
+            "bucket_url: no leading /, no .. and no URL"
+        )
+
+
 def _build_filesystem_source(cfg: PipelineConfig) -> Any:
     from dlt.common.configuration.specs.aws_credentials import AwsCredentials
     from dlt.sources.filesystem import filesystem
@@ -1067,9 +1092,11 @@ def _build_filesystem_source(cfg: PipelineConfig) -> Any:
     # *listings*, which is only useful for inventory-style pipelines.
     tables = src_cfg.get("tables")
     if not tables:
+        file_glob = src_cfg.get("file_glob", "**/*")
+        _check_file_glob(cfg.name, "file_glob", file_glob)
         return filesystem(
             bucket_url=bucket_url,
-            file_glob=src_cfg.get("file_glob", "**/*"),
+            file_glob=file_glob,
             credentials=aws_creds,
         )
 
@@ -1080,6 +1107,7 @@ def _build_filesystem_source(cfg: PipelineConfig) -> Any:
                 raise ValueError(
                     f"Pipeline {cfg.name!r}: tables[{i}] missing required {key!r}"
                 )
+        _check_file_glob(cfg.name, f"tables[{i}].file_glob", table["file_glob"])
         reader, reader_kwargs = _reader_for(cfg.name, table["file_glob"])
         files = filesystem(
             bucket_url=bucket_url,

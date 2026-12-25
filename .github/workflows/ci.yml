@@ -29,6 +29,13 @@ jobs:
       - name: ty check
         run: uv run ty check
 
+      # The shared credential-binding fixture must match workspace-api at the
+      # pin in .workspace-api-version: re-fetch and fail on any difference.
+      - name: credential-binding fixture matches the pin
+        run: |
+          scripts/vendor-binding-fixture.sh
+          git diff --exit-code -- tests/fixtures/credential_binding
+
   test:
     name: Test
     runs-on: ubuntu-latest
