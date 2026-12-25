@@ -45,7 +45,8 @@ src/dlt_worker/       # Application source
   main.py             # Main poll loop with graceful shutdown; a tick runs pipelines → workflows → transformations (README "Workflows" for the dedupe rules). Runs stamp their own start via the _utcnow() seam; the schedule baseline is _Tick.now (README "Run start vs. schedule baseline")
   pipeline_files.py   # Files mode: load pipeline definitions from a git checkout
   scheduler_state.py  # Files mode: worker-owned last_run_at (scheduler.json)
-  pipeline_runner.py  # dlt pipeline execution (child process only)
+  pipeline_runner.py  # dlt pipeline execution (child process only); pins dlt's load.workers to 1 (README "One table at a time")
+  iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with an all-nullable schema (README "Schema changes between runs")
   iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back
   nested_merge_guard.py   # Refuses a merge into nested tables that append or replace filled, before dlt reads the source; checks only the resources that merge
   rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")
@@ -69,7 +70,7 @@ src/dlt_worker/       # Application source
 tests/                # pytest test suite
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
-scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory and how much of the Iceberg table each merge rewrote; spike.py/spike.sh: the standalone two-phase merge spike (README "Spike")
+scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory and how much of the Iceberg table each merge rewrote; `run.sh three`: the 3-table append; spike.py/spike.sh: the standalone two-phase merge spike (README "Spike")
 ```
 
 ## CI/CD

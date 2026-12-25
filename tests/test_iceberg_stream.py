@@ -99,7 +99,7 @@ class _FakeTable:
         self.txns: list[_FakeTxn] = []
         self.deletes: list[Any] = []
         self.fields = [
-            SimpleNamespace(name=n, required=r)
+            SimpleNamespace(name=n, required=r, field_type=None)
             for n, r in (fields or [("id", False), ("name", False)])
         ]
         self.relaxed: list[str] = []
@@ -462,3 +462,170 @@ def test_credential_refresh_warns_when_no_interim_commits(
 
     assert len(job.tables) == 1
     assert any("credential refresh is inert" in r.message for r in caplog.records)
+
+
+def test_table_is_evolved_with_a_nullable_schema() -> None:
+    # dlt's load_open_table runs union_by_name with the schema it is given,
+    # and a non-null field there becomes a required column. Every field,
+    # nested ones too, has to arrive nullable; the chunks keep their own.
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field(
+                "point",
+                pa.struct([pa.field("x", pa.float64(), nullable=False)]),
+                nullable=False,
+            ),
+            pa.field("tags", pa.list_(pa.field("item", pa.string(), nullable=False))),
+            pa.field("_dlt_load_id", pa.string(), nullable=False),
+        ]
+    )
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "point": [{"x": 1.0}, {"x": 2.0}],
+            "tags": [["a"], []],
+            "_dlt_load_id": ["l1", "l1"],
+        },
+        schema=schema,
+    )
+    job = _FakeJob(
+        "append",
+        num_rows=0,
+        dataset=pyarrow.dataset.dataset(data),
+        table_fields=[(n, False) for n in schema.names],
+    )
+
+    iceberg_stream._streamed_run(job, MagicMock(), chunk_rows=1_000, commit_every=0)
+
+    evolved = job._job_client.load_open_table.call_args.kwargs["schema"]
+    assert evolved.names == schema.names
+    assert all(f.nullable for f in evolved)
+    assert evolved.field("point").type.field("x").nullable
+    assert evolved.field("tags").type.value_field.nullable
+    assert job.appended[0].schema.field("id").nullable is False
+    assert sum(t.num_rows for t in job.appended) == 2
+
+
+def test_nullable_schema_keeps_types_and_metadata() -> None:
+    schema = pa.schema(
+        [
+            pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("blob", pa.binary(16), nullable=False),
+            pa.field(
+                "m",
+                pa.map_(pa.string(), pa.field("v", pa.int32(), nullable=False)),
+            ),
+            pa.field("big", pa.large_list(pa.field("i", pa.int8(), nullable=False))),
+        ],
+        metadata={b"k": b"v"},
+    )
+
+    relaxed = iceberg_stream.nullable_schema(schema)
+
+    assert [f.type for f in relaxed][:2] == [
+        pa.timestamp("us", tz="UTC"),
+        pa.binary(16),
+    ]
+    assert all(f.nullable for f in relaxed)
+    assert relaxed.field("m").type.item_field.nullable
+    assert relaxed.field("big").type.value_field.nullable
+    assert pa.types.is_large_list(relaxed.field("big").type)
+    assert relaxed.metadata == {b"k": b"v"}
+
+
+# Real PyIceberg below: a SQL catalog on local disk, and dlt's own
+# evolve_table behind load_open_table, as in the worker.
+
+
+@pytest.fixture
+def catalog(tmp_path: Any) -> Any:
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    catalog = SqlCatalog(
+        "t",
+        uri=f"sqlite:///{tmp_path / 'catalog.db'}",
+        warehouse=(tmp_path / "lake").as_uri(),
+    )
+    catalog.create_namespace("ds")
+    return catalog
+
+
+class _RealJob:
+    """A job whose client opens the real table the way dlt's does."""
+
+    load_table_name = "orders"
+
+    def __init__(self, catalog: Any, data: pa.Table) -> None:
+        from dlt.common.libs.pyiceberg import evolve_table
+
+        self._load_table = {"write_disposition": "append"}
+        self.arrow_dataset = pyarrow.dataset.dataset(data)
+        self._job_client = MagicMock()
+        self._job_client.load_open_table.side_effect = lambda fmt, name, schema: (
+            evolve_table(catalog, MagicMock(), MagicMock(), f"ds.{name}", "", schema)
+        )
+
+
+def test_a_non_null_column_is_added_to_a_table_with_rows(catalog: Any) -> None:
+    from dlt.common.libs.pyiceberg import evolve_table
+
+    table = catalog.create_table(
+        "ds.orders", schema=pa.schema([pa.field("id", pa.int64())])
+    )
+    table.append(pa.table({"id": pa.array([1, 2], type=pa.int64())}))
+    data = pa.table(
+        {"id": [3], "_dlt_load_id": ["l2"]},
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("_dlt_load_id", pa.string(), nullable=False),
+            ]
+        ),
+    )
+    # Why the schema is made nullable first. If this stops raising, dlt or
+    # PyIceberg has learned to add such a column, and nullable_schema can go.
+    with pytest.raises(ValueError, match="cannot add required column"):
+        evolve_table(catalog, MagicMock(), MagicMock(), "ds.orders", "", data.schema)
+
+    iceberg_stream._streamed_run(
+        _RealJob(catalog, data), MagicMock(), chunk_rows=1_000, commit_every=0
+    )
+
+    table = catalog.load_table("ds.orders")
+    assert not table.schema().find_field("_dlt_load_id").required
+    rows = table.scan().to_arrow().sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "_dlt_load_id": None},
+        {"id": 2, "_dlt_load_id": None},
+        {"id": 3, "_dlt_load_id": "l2"},
+    ]
+
+
+def test_variable_binary_into_a_fixed_column(catalog: Any) -> None:
+    # A table created with fixed[n] (dlt before 1.34 for a binary column with
+    # a precision) gets variable-length binary from 1.34 on. Iceberg can
+    # neither evolve nor write across the two; the table-aware cast makes it.
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import FixedType, LongType, NestedField
+
+    catalog.create_table(
+        "ds.orders",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "digest", FixedType(4), required=False),
+        ),
+    )
+    data = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "digest": pa.array([b"abcd"], type=pa.binary()),
+        }
+    )
+
+    iceberg_stream._streamed_run(
+        _RealJob(catalog, data), MagicMock(), chunk_rows=1_000, commit_every=0
+    )
+
+    rows = catalog.load_table("ds.orders").scan().to_arrow().to_pylist()
+    assert rows == [{"id": 1, "digest": b"abcd"}]

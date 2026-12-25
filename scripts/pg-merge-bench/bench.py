@@ -32,7 +32,8 @@ CGROUP = Path("/sys/fs/cgroup")
 DATASET = os.environ.get("BENCH_DATASET", "shop")
 # One pipeline, several tables: BENCH_TABLES=orders_a,orders_b,orders_c
 # (run.sh seed-many makes them). dlt loads the tables of one package in
-# parallel, up to its load.workers (LOAD__WORKERS, 20 by default).
+# parallel, up to its load.workers (LOAD__WORKERS, 20 by default), in
+# images before 0.26.0; from 0.26.0 the worker runs them one at a time.
 TABLES = os.environ.get("BENCH_TABLES", "orders").split(",")
 
 
@@ -129,6 +130,29 @@ def _oom_kills() -> int:
     return 0
 
 
+def _worker_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("dlt-worker")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _load_workers() -> str:
+    """dlt's load.workers in the run. From 0.26.0 the worker pins it to 1
+    over the environment; before, LOAD__WORKERS or dlt's default of 20.
+    Read without importing the worker's runner: that would bring dlt into
+    this process, whose memory the sampler counts."""
+    try:
+        major, minor = (int(p) for p in _worker_version().split(".")[:2])
+    except ValueError:
+        major, minor = 0, 0
+    if (major, minor) >= (0, 26):
+        return "1 (pinned by the worker)"
+    return os.environ.get("LOAD__WORKERS", "default (20)")
+
+
 def run(disposition: str, backend: str) -> None:
     if backend != "sqlalchemy":
         # sql_database takes `backend` from config when the caller leaves it
@@ -170,7 +194,8 @@ def run(disposition: str, backend: str) -> None:
                 "disposition": disposition,
                 "backend": backend,
                 "tables": len(TABLES),
-                "load_workers": os.environ.get("LOAD__WORKERS", "default (20)"),
+                "image": _worker_version(),
+                "load_workers": _load_workers(),
                 "status": report.status,
                 "rows": report.rows_loaded,
                 "seconds": round(seconds, 1),
@@ -206,8 +231,14 @@ def _catalog() -> Any:
 
 def drop() -> None:
     """Drop every table of the dataset, dlt's own included, and their files."""
+    from pyiceberg.exceptions import NoSuchNamespaceError
+
     catalog = _catalog()
-    for identifier in catalog.list_tables(DATASET):
+    try:
+        identifiers = catalog.list_tables(DATASET)
+    except NoSuchNamespaceError:
+        return  # nothing loaded into this dataset yet
+    for identifier in identifiers:
         catalog.purge_table(identifier)
         print("dropped", ".".join(identifier))
 
