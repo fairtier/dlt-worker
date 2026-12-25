@@ -25,6 +25,7 @@ import ctypes
 import ctypes.util
 import gc
 import logging
+import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -73,11 +74,12 @@ def release_memory() -> None:
 def trim_heap() -> None:
     """(2) and (3) without (1): for a loop that frees by reference counting,
     where ``gc.collect()`` would cost more than it finds (0.2 s a call on a
-    process holding a table's metadata)."""
+    process holding a table's metadata). Arrow's pool only when something
+    imported pyarrow already: importing it costs ~60 MiB."""
     try:
-        import pyarrow
-
-        pyarrow.default_memory_pool().release_unused()
+        pyarrow = sys.modules.get("pyarrow")
+        if pyarrow is not None:
+            pyarrow.default_memory_pool().release_unused()
     except Exception:
         logger.debug("pyarrow pool release skipped", exc_info=True)
     if _malloc_trim is not None:

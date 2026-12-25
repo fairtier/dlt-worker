@@ -14,7 +14,7 @@
 #   run.sh nested-verify <rounds> <orders> <changes>
 #   run.sh sts <seconds>              a warehouse `short` whose vended
 #                                     credentials last that long (WAREHOUSE=short)
-#   run.sh probe <table> <backend> <chunk> <read|extract>   extract's memory
+#   run.sh probe <table> <backend> <chunk> <read|extract|normalize>   what a chunk holds
 #   run.sh reset                      drop the destination tables and dlt state
 #   run.sh down                       remove everything, volumes included
 #

@@ -1,14 +1,20 @@
-"""What holds memory while a sql_database table is extracted.
+"""What holds memory while a sql_database table is extracted and normalized.
 
 Runs inside the dlt-worker image (run.sh mounts this directory at /bench):
 
-    python /bench/extract_probe.py <table> <backend> <chunk_size> <stage> [--buffer N]
+    python /bench/extract_probe.py <table> <backend> <chunk_size> <stage>
+        [--chunks N] [--fixed] [--buffer N] [--worker]
 
 ``stage`` is ``read`` (iterate the resource and drop each item: what the
-source holds) or ``extract`` (``pipeline.extract()`` into a local
-filesystem destination: the source plus dlt's writer buffer and file).
-``--rows`` caps the rows read (``add_limit`` in chunks). Prints one JSON line:
-peak cgroup anon above the entry level, sampled every 50 ms, and the time.
+source holds), ``extract`` (``pipeline.extract()`` to Parquet-bound files of
+a local filesystem destination: the source plus dlt's writer) or
+``normalize`` (extract, then the normalize step alone: its peak above where
+extract left the process). ``--chunks`` stops after that many chunks
+(``add_limit``). ``--fixed`` reads with the worker's loader (sql_chunks) at
+exactly ``chunk_size`` rows a chunk and reports the rows' measured Python
+bytes; without it, dlt's own loop. ``--buffer`` sets the extract writer's
+``buffer_max_items``. Prints one JSON line: peak cgroup anon above the entry
+level, sampled every 50 ms, and the time.
 """
 
 from __future__ import annotations
@@ -71,7 +77,7 @@ def main() -> None:
     a = p.parse_args()
 
     if a.buffer:
-        os.environ["EXTRACT__DATA_WRITER__BUFFER_MAX_ITEMS"] = str(a.buffer)
+        os.environ["SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"] = str(a.buffer)
     os.environ.setdefault("RUNTIME__LOG_LEVEL", "WARNING")
     import dlt
     from dlt.sources.sql_database import sql_database

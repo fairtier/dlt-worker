@@ -95,24 +95,17 @@ class TestNormalizePgConnectionString:
 class TestBuildSqlDatabaseSource:
     """Tests for _build_sql_database_source."""
 
-    @pytest.fixture(autouse=True)
-    def _environ_restored(self) -> Any:
-        """The builder sets the extract's writer buffer in the environment."""
-        saved = dict(os.environ)
-        yield
-        os.environ.clear()
-        os.environ.update(saved)
+    def test_writer_buffers_only_for_sql_database(self, mock_sql_db: MagicMock) -> None:
+        from dlt_worker.pipeline_runner import _sql_writer_buffers
 
-    def test_extract_writes_every_chunk_as_it_arrives(
-        self, mock_sql_db: MagicMock
-    ) -> None:
+        before = dict(os.environ)
         cfg = _make_config(source_config={"tables": ["orders"]})
-
-        _build_sql_database_source(cfg)
-
-        assert os.environ["SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"] == "1"
-        key = f"{cfg.name.upper()}__SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"
-        assert os.environ[key] == "1"
+        with _sql_writer_buffers(cfg):
+            assert os.environ["SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"] == "1"
+        assert dict(os.environ) == before
+        other = _make_config(source_type="rest_api")
+        with _sql_writer_buffers(other):
+            assert "SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS" not in os.environ
 
     def test_simple_tables_list(self, mock_sql_db: MagicMock) -> None:
         """Simple tables config works unchanged (full load)."""

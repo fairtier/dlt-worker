@@ -28,7 +28,12 @@ and item while the next is fetched): ~25% less for ``pyarrow`` at 50,000
 rows, nothing measurable for ``sqlalchemy``.
 
 Only the ``sqlalchemy`` and ``pyarrow`` backends are sized, the two the
-worker allows; anything else is dlt's loop unchanged.
+worker allows; anything else is dlt's loop unchanged. Two things of dlt's
+differ under this loader, neither used by the worker today: dlt's native
+Arrow readers are off (overriding ``_convert_result`` turns them off for the
+loader; dlt 1.34 has none for Postgres, only ``mssql+mssqlpython`` and
+ConnectorX), and ``add_limit(n)`` counts chunks, so with smaller chunks it
+reads fewer rows.
 """
 
 from __future__ import annotations
@@ -37,7 +42,8 @@ import logging
 import os
 import sys
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 from dlt.sources.sql_database.helpers import TableLoader
@@ -65,8 +71,9 @@ SAMPLE_ROWS = 256
 #   the Arrow table), the whole run 3.3 at its peak.
 # - sqlalchemy: reading holds 3.7-4.4 (a dict a row on top), but normalize is
 #   the peak: it reads the extract's file a chunk (one line) at a time, as
-#   dicts again, while what the extract freed is still partly held; 6.1 over
-#   the whole run at 13,800-row chunks of the wide table.
+#   dicts again, while what the extract freed is still partly held. With 4.5
+#   the wide table got 13,800-row chunks and the run peaked at 630 MiB of
+#   640 (6.1 above its start); with 6, 10,300 rows and 544 MiB.
 HOLD_FACTOR = {"pyarrow": 3.0, "sqlalchemy": 6.0}
 # What the run holds above the anon at the first table's start besides the
 # chunks: pyarrow's own pool and import once it is first used (~60-70 MiB
@@ -92,31 +99,69 @@ def chunk_budget() -> int:
     return max(limit - memory.cgroup_anon() - EXTRACT_RESERVE, MIN_BUDGET)
 
 
-def flush_every_chunk(pipeline_name: str | None) -> None:
-    """Have dlt's extract write every chunk to its file as it arrives.
+# dlt's BufferedDataWriter default: rows it holds before it writes them.
+DLT_BUFFER_ROWS = 5000
 
-    Its writer buffers items until it holds ``buffer_max_items`` rows (5,000);
-    a chunk of that many rows or more is written at once anyway, but a table
-    of large rows gets smaller chunks, and 5,000 of its rows would sit in the
-    buffer on top of the chunk. The ``sqlalchemy`` backend's file has a line a
-    write, and normalize reads a line at once: with this a line is a chunk,
-    sized by the same budget.
 
-    Set in the run's environment (the run child runs one pipeline), in the
-    ``sources`` section, where the extract's writer reads it and normalize's
-    does not, under the pipeline's own name too.
-    """
+def _buffer_keys(stage: tuple[str, ...], pipeline_name: str | None) -> list[str]:
     from dlt.common.configuration.providers import EnvironProvider
 
-    keys = [EnvironProvider.get_key_name("buffer_max_items", "sources", "data_writer")]
+    keys = [EnvironProvider.get_key_name("buffer_max_items", *stage, "data_writer")]
     if pipeline_name:
         keys.append(
             EnvironProvider.get_key_name(
-                "buffer_max_items", pipeline_name, "sources", "data_writer"
+                "buffer_max_items", pipeline_name, *stage, "data_writer"
             )
         )
-    for key in keys:
+    return keys
+
+
+_EXTRACT = ("sources",)
+_NORMALIZE = ("normalize",)
+
+
+@contextmanager
+def writer_buffers(pipeline_name: str | None) -> Generator[None]:
+    """dlt's writer buffers held to a chunk, for one sql_database run.
+
+    dlt's writers hold up to ``buffer_max_items`` rows (5,000) before they
+    write them. A chunk of that many rows or more is written at once anyway,
+    but a table of large rows gets smaller chunks, and 5,000 of its rows would
+    wait in a buffer on top of the chunk: in the extract's (``sources``
+    section, where its writer reads it; set to 1 here, so every chunk is
+    written as it arrives and the ``sqlalchemy`` backend's file has a line a
+    chunk), and in normalize's, which reads such a file a line at a time and
+    buffers the normalized rows (set by the loader once the extract is done,
+    to the smallest chunk, when that is under 5,000).
+
+    In the environment, under the pipeline's dlt name too, and put back as
+    they were when the run ends: with PIPELINE_SUBPROCESS=0 later pipelines
+    run in this process.
+    """
+    keys = _buffer_keys(_EXTRACT, pipeline_name) + _buffer_keys(
+        _NORMALIZE, pipeline_name
+    )
+    saved = {key: os.environ.get(key) for key in keys}
+    ByteBudgetTableLoader._pipeline_name = pipeline_name
+    ByteBudgetTableLoader._smallest = None
+    ByteBudgetTableLoader._live = weakref.WeakSet()
+    for key in _buffer_keys(_EXTRACT, pipeline_name):
         os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        ByteBudgetTableLoader._pipeline_name = None
+        ByteBudgetTableLoader._smallest = None
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _hold_normalize_buffer(rows: int) -> None:
+    for key in _buffer_keys(_NORMALIZE, ByteBudgetTableLoader._pipeline_name):
+        os.environ[key] = str(max(rows, 1))
 
 
 def _value_bytes(value: Any) -> int:
@@ -169,10 +214,14 @@ class ByteBudgetTableLoader(TableLoader):
     # (loader_class): a clamp is then the customer's to know about.
     explicit_chunk_size = False
 
-    # The loaders whose tables are being read. Weak: a generator dlt drops
-    # without closing it takes its loader out when it is collected.
+    # The loaders whose tables are being read; writer_buffers starts every
+    # run with an empty one, so a generator a failed run left in a cycle does
+    # not count in the next run of the process.
     _live: ClassVar[weakref.WeakSet[ByteBudgetTableLoader]] = weakref.WeakSet()
     _budget: ClassVar[int] = 0
+    # The smallest chunk of the run, and its dlt name (writer_buffers).
+    _smallest: ClassVar[int | None] = None
+    _pipeline_name: ClassVar[str | None] = None
 
     @classmethod
     def loader_class(cls, explicit_chunk_size: bool) -> type[ByteBudgetTableLoader]:
@@ -201,8 +250,11 @@ class ByteBudgetTableLoader(TableLoader):
             base._live.discard(self)
             if not base._live:
                 # The last table is read: what its chunks held goes back
-                # before normalize, which runs in this process next.
+                # before normalize, which runs in this process next, and
+                # normalize buffers no more rows than the smallest chunk.
                 memory.release_memory()
+                if base._smallest is not None and base._smallest < DLT_BUFFER_ROWS:
+                    _hold_normalize_buffer(base._smallest)
 
     def _chunks(self, result: Any, backend_kwargs: dict[str, Any]) -> Iterator[Any]:
         base = ByteBudgetTableLoader
@@ -235,6 +287,8 @@ class ByteBudgetTableLoader(TableLoader):
                 if smallest == cap:
                     self._report_clamp(size, cap, per_row, base._budget)
                 smallest = size
+            if base._smallest is None or size < base._smallest:
+                base._smallest = size
 
     def _convert(
         self, rows: list[Any], columns: list[str], backend_kwargs: dict[str, Any]

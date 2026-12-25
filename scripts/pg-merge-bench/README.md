@@ -212,12 +212,92 @@ What the numbers say:
   included, was OOM-killed in extract after 6-12 s at 611-636 MiB, with either
   backend, before any merge ran. With 10,000-row chunks the same table loads
   and merges at a 453-538 MiB peak, `sqlalchemy` (two more string columns)
-  the higher. That is not the merge's: the chunk size
-  (or a size-aware limit) is its own item.
+  the higher. That is not the merge's: from 0.28.0 the worker sizes the chunks
+  by bytes, and the default config loads and merges it ("Extract" below).
 - **Initial merges** make K passes over the keys for the duplicate check
   (20 at 10M keys) and probe nothing; the cost over an append is ~20-30 s.
 - **The maintenance race** costs one retry: the merge's commit finds the head
   moved, deletes what it wrote and dlt runs the job again.
+
+## Extract
+
+What a `sql_database` chunk holds, and the worker's chunks sized by bytes
+(0.28.0, `src/dlt_worker/sql_chunks.py`, the worker's README "Supported source
+types"). `run.sh probe` runs `extract_probe.py` in the image without a limit
+(4g; `MEMORY_PROBE` sets it) and prints the peak anon above the process's
+entry: `read` iterates the resource, `extract` adds dlt's writer, `normalize`
+runs normalize after it and reports its own peak.
+
+```sh
+./run.sh seed-wide 2000000
+./run.sh probe wide pyarrow 50000 read --chunks 4             # dlt's own loop
+./run.sh probe wide sqlalchemy 10000 normalize --chunks 20 --fixed --buffer 1
+TABLES=wide BENCH=wide BENCH_TRACE=1 ./run.sh run merge pyarrow   # default config
+```
+
+`--fixed` reads with the worker's loader at exactly `chunk_size` rows and
+reports `row_bytes`, the widest sampled row's Python size (`sys.getsizeof` of
+the row and its values): 4,596 for `wide`, 577-582 for `orders`. To run the
+branch's code in a released image, mount it: `WORKER_ENV="-v
+$PWD/../../src:/src:ro -e PYTHONPATH=/src"`.
+
+### Results, 2026-12-25
+
+200,000 rows a case, peak anon above entry in MiB. Other agents' builds and
+tests shared the host; times are for comparing within a row.
+
+| Table, backend | Loop | 1k | 10k | 25k | 50k | 200k |
+|---|---|---|---|---|---|---|
+| wide, `pyarrow`, read | dlt's | | 233 | | 924 | |
+| wide, `pyarrow`, read | worker's | 72 | 222 | 391 | 701 | |
+| wide, `sqlalchemy`, read | dlt's | | 164 | | 828 | |
+| wide, `sqlalchemy`, read | worker's | 16 | 161 | 408 | 820 | |
+| orders, `pyarrow`, read | worker's | | 80 | | 138 | 376 |
+| orders, `sqlalchemy`, read | worker's | | 22 | | 119 | 488 |
+| wide, `pyarrow`, extract | worker's | (2k) 102 | 208 | 388 | | |
+| wide, `sqlalchemy`, extract | worker's | (2k) 69 | 182 | 440 | | |
+
+- **What holds the memory is the chunk's rows**, not dlt's writer: reading
+  alone holds 2.7-2.8 times the rows' Python size with `pyarrow` (the
+  driver's copy, the tuples, the Arrow table) and 3.7-4.4 with `sqlalchemy`
+  (a dict a row on top); the extract's writer adds 0-30 MiB, since it writes
+  a chunk of 5,000 rows or more as it arrives. At dlt's 50,000 rows the wide
+  table holds 820-920 MiB reading alone. dlt's `file_max_bytes` and extract
+  workers do not touch it. The worker's loop drops a chunk's rows before it
+  fetches the next (dlt's keeps them in its loop variables): 924 → 701 MiB
+  for `pyarrow` at 50k, nothing for `sqlalchemy`.
+- **`sqlalchemy`'s peak is normalize.** It reads the extract's file a line,
+  one chunk, at a time, as dicts, and normalizes them into Parquet;
+  absolute peaks (entry ~91 MiB) extract / normalize: 5k 190 / 273, 10k 272 /
+  352, 20k 438 / 456. In a whole run normalize also starts where the extract
+  left the heap, which is why `sqlalchemy`'s factor is 6, not 4.5.
+
+Whole runs, 640Mi, 1 CPU pinned to two, the 2M-row `wide`, `merge`, the
+default config (no `chunk_size`), every row verified against Postgres through
+DuckDB and PyIceberg:
+
+| Case | Image | Chunk rows | Wall | Peak anon | Result |
+|---|---|---|---|---|---|
+| initial, `pyarrow` | 0.27.0 | 50,000 | 5.2 s | 601 MiB | OOM-killed in extract |
+| initial, `sqlalchemy`, factor 4.5, no heap trim | branch | 13,765 | 578 s | 611 MiB | OOM-killed in normalize |
+| initial, `sqlalchemy`, factor 4.5, heap trimmed | branch | 13,765 | 718 s | 630 MiB | loaded; merge began at 478 MiB |
+| initial, `pyarrow` | 0.28.0 build | 20,533 | 96.7 s | 510 MiB | loaded, 19 files |
+| initial, `sqlalchemy` | 0.28.0 build | 10,338 | 662 s | 544 MiB | loaded, 19 files |
+| 100k uniform, `pyarrow` | 0.28.0 build | 20,533 | 54.4 s | 503 MiB | merged, 19 of 19 files rewritten |
+| 100k uniform, `sqlalchemy` | 0.28.0 build | 10,338 | 74.2 s | 544 MiB | merged, 19 of 19 files rewritten |
+
+The narrow 10M `orders` keeps 50,000-row chunks (its rows fit ~80,000 with
+`sqlalchemy`, ~160,000 with `pyarrow`), so 0.28.0 changes nothing there:
+
+| 10M initial `merge` | 0.27.0 | 0.28.0 build |
+|---|---|---|
+| `pyarrow` | 76.8 s, 411 MiB | 76.3 s, 393 MiB |
+| `sqlalchemy` | 445.0 s, 447 MiB | 434.1 s, 446 MiB |
+
+The 0.28.0 build of the rows above predates three changes that act only on
+chunks under 5,000 rows or outside a run (normalize's buffer, the buffers put
+back after the run, the pyarrow-import guard); the wide `pyarrow` initial
+on the final build: 110.0 s, 525 MiB, verified.
 
 ## Spike: a two-phase merge
 

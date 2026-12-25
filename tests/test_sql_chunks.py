@@ -245,28 +245,50 @@ def test_tables_read_side_by_side_share_the_budget(
     assert not ByteBudgetTableLoader._live
 
 
-def test_with_flush_every_chunk_a_file_line_is_a_chunk(
+@pytest.fixture
+def no_buffer_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.endswith("DATA_WRITER__BUFFER_MAX_ITEMS"):
+            monkeypatch.delenv(key)
+
+
+def _buffer_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.endswith("DATA_WRITER__BUFFER_MAX_ITEMS")
+    }
+
+
+def test_writer_buffers_are_put_back(
+    no_buffer_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORMALIZE__DATA_WRITER__BUFFER_MAX_ITEMS", "777")
+    with sql_chunks.writer_buffers("lines"):
+        assert _buffer_env() == {
+            "SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS": "1",
+            "LINES__SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS": "1",
+            "NORMALIZE__DATA_WRITER__BUFFER_MAX_ITEMS": "777",
+        }
+        sql_chunks._hold_normalize_buffer(40)
+    assert _buffer_env() == {"NORMALIZE__DATA_WRITER__BUFFER_MAX_ITEMS": "777"}
+
+
+def test_a_file_line_is_a_chunk_and_normalize_buffers_no_more(
     db: str,
     tmp_path: Path,
     chunks: list[int],
     monkeypatch: pytest.MonkeyPatch,
+    no_buffer_env: None,
 ) -> None:
     """sqlalchemy's extract file has a line a write; normalize reads a line at
-    once, so it must hold no more rows than the chunk the budget allowed."""
+    once, so neither may hold more rows than the chunk the budget allowed."""
     import gzip
 
     import dlt
 
-    for key in list(os.environ):
-        if key.endswith("DATA_WRITER__BUFFER_MAX_ITEMS"):
-            monkeypatch.delenv(key)
     monkeypatch.setattr(sql_chunks, "chunk_budget", lambda: 1 * MIB)
     monkeypatch.setattr(sql_chunks, "FIRST_CHUNK_ROWS", 50)
-    sql_chunks.flush_every_chunk("lines")
-    for key in list(os.environ):
-        if key.endswith("DATA_WRITER__BUFFER_MAX_ITEMS"):
-            monkeypatch.setenv(key, os.environ[key])  # restored at teardown
-
     pipeline = dlt.pipeline("lines", pipelines_dir=str(tmp_path / "p"))
     source = sql_database(
         credentials=db,
@@ -274,9 +296,13 @@ def test_with_flush_every_chunk_a_file_line_is_a_chunk(
         backend="sqlalchemy",
         table_loader_class=ByteBudgetTableLoader,
     )
-    pipeline.extract(source)
+    with sql_chunks.writer_buffers("lines"):
+        pipeline.extract(source)
+        normalize_buffer = os.environ["LINES__NORMALIZE__DATA_WRITER__BUFFER_MAX_ITEMS"]
 
     files = list((tmp_path / "p").glob("**/t.*.typed-jsonl*"))
     lines = sum(gzip.decompress(f.read_bytes()).count(b"\n") for f in files)
     assert max(chunks) < 5000
     assert lines == len(chunks)
+    assert int(normalize_buffer) == min(chunks[1:-1])  # the last is what was left
+    assert _buffer_env() == {}
