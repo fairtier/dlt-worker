@@ -62,7 +62,7 @@ _CENTRAL_REPORT_RETRY_DELAY = 5
 # central stuck-run sweep cannot see).
 _STALE_SWEEP_INTERVAL = 3600
 
-# Files mode: last-known source credentials per pipeline id, refreshed on
+# Files mode: last-known source credentials per pipeline name, refreshed on
 # every successful poll. In-memory ONLY — credentials must never touch
 # disk unencrypted and must never be logged. A pipeline briefly absent
 # from one poll response keeps its last-known credentials for the next
@@ -72,13 +72,17 @@ _STALE_SWEEP_INTERVAL = 3600
 # only: credentials decrypted from the checkout's .credentials.age files
 # take precedence.
 _creds_cache: dict[str, dict[str, Any]] = {}
-# The poll's credentialDestination per pipeline id, kept and evicted like
+# The poll's credentialDestination per pipeline name, kept and evicted like
 # _creds_cache: a file with no binding of its own is checked against it
 # (credential_binding), and a workspace-api restart must not stop it.
 _dest_cache: dict[str, Any] = {}
+# The server uid per pipeline name, as the last successful poll served it:
+# what a file without ``id:`` runs and reports under while the API is down.
+_uid_cache: dict[str, str] = {}
 
-# Failure-aware backoff: start time of the last *failed* run per config id
-# (pipelines and transformations). last_run_at only advances on success, so
+# Failure-aware backoff: start time of the last *failed* run per config —
+# "pipeline/<name>" for a pipeline, the id for a transformation
+# (_failure_key). last_run_at only advances on success, so
 # a deterministically failing scheduled config would otherwise re-fire
 # every poll tick — thousands of attempts a day hammering the source and
 # delaying every other pipeline. With this, the next attempt waits for the
@@ -86,6 +90,15 @@ _dest_cache: dict[str, Any] = {}
 # Cleared on success. In-memory only: a restart forgets failures, costing
 # at most one immediate re-fire.
 _last_failure_at: dict[str, datetime] = {}
+
+
+def _failure_key(cfg: PipelineConfig | TransformationConfig) -> str:
+    """The backoff key: pipelines by name, transformations by id, in one map
+    that a pipeline name can never collide in."""
+    if isinstance(cfg, PipelineConfig):
+        return "pipeline/" + cfg.name
+    return cfg.id
+
 
 # Workflows: start time of the last run this process began, per workflow id.
 # The server's last_run_at is the real cron baseline (it covers failures and
@@ -130,11 +143,17 @@ class _Tick:
     # The tick's time — the schedule baseline of every pipeline run this tick,
     # standalone or as a workflow step. A lambda so tests can move _utcnow.
     now: datetime = field(default_factory=lambda: _utcnow())
-    # Files mode definitions of this tick, by pipeline id.
+    # Files mode definitions of this tick, by pipeline name.
     pipelines: dict[str, PipelineConfig] = field(default_factory=dict)
+    # Pipeline uid → name, from the files' ``id:`` and the poll: the API
+    # still names chained pipelines and workflow steps by uid when it is
+    # older than names.
+    names_by_id: dict[str, str] = field(default_factory=dict)
     polled: list[PipelineTrigger] | None = None
     state: SchedulerState | None = None
+    # Names of the pipelines that succeeded this tick.
     succeeded: set[str] = field(default_factory=set)
+    # Pipeline runs by name, transformation runs by id.
     pipeline_runs: dict[str, _RunOutcome] = field(default_factory=dict)
     transformation_runs: dict[str, _RunOutcome] = field(default_factory=dict)
 
@@ -212,7 +231,7 @@ def _should_run(cfg: PipelineConfig | TransformationConfig, now: datetime) -> bo
     # that is newer, so a failing config retries at its schedule's cadence
     # instead of every tick (trigger_now above bypasses this).
     baseline = cfg.last_run_at
-    last_failure = _last_failure_at.get(cfg.id)
+    last_failure = _last_failure_at.get(_failure_key(cfg))
     if last_failure is not None and (baseline is None or last_failure > baseline):
         baseline = last_failure
 
@@ -469,6 +488,7 @@ def _execute_pipeline(
                     started_at=run_started_at.isoformat(),
                     completed_at="",
                     run_id=cfg.pending_run_id,
+                    pipeline_name=cfg.name,
                 )
             )
             if not ok:
@@ -482,9 +502,9 @@ def _execute_pipeline(
         report = _run_with_retry(cfg, local_run_id, client, run_started_at)
         if report is not None:
             if report.status == "success":
-                _last_failure_at.pop(cfg.id, None)
+                _last_failure_at.pop(_failure_key(cfg), None)
             else:
-                _last_failure_at[cfg.id] = now
+                _last_failure_at[_failure_key(cfg)] = now
             span.set_attribute(telemetry.ATTR_STATUS, report.status)
             span.set_attribute(telemetry.ATTR_ROWS, report.rows_loaded)
             if report.status != "success":
@@ -498,7 +518,7 @@ def _execute_pipeline(
 
 
 def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]:
-    """Run all due pipelines. Returns the ids of pipelines that succeeded.
+    """Run all due pipelines. Returns the names of pipelines that succeeded.
 
     Definitions and schedules come from the pipelines checkout; the poll is
     consumed only for Run-now triggers, the last-run watermark, and the
@@ -518,14 +538,26 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         tick = _Tick()
 
     files = load_pipeline_configs(config.PIPELINES_DIR, config.AGE_KEY_FILE)
-    file_ids = {c.id for c in files.configs}
-    state = SchedulerState.load(config.DLT_STATE_DIR)
-
+    # From the ``id:`` the files still carry (written until names are the
+    # only identity): enough to re-key old state and to join an API that
+    # serves only ids, without asking the API.
     polled = client.try_get_pipeline_triggers()
-    tick.pipelines = {c.id: c for c in files.configs}
+    configs = _one_file_per_id(
+        files.configs, {p.id: p.name for p in polled or [] if p.name}
+    )
+    file_names = {c.name for c in configs}
+    names_by_id = {c.id: c.name for c in configs if c.id}
+    file_ids = set(names_by_id)
+    state = SchedulerState.load(config.DLT_STATE_DIR)
+    # Before anything prunes: an entry still under its id is not in
+    # file_names, and losing it would fire the pipeline at once.
+    state.sync_ids(names_by_id)
+
+    tick.pipelines = {c.name: c for c in configs}
     tick.polled = polled
     tick.state = state
-    by_id: dict[str, PipelineTrigger] = {}
+    tick.names_by_id = names_by_id
+    by_name: dict[str, PipelineTrigger] = {}
     if polled is None:
         telemetry.add_event("central.unreachable")
         logger.warning(
@@ -534,41 +566,58 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         )
     else:
         for p in polled:
-            by_id[p.id] = p
-            _creds_cache[p.id] = p.source_credentials
-            _dest_cache[p.id] = p.credential_destination
-            if p.pending_run_id and p.id not in file_ids:
+            # The file decides while it carries an id: its stem is where the
+            # worker runs it from, also before the converge has moved a file
+            # whose name the API changed (migration 000015). An API older
+            # than names serves only the id. One with neither has no file
+            # to run from.
+            p.name = names_by_id.get(p.id) or p.name
+            if not p.name:
+                if p.pending_run_id:
+                    logger.warning(
+                        "Pending run for pipeline %s has no definition file yet "
+                        "(mirror lag?) — will fire once the file lands",
+                        p.id,
+                    )
+                continue
+            names_by_id.setdefault(p.id, p.name)
+            by_name[p.name] = p
+            _creds_cache[p.name] = p.source_credentials
+            _dest_cache[p.name] = p.credential_destination
+            _uid_cache[p.name] = p.id
+            if p.pending_run_id and p.name not in file_names:
                 logger.warning(
                     "Pending run for pipeline %s has no definition file yet "
                     "(mirror lag?) — will fire once the file lands",
-                    p.id,
+                    p.name,
                 )
 
     # Drop scheduler entries for deleted pipelines — but never on a
     # partial read: a transiently broken file must not lose its
     # last_run_at and re-fire on repair.
     if not files.had_errors:
-        state.prune(file_ids)
+        state.prune(file_names | file_ids)
         # Same standard of proof for cached credentials: evict only when
         # the pipeline is gone from this error-free file set AND from a
         # successful poll. Absence from just one poll keeps the entry for
         # the next outage.
         if polled is not None:
-            for stale_id in list(_creds_cache):
-                if stale_id not in file_ids and stale_id not in by_id:
-                    del _creds_cache[stale_id]
-            for stale_id in list(_dest_cache):
-                if stale_id not in by_id:
+            for stale in list(_creds_cache):
+                if stale not in file_names and stale not in by_name:
+                    del _creds_cache[stale]
+                    _uid_cache.pop(stale, None)
+            for stale in list(_dest_cache):
+                if stale not in by_name:
                     # Unlike credentials: a pipeline the poll no longer lists
                     # (disabled, deleted) has no saved destination to vouch for.
-                    del _dest_cache[stale_id]
+                    del _dest_cache[stale]
 
-    for cfg in files.configs:
+    for cfg in configs:
         if _shutdown:
             break
         # One broken config must not abandon the rest of the tick.
         try:
-            _process_file_pipeline(cfg, by_id, tick, client)
+            _process_file_pipeline(cfg, by_name, tick, client)
         except Exception as exc:
             _tick_error(cfg.name, exc)
             logger.exception(
@@ -618,18 +667,26 @@ def _resolve_credentials(
     fallback), then the in-memory poll cache, else nothing. Either way the
     poll's destination for them comes along (credential_binding).
     """
+    # The caches are keyed by name; a pipeline re-created under the name
+    # (a new uid) must not be offered the old one's entries.
+    cached = _uid_cache.get(cfg.name, cfg.id) == cfg.id
     if polled is None:
-        cfg.served_destination = _dest_cache.get(cfg.id)
+        cfg.served_destination = _dest_cache.get(cfg.name) if cached else None
     else:
         cfg.served_destination = next(
-            (p.credential_destination for p in polled if p.id == cfg.id), None
+            (p.credential_destination for p in polled if _is_poll_of(p, cfg)), None
         )
+    if not cfg.id:
+        # No uid: neither the file's id: nor a poll has named it, so
+        # workspace-api has not imported the file yet. A run could be
+        # neither recorded nor reported; the import names it within a sweep.
+        return "not_imported_yet"
     if cfg.has_file_credentials:
         # Decrypted from the checkout — git truth wins; no fallback.
         return None
-    if cfg.id in _creds_cache:
+    if cached and cfg.name in _creds_cache:
         # A cached {} is a valid "known credential-less" entry.
-        cfg.source_credentials = _creds_cache[cfg.id]
+        cfg.source_credentials = _creds_cache[cfg.name]
         return None
     if polled is None:
         return "no_credentials_central_unreachable"
@@ -640,9 +697,56 @@ def _resolve_credentials(
     return "not_in_poll_response"
 
 
+def _one_file_per_id(
+    configs: list[PipelineConfig], served: dict[str, str]
+) -> list[PipelineConfig]:
+    """Keep one file per id.
+
+    A copied file (``cp orders.yaml orders-copy.yaml``) is not a second
+    pipeline: workspace-api does not import it and removes it at its next
+    converge. Until then, running both would load twice into one dlt state.
+    The file at the name the API serves for the id is kept; with no served
+    name (an older API, an outage), the shortest stem, which is the original
+    rather than a copy named after it.
+    """
+    winner: dict[str, PipelineConfig] = {}
+    for cfg in configs:
+        if not cfg.id:
+            continue
+        best = winner.get(cfg.id)
+        if best is None or _better_file(cfg, best, served.get(cfg.id, "")):
+            winner[cfg.id] = cfg
+    kept: list[PipelineConfig] = []
+    for cfg in configs:
+        if cfg.id and winner[cfg.id] is not cfg:
+            logger.warning(
+                "Pipeline file %s carries the id of %s — not running it",
+                cfg.name,
+                winner[cfg.id].name,
+            )
+            continue
+        kept.append(cfg)
+    return kept
+
+
+def _better_file(cfg: PipelineConfig, best: PipelineConfig, served: str) -> bool:
+    if (cfg.name == served) != (best.name == served):
+        return cfg.name == served
+    return (len(cfg.name), cfg.name) < (len(best.name), best.name)
+
+
+def _is_poll_of(p: PipelineTrigger, cfg: PipelineConfig) -> bool:
+    """Whether a poll record is this pipeline's: by the id when both have
+    one (the file's stem may not be the name the API serves yet), else by
+    name."""
+    if p.id and cfg.id:
+        return p.id == cfg.id
+    return bool(p.name) and p.name == cfg.name
+
+
 def _process_file_pipeline(
     cfg: PipelineConfig,
-    by_id: dict[str, PipelineTrigger],
+    by_name: dict[str, PipelineTrigger],
     tick: _Tick,
     client: APIClient,
 ) -> None:
@@ -650,13 +754,17 @@ def _process_file_pipeline(
     state = tick.state
     assert state is not None  # set by _run_due_pipelines before this runs
     now = tick.now
-    api_cfg = by_id.get(cfg.id)
+    api_cfg = by_name.get(cfg.name)
+    if not cfg.id:
+        # A file without id: runs under the uid the poll serves for its name
+        # (or served last, while the API is down).
+        cfg.id = api_cfg.id if api_cfg is not None else _uid_cache.get(cfg.name, "")
 
     # One-time migration: adopt central's last_run_at so existing
     # pipelines don't re-fire on the first files-mode tick.
-    if cfg.id not in state and api_cfg is not None and api_cfg.last_run_at:
-        state.seed(cfg.id, api_cfg.last_run_at)
-    cfg.last_run_at = state.get(cfg.id)
+    if cfg.name not in state and api_cfg is not None and api_cfg.last_run_at:
+        state.seed(cfg.name, api_cfg.last_run_at, cfg.id)
+    cfg.last_run_at = state.get(cfg.name)
 
     # Triggers are the only definition-adjacent data taken from the
     # poll; polled schedule/enabled/definitions are ignored.
@@ -688,6 +796,10 @@ _CREDENTIAL_SKIP_REASONS = {
     "not_in_poll_response": (
         "no credential file and the poll response does not include it"
     ),
+    "not_imported_yet": (
+        "workspace-api does not know the pipeline yet (a file without id: that"
+        " no poll has named)"
+    ),
 }
 
 
@@ -706,7 +818,7 @@ def _record_pipeline_outcome(
     time it runs in a workflow.
     """
     status = report.status if report is not None else "failed"
-    tick.pipeline_runs[cfg.id] = _RunOutcome(
+    tick.pipeline_runs[cfg.name] = _RunOutcome(
         run_id=run_id,
         status=status,
         error_message=report.error_message if report is not None else "",
@@ -715,12 +827,12 @@ def _record_pipeline_outcome(
     )
     if status != "success":
         return
-    tick.succeeded.add(cfg.id)
+    tick.succeeded.add(cfg.name)
     # Record the tick that admitted the run (see the docstring), mirroring
     # central semantics (last_run_at = created_at of the last success).
     # Success-only: a failure backs off through _last_failure_at instead.
     if tick.state is not None:
-        tick.state.record(cfg.id, tick.now)
+        tick.state.record(cfg.name, tick.now, cfg.id)
     # Extra best-effort snapshot so scheduler.json lands in the
     # post-run commit instead of waiting for the autosave window
     # (a crash in between would re-fire the run once).
@@ -763,6 +875,7 @@ def _run_due_transformations(
 
     now = _utcnow()
     ran: set[str] = set(tick.transformation_runs) if tick is not None else set()
+    names_by_id = tick.names_by_id if tick is not None else {}
 
     for cfg in configs:
         if _shutdown:
@@ -772,11 +885,12 @@ def _run_due_transformations(
 
         # One broken config must not abandon the rest of the tick.
         try:
-            chained = bool(
-                cfg.enabled
-                and cfg.trigger_after_pipeline_id
-                and cfg.trigger_after_pipeline_id in succeeded_pipelines
+            # succeeded_pipelines holds names. The API names the pipeline
+            # too, or (older) only its uid, mapped through the files.
+            after = names_by_id.get(cfg.trigger_after_pipeline_id) or (
+                cfg.trigger_after_pipeline_name
             )
+            chained = bool(cfg.enabled and after and after in succeeded_pipelines)
             due = _should_run(cfg, now)
             if not (due or chained):
                 continue
@@ -852,9 +966,9 @@ def _execute_transformation(
         report.run_id = local_run_id
         report.started_at = run_started_at.isoformat()
         if report.status == "success":
-            _last_failure_at.pop(cfg.id, None)
+            _last_failure_at.pop(_failure_key(cfg), None)
         else:
-            _last_failure_at[cfg.id] = now
+            _last_failure_at[_failure_key(cfg)] = now
 
         span.set_attribute(telemetry.ATTR_STATUS, report.status)
         span.set_attribute("dlt_worker.dbt.commit_sha", report.commit_sha)
@@ -1321,11 +1435,15 @@ def _run_pipeline_step(
     # database-derived ref_enabled can lag the checkout (worker contract).
     # Checked before reuse, so a disabled pipeline that ran this tick on its
     # own Run-now still fails the step, as a disabled target must.
-    found = tick.pipelines.get(step.ref_id)
+    # By name: the step's own, or (an API older than names) its uid mapped
+    # through the files.
+    # The file's stem for the id first, as in the poll join.
+    name = tick.names_by_id.get(step.ref_id) or step.ref_name
+    found = tick.pipelines.get(name)
     if found is not None and not found.enabled:
         _fail_step(step_run, "pipeline is disabled (in its definition file)")
         return
-    prior = tick.pipeline_runs.get(step.ref_id)
+    prior = tick.pipeline_runs.get(name)
     if prior is not None:
         _reuse_outcome(step, step_run, prior)
         return
@@ -1408,22 +1526,25 @@ def _run_transformation_step(
 
 
 # Fields a retry's config re-read must NOT take from the checkout: the
-# run's identity belongs to the tick that started it. `id` is the key the
-# fresh copy was found by; the trigger fields were consumed when the run
+# run's identity belongs to the tick that started it. `name` is the key the
+# fresh copy was found by, and `id` the uid the run is recorded under (a
+# file without id: got it from the poll); the trigger fields were consumed when the run
 # was admitted (re-reading them could re-arm a Run-now that already
 # fired); `last_run_at` is the scheduler's, not the file's.
-_RUN_IDENTITY_FIELDS = frozenset({"id", "trigger_now", "pending_run_id", "last_run_at"})
+_RUN_IDENTITY_FIELDS = frozenset(
+    {"id", "name", "trigger_now", "pending_run_id", "last_run_at"}
+)
 
 
-def _reload_definition(pipeline_id: str) -> PipelineConfig | None:
+def _reload_definition(name: str) -> PipelineConfig | None:
     """The checkout's *current* definition for one pipeline, or None.
 
-    The filename is cosmetic, so there is no single file to stat — the
-    whole set is reloaded and matched on `id`, exactly as a tick does.
+    The whole set is reloaded and matched on the name, exactly as a tick
+    does, so the re-read applies the same validation.
     """
     files = load_pipeline_configs(config.PIPELINES_DIR, config.AGE_KEY_FILE)
     for cfg in files.configs:
-        if cfg.id == pipeline_id:
+        if cfg.name == name:
             return cfg
     return None
 
@@ -1440,9 +1561,9 @@ def _repoll(cfg: PipelineConfig, client: APIClient) -> PipelineTrigger | None:
     if polled is None:
         return None
     for p in polled:
-        if p.id == cfg.id:
-            _creds_cache[p.id] = p.source_credentials
-            _dest_cache[p.id] = p.credential_destination
+        if _is_poll_of(p, cfg):
+            _creds_cache[cfg.name] = p.source_credentials
+            _dest_cache[cfg.name] = p.credential_destination
             return p
     return None
 
@@ -1470,7 +1591,7 @@ def _refresh_config(cfg: PipelineConfig, client: APIClient) -> bool:
     unreported.
     """
     try:
-        fresh = _reload_definition(cfg.id)
+        fresh = _reload_definition(cfg.name)
         if fresh is None:
             return False
         polled = _repoll(cfg, client)
@@ -1575,6 +1696,7 @@ def _run_with_retry(
         # rows for one run wherever the two stores are the same database
         # (a box serving its own workspace plane).
         report.run_id = local_run_id
+        report.pipeline_name = cfg.name
         if run_started_at is not None:
             report.started_at = run_started_at.isoformat()
 

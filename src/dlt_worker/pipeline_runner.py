@@ -219,11 +219,12 @@ def dlt_pipeline_name(cfg: PipelineConfig) -> str:
                 " state: put back the dlt_name the file had."
             ) from None
         return cfg.dlt_name
+    legacy = cfg.display_name or cfg.name
     try:
-        FileStorage.validate_file_name_component(cfg.name)
+        FileStorage.validate_file_name_component(legacy)
     except ValueError:
         return id_dlt_name(cfg.id)
-    return cfg.name
+    return legacy
 
 
 def id_dlt_name(pipeline_id: str) -> str:

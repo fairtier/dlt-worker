@@ -52,6 +52,38 @@ def _api_response(payload: dict | None = None, status_code: int = 200) -> MagicM
     return resp
 
 
+class TestNamesOnTheWire:
+    """The names a workspace-api serves beside the uids, and their absence
+    from one older than names."""
+
+    def test_trigger_name(self) -> None:
+        assert _parse_trigger_record({"id": "p1"}).name == ""
+        assert _parse_trigger_record({"id": "p1", "pipelineSlug": "orders"}).name == (
+            "orders"
+        )
+
+    def test_step_and_chain_names(self) -> None:
+        from dlt_worker.api_client import (
+            _parse_transformation_record,
+            _parse_workflow_record,
+        )
+
+        wf = _parse_workflow_record(
+            {
+                "id": "w1",
+                "steps": [
+                    {"kind": "pipeline", "refId": "p1", "refSlug": "orders"},
+                    {"position": 1, "kind": "pipeline", "refId": "p2"},
+                ],
+            }
+        )
+        assert [s.ref_name for s in wf.steps] == ["orders", ""]
+        t = _parse_transformation_record(
+            {"id": "t1", "name": "marts", "triggerAfterPipelineSlug": "orders"}
+        )
+        assert t.trigger_after_pipeline_name == "orders"
+
+
 class TestCredentialDestinationParsing:
     """The poll's credentialDestination: a dict, absent, or kept raw when it
     does not parse, so credential_binding refuses it rather than the record
@@ -195,6 +227,12 @@ class TestReportPipelineRun:
         assert payload["pipelineId"] == "p1"
         assert payload["status"] == "success"
         assert payload["rowsLoaded"] == 42
+        # No name, no field: an API older than names sees what it always did.
+        assert "pipelineSlug" not in payload
+
+        report.pipeline_name = "orders"
+        client.report_pipeline_run(report)
+        assert client._session.post.call_args.kwargs["json"]["pipelineSlug"] == "orders"
 
     @staticmethod
     def _warned_report() -> PipelineRunReport:

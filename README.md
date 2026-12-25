@@ -8,7 +8,7 @@ Worker that runs declarative data pipelines via [dlt](https://dlthub.com/), writ
 
 ## How it works
 
-1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); a file whose `id` is not a UUID (the only kind workspace-api writes) is skipped as broken
+1. Reads pipeline definitions from `$PIPELINES_DIR/pipelines/*.yaml` (a checkout kept in sync by a git sidecar); the file stem is the pipeline's name and the key of everything the worker keeps per pipeline (see [Pipeline names](#pipeline-names)); an `id:` that is there but not a UUID (the only kind workspace-api writes) makes the file broken
 2. Evaluates cron schedules (or manual triggers) to decide which pipelines to run; the worker owns `last_run_at` locally (`scheduler.json` in the state dir), so scheduling keeps working when the control plane is unreachable
 3. Runs each due pipeline using [dlt](https://dlthub.com/) with Iceberg table format
 4. Runs due workflows — linear sequences of pipelines and transformations (see [Workflows](#workflows))
@@ -443,10 +443,44 @@ renaming a pipeline keeps its state. A pipeline that existed before keeps the
 display name it ran under as its `dlt_name`.
 
 A file without `dlt_name` (written by hand, or by an older workspace-api) runs
-under its display name, as before, when dlt accepts that as a name, and otherwise
-under `pipeline_<id hex>`. Never change the line of a pipeline that has run: under
+under its display name (`display_name:`, or the older `name:`), as before, when
+dlt accepts that as a name, and otherwise under `pipeline_<id hex>`. Never change the line of a pipeline that has run: under
 another name dlt finds no state, and an incremental pipeline loads everything
 again. A `dlt_name` dlt refuses fails the run and says so.
+
+**The name is the path.** A pipeline's name, the stem of
+`pipelines/<name>.yaml`, is how everything else finds it: `scheduler.json`, the
+failure backoff and the credential cache are keyed by it, the poll and
+`ReportPipelineRun` carry it beside the uid, and a transformation's
+`trigger_after_pipeline` and a workflow's pipeline steps are matched to it.
+`id:` (workspace-api's uid) is optional. When a file has one, it is used to:
+
+- keep `scheduler.json` under the uid as well as the name. A worker before
+  names keyed it by uid; on every load, before anything is pruned, the name's
+  entry is made the uid's (the later stamp when both are there). This needs no
+  API, so a worker started during an outage reads every pipeline's last run
+  and fires nothing early. The same entry follows a file that moved (a rename
+  on a workspace-api before names, or the one-off move after its migration),
+  and a worker image rolled back finds it under the uid;
+- join the API: the poll record, a transformation's `trigger_after_pipeline`
+  and a workflow's pipeline steps are matched through the `id:` first, so a
+  file runs from where it is also while the name workspace-api serves for it
+  differs from its stem (until the converge moves the file). An older API
+  serves only uids; without `id:` the match is by name;
+- run one file per uid: a copied file (two files, one `id:`) is not a second
+  pipeline. The file at the name the poll serves runs, else the first by path;
+- record the run in the workspace database, whose rows keep a uid.
+
+A file without `id:` runs under the uid the poll serves for its name (and,
+during an outage, the uid the last poll served). Until a poll has named it,
+workspace-api has not imported the file, so it is not run: the run could be
+neither recorded nor reported. A pipeline deleted and created again under the
+same name is a new pipeline: its file has a new `id:`, which has no
+`scheduler.json` entry, so it reads as never run, and it runs under its own
+`dlt_name`, so no load state of the old one is restored into it. The credential
+cache is keyed by name and checked against the uid it was served for, so a
+re-created pipeline is never offered the old one's credentials. The failure
+backoff is in memory and keyed by name: a moved file loses its backoff once.
 
 ## Switching a pipeline with nested data to merge
 

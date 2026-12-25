@@ -4,8 +4,12 @@ The FairTier Console renders every pipeline save to
 ``pipelines/<name>.yaml`` in a per-customer git repo; a sidecar keeps a
 pull-only checkout of that repo mounted at ``PIPELINES_DIR``. In files
 mode those files — not the API poll — are the source of truth for
-definitions and schedules. ``id`` is the stable key; the filename is
-cosmetic.
+definitions and schedules. The file stem is the pipeline's name and the
+stable key (scheduler state, backoff, credentials, the joins with the API
+poll), fixed when the pipeline is created. ``id:``
+(the server's UUID) is optional and, when present, only read to re-key state
+a worker wrote before names were the key; a file's ``name:`` is a legacy
+display name, and ``display_name:`` the current one.
 
 Source credentials live beside each definition as
 ``pipelines/<name>.credentials.age`` — armored age ciphertext of the
@@ -61,7 +65,7 @@ class PipelineFilesResult:
 
 # The Console guarantees these; a file missing any of them cannot be run
 # and is treated as broken rather than defaulted.
-_REQUIRED_FIELDS = ("id", "source_type", "dataset_name")
+_REQUIRED_FIELDS = ("source_type", "dataset_name")
 
 
 def checkout_present(pipelines_dir: str) -> bool:
@@ -195,16 +199,22 @@ def _load_one(path: str) -> PipelineConfig | None:
         logger.warning("Skipping pipeline file %s: not a mapping", path)
         return None
 
+    # The name is the stem, as it is: workspace-api's names are DNS labels,
+    # but a file from before that (an underscore, a long stem) still runs
+    # until workspace-api renames it. It is only ever a key, never a path.
+    name = _file_stem(path)
+
     for required in _REQUIRED_FIELDS:
         if not data.get(required):
             logger.warning("Skipping pipeline file %s: missing %s", path, required)
             return None
 
-    # The id names the pipeline's run history, its scheduler state and its
-    # trigger: an id that is not a UUID (the only kind workspace-api writes)
-    # is a hand-edited file, and one carrying "/" or ".." must not reach
-    # anything keyed by it.
-    if not _is_uuid(data["id"]):
+    # The id is optional (a file names its pipeline by its path). When it is
+    # there it must be a UUID, the only kind workspace-api writes: it is
+    # matched against run history and old scheduler state, and one carrying
+    # "/" or ".." is a hand-edited file that must not reach either.
+    raw_id = data.get("id")
+    if raw_id is not None and raw_id != "" and not _is_uuid(raw_id):
         logger.warning("Skipping pipeline file %s: id is not a UUID", path)
         return None
 
@@ -228,10 +238,13 @@ def _load_one(path: str) -> PipelineConfig | None:
     # Credentials arrive separately (the sibling .credentials.age file,
     # attached by the caller, or the API poll); triggers and last_run_at
     # are joined in by the caller.
-    name = str(data.get("name") or _file_stem(path))
+    # display_name: is the current shape; name: is what files written before
+    # names were the key carry, and means the same.
+    display_name = str(data.get("display_name") or data.get("name") or "")
     return PipelineConfig(
-        id=str(data["id"]),
+        id=str(raw_id or ""),
         name=name,
+        display_name=display_name,
         source_type=str(data["source_type"]),
         source_config=source_config,
         source_credentials={},
