@@ -514,6 +514,7 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
         ) from None
 
     src_cfg = cfg.source_config
+    backend = _sql_database_backend(cfg)
 
     # Detailed per-table config with optional incremental loading
     tables_config = src_cfg.get("tables_config")
@@ -549,7 +550,9 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
                 cfg.name,
             )
 
-        source = sql_database(credentials=connection_string, table_names=table_names)
+        source = sql_database(
+            credentials=connection_string, table_names=table_names, backend=backend
+        )
 
         for tc in tables_config:
             if "incremental" in tc:
@@ -565,7 +568,29 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
 
     # Simple table list (full load)
     table_names = src_cfg.get("tables")
-    return sql_database(credentials=connection_string, table_names=table_names)
+    return sql_database(
+        credentials=connection_string, table_names=table_names, backend=backend
+    )
+
+
+# How sql_database reads rows. Absent means sqlalchemy, permanently: a table one
+# backend loaded keeps the column types it gave (pyarrow keeps Postgres numeric
+# precision and adds no _dlt_load_id/_dlt_id), so the default can never move
+# under an existing pipeline. New definitions are created with pyarrow, ~9.5x
+# faster to extract (platform docs/dlt-architecture.md, Postgres at 10M rows).
+SQL_DATABASE_BACKENDS = ("sqlalchemy", "pyarrow")
+
+
+def _sql_database_backend(cfg: PipelineConfig) -> Any:
+    backend = cfg.source_config.get("backend")
+    if backend is None:
+        return "sqlalchemy"
+    if backend not in SQL_DATABASE_BACKENDS:
+        raise ValueError(
+            f"Pipeline {cfg.name!r}: source_config.backend must be one of"
+            f" {', '.join(SQL_DATABASE_BACKENDS)}, not {backend!r}"
+        )
+    return backend
 
 
 _SPREADSHEET_URL_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]+)")

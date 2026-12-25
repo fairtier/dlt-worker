@@ -33,22 +33,14 @@ from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
 from pyiceberg.typedef import Record
 
-from dlt_worker import iceberg_merge_guard, iceberg_stream
+from dlt_worker import iceberg_merge, iceberg_merge_guard
 from dlt_worker.pipeline_runner import _error_text
+from tests._patching import patched_dlt
 
 
 @pytest.fixture(autouse=True)
 def _patched_dlt() -> Iterator[None]:
-    """What the worker does to dlt at startup, undone afterwards."""
-    from dlt.common.libs import pyiceberg as dlt_pyiceberg
-    from dlt.destinations.impl.filesystem.filesystem import IcebergLoadFilesystemJob
-
-    run, merge = IcebergLoadFilesystemJob.run, dlt_pyiceberg.merge_iceberg_table
-    iceberg_stream.apply()
-    yield
-    IcebergLoadFilesystemJob.run = run
-    dlt_pyiceberg.merge_iceberg_table = merge
-    iceberg_stream._original_run = None
+    yield from patched_dlt()
 
 
 class Pipeline:
@@ -288,26 +280,27 @@ def test_the_refused_rows_are_loaded_once_the_table_is_repaired(
     }
 
 
-def test_a_delete_between_two_batches_of_one_merge_is_caught(
+def test_a_delete_between_the_plan_and_the_commit_is_caught(
     pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """dlt commits every 1,000 rows, so a merge can meet a delete halfway."""
+    """The delete moves the table, so the commit is refused as a conflict; dlt
+    retries the merge, and that is when the delete is checked."""
     _repartition(pipeline.table)
-    original = Table.upsert
-    upserts = 0
+    original = iceberg_merge.commit
+    commits = 0
 
-    def upsert(self: Table, *args: Any, **kwargs: Any) -> Any:
-        nonlocal upserts
-        upserts += 1
-        result = original(self, *args, **kwargs)
-        _delete(self, {1, 3})
-        return result
+    def commit(open_table: Callable[[], Table], *args: Any, **kwargs: Any) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
+            _delete(open_table(), {1, 3})
+        original(open_table, *args, **kwargs)
 
-    monkeypatch.setattr(Table, "upsert", upsert)
+    monkeypatch.setattr(iceberg_merge, "commit", commit)
     with pytest.raises(PipelineStepFailed, match="UnsafeMergeError"):
         pipeline.load([*range(100, 1150), 5], "new")
 
-    assert upserts == 1
+    assert commits == 1
     assert not {1, 3} & set(pipeline.rows())
 
 
@@ -418,7 +411,7 @@ def test_a_storage_error_is_not_mistaken_for_a_bad_table(
 
     monkeypatch.setattr(pq, "ParquetFile", unreachable)
     with pytest.raises(OSError, match="unreachable"):
-        iceberg_merge_guard._checker(table)()
+        iceberg_merge.gates(table)
 
 
 def test_delete_files_are_read_once_per_merge(

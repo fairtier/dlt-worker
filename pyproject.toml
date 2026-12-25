@@ -12,7 +12,10 @@ dependencies = [
     # runtime with ModuleNotFoundError without this explicit dep.
     "pandas>=2",
     "google-auth>=2.35",
-    "pyiceberg[pyarrow]>=0.10",
+    # Exactly: the merge (iceberg_merge.py) is built on PyIceberg's private
+    # reader, writer and projection helpers. A bump re-runs the merge tests and
+    # scripts/pg-merge-bench before it ships.
+    "pyiceberg[pyarrow]==0.12.0",
     "requests>=2.32",
     "croniter>=6.0",
     # 2.x only: _stream_batches streams through a relation (con.sql()), which

@@ -21,17 +21,14 @@ its rewrite applies none. This one is narrower because PyIceberg's merge applies
 all those it finds.
 
 Only merges need it. An append rewrites nothing and ``replace`` drops whole
-files.
-
-It also works around a PyIceberg bug that failed every merge after the source
-gained a column (``_read_with_current_schema``).
+files. The merge (``iceberg_merge.gates``) asks once per table, before it reads
+anything; a delete that lands later moves the table, which fails the merge's
+commit, and dlt's retry asks again.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 from dlt.common.destination.exceptions import DestinationTerminalException
@@ -44,88 +41,6 @@ logger = logging.getLogger(__name__)
 
 class UnsafeMergeError(DestinationTerminalException):
     """The merge was not started, because it could bring deleted rows back."""
-
-
-def install() -> None:
-    """Put the check in front of every Iceberg merge dlt makes. Idempotent."""
-    from dlt.common.libs import pyiceberg as dlt_pyiceberg
-
-    original = dlt_pyiceberg.merge_iceberg_table
-    if hasattr(original, "__wrapped__"):
-        return
-
-    @wraps(original)
-    def merge_iceberg_table(table: Table, *args: Any, **kwargs: Any) -> None:
-        # dlt evolves the schema before its first upsert, so ask before that.
-        check = _checker(table)
-        check()
-        _prepare_each_upsert(table, check)
-        original(table, *args, **kwargs)
-
-    dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table  # ty: ignore[invalid-assignment]
-
-
-def _prepare_each_upsert(table: Table, check: Callable[[], None]) -> None:
-    """dlt commits one upsert per 1,000 rows, and somebody can delete between
-    two of them. Each is checked against the metadata it will be built on. A delete
-    that lands later still fails PyIceberg's commit, and dlt starts over."""
-    upsert = table.upsert
-
-    def checked_upsert(*args: Any, **kwargs: Any) -> Any:
-        check()
-        _read_with_current_schema(table)
-        return upsert(*args, **kwargs)
-
-    setattr(table, "upsert", checked_upsert)  # noqa: B010
-
-
-def _read_with_current_schema(table: Table) -> None:
-    """Let a merge work after the source gained a column.
-
-    PyIceberg looks up the matching rows with the schema the last snapshot was
-    written with, not the one dlt just added the column to, and then fails because
-    the two differ (apache/iceberg-python#2467). Every later run fails as well,
-    because nothing is ever written with the new schema. This relabels the
-    snapshot in memory only; a commit sends its own updates and nothing else. The
-    rows already there read as NULL in the new column, as they should.
-    """
-    metadata = table.metadata
-    current = table.current_snapshot()
-    if current is None or current.schema_id == metadata.current_schema_id:
-        return
-    snapshots = [
-        snapshot.model_copy(update={"schema_id": metadata.current_schema_id})
-        if snapshot.snapshot_id == current.snapshot_id
-        else snapshot
-        for snapshot in metadata.snapshots
-    ]
-    table.metadata = metadata.model_copy(update={"snapshots": snapshots})
-
-
-def _checker(table: Table) -> Callable[[], None]:
-    """A check that reads the delete files again only when there are new ones."""
-    from pyiceberg.manifest import ManifestContent
-
-    passed: set[str] = set()
-
-    def check() -> None:
-        snapshot = table.current_snapshot()
-        if snapshot is None:
-            return
-        manifests = [
-            manifest
-            for manifest in snapshot.manifests(table.io)
-            if manifest.content != ManifestContent.DATA
-        ]
-        paths = {manifest.manifest_path for manifest in manifests}
-        if paths <= passed:
-            return
-        reason = unapplied_delete(table, manifests)
-        if reason:
-            raise UnsafeMergeError(_message(table, reason))
-        passed.update(paths)
-
-    return check
 
 
 def unapplied_delete(table: Table, delete_manifests: list[Any]) -> str | None:

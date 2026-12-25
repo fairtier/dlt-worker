@@ -20,10 +20,10 @@ file metadata, regardless of dataset size.
 streams the new rows as plain appends. Truncating *inside* the append
 transaction is what makes PyIceberg take its copy-on-write delete path,
 loading the existing table into RAM to filter it — the OOM that a whole-table
-metadata drop plus streamed appends avoids entirely. Table creation and the
-merge/upsert path (which needs the full table for its join) are delegated
-to the original implementation, the merge behind a check that it won't bring
-deleted rows back (see ``iceberg_merge_guard``).
+metadata drop plus streamed appends avoids entirely. Table creation is
+delegated to the original implementation. A merge takes the worker's own
+two-phase merge (``iceberg_merge``), one job per table chain: dlt's would read
+the package into memory and commit a copy-on-write upsert per 1,000 rows.
 
 The table is evolved with a nullable copy of the data's schema. dlt's
 ``load_open_table`` evolves the table with PyIceberg's ``union_by_name``,
@@ -127,7 +127,7 @@ def apply(
     from dlt.destinations.impl.filesystem.filesystem import IcebergLoadFilesystemJob
 
     # Here because it imports dlt, which the poll loop's process must not.
-    from dlt_worker import iceberg_merge_guard
+    from dlt_worker import iceberg_merge
 
     original_run = IcebergLoadFilesystemJob.run
     _original_run = original_run
@@ -152,7 +152,7 @@ def apply(
                 raise
 
     IcebergLoadFilesystemJob.run = run  # type: ignore[method-assign]
-    iceberg_merge_guard.install()
+    iceberg_merge.install_followup_patch()
     logger.info(
         "Iceberg loads patched to streamed appends (chunk of %d rows, commit every"
         " %d, credential refresh every %ds)",
@@ -317,19 +317,12 @@ def _streamed_run(
 
     disposition = job._load_table["write_disposition"]
     if disposition == "merge":
-        telemetry.add_event(
-            "iceberg.merge_fallback", {telemetry.ATTR_TABLE: job.load_table_name}
-        )
-        # Upsert joins against the incoming data as a whole; keep upstream
-        # behavior rather than pretend chunked upserts are equivalent. This
-        # path materializes the load package — loud so an OOM here is not a
-        # mystery.
-        logger.warning(
-            "Iceberg streamed load: merge disposition for %s falls back to dlt's"
-            " materializing load path (not memory-bounded)",
-            job.load_table_name,
-        )
-        return original_run(job)
+        # One job for the whole table chain (iceberg_merge's follow-up patch):
+        # the root and every nested table under it, in one package.
+        from dlt_worker import iceberg_merge
+
+        iceberg_merge.run(job, credential_refresh=credential_refresh)
+        return None
 
     ds = job.arrow_dataset
     schema = ds.schema
