@@ -399,6 +399,54 @@ class TestRefreshBetweenRetries:
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.run_pipeline_isolated")
+    @pytest.mark.parametrize(
+        ("new_id", "file_id"),
+        [(P2, P2), (P2, None)],
+        ids=["new-id-in-file", "file-without-id"],
+    )
+    def test_a_pipeline_created_again_under_its_name_is_not_taken_up(
+        self,
+        mock_run: MagicMock,
+        mock_sleep: MagicMock,
+        new_id: str,
+        file_id: str | None,
+    ) -> None:
+        """Deleted and created again under its name while the run waited for
+        its retry: the file under the name is the new pipeline's (a new uid,
+        or no id: at all, and a new dlt_name). The retry keeps the run-start
+        snapshot, and the report still names the pipeline that ran."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", P1, dataset_name="raw", dlt_name="pipeline_1"
+        )
+        cfg = _make_config(
+            id=P1, name="orders", dataset_name="raw", dlt_name="pipeline_1"
+        )
+        seen: list[tuple[str, str]] = []
+
+        def attempt(c: PipelineConfig) -> PipelineRunReport:
+            seen.append((c.dataset_name, c.dlt_name))
+            if len(seen) == 1:
+                _write_pipeline_yaml(
+                    self.checkout,
+                    "orders.yaml",
+                    file_id,
+                    dataset_name="other",
+                    dlt_name="pipeline_2",
+                )
+                return _failure_report(c)
+            return _success_report(c)
+
+        mock_run.side_effect = attempt
+        client = self._client([_make_trigger(id=new_id, name="orders")])
+
+        main._run_with_retry(cfg, "local-1", client)
+
+        assert seen == [("raw", "pipeline_1"), ("raw", "pipeline_1")]
+        final = client.report_pipeline_run.call_args[0][0]
+        assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
+
+    @patch("dlt_worker.main.time.sleep")
+    @patch("dlt_worker.main.run_pipeline_isolated")
     def test_credentials_are_repolled(
         self, mock_run: MagicMock, mock_sleep: MagicMock
     ) -> None:
@@ -676,7 +724,7 @@ class TestRunDuePipelinesFiles:
         api_cfg = _make_trigger(id=P1, source_credentials={"key": "s3cr3t"})
         client = self._client([api_cfg])
         succeeded = main._run_due_pipelines(client)
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
 
         # Second tick: central down, schedule due again after 6 minutes.
         state = SchedulerState.load(str(self.state_dir))
@@ -684,7 +732,7 @@ class TestRunDuePipelinesFiles:
         down = self._client(None)
         succeeded = main._run_due_pipelines(down)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"key": "s3cr3t"}
 
@@ -726,8 +774,10 @@ class TestRunDuePipelinesFiles:
         self, mock_run: MagicMock, mock_snapshot: MagicMock
     ) -> None:
         """No id: in the file: the poll's record for its name gives the uid,
-        and the report carries both."""
-        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
+        and the report carries it with the file's dlt_name, never the slug."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_1"
+        )
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client(
             [_make_trigger(id=P1, name="orders", trigger_now=True, pending_run_id="r1")]
@@ -735,10 +785,12 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         assert mock_run.call_args[0][0].id == P1
         final = client.report_pipeline_run.call_args[0][0]
-        assert (final.pipeline_id, final.pipeline_name) == (P1, "orders")
+        assert (final.pipeline_id, final.dlt_name) == (P1, "pipeline_1")
+        running = client.report_pipeline_run.call_args_list[0][0][0]
+        assert (running.status, running.dlt_name) == ("running", "pipeline_1")
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -776,7 +828,8 @@ class TestRunDuePipelinesFiles:
             ]
         )
 
-        assert main._run_due_pipelines(client) == {"Orders_EU"}
+        assert main._run_due_pipelines(client) == {P1}
+        assert mock_run.call_args[0][0].name == "Orders_EU"
         assert mock_run.call_args[0][0].source_credentials == {"key": "k"}
 
     @patch("dlt_worker.main.trigger_snapshot")
@@ -811,8 +864,9 @@ class TestRunDuePipelinesFiles:
             [_make_trigger(id=P1, name="orders", trigger_now=True, pending_run_id="r1")]
         )
 
-        assert main._run_due_pipelines(client) == {"orders"}
+        assert main._run_due_pipelines(client) == {P1}
         assert mock_run.call_count == 1
+        assert mock_run.call_args[0][0].name == "orders"
 
         # No served name (an older API): the original, not the copy that
         # sorts before it.
@@ -821,8 +875,9 @@ class TestRunDuePipelinesFiles:
         old_api = self._client(
             [_make_trigger(id=P1, trigger_now=True, pending_run_id="r2")]
         )
-        assert main._run_due_pipelines(old_api) == {"orders"}
+        assert main._run_due_pipelines(old_api) == {P1}
         assert mock_run.call_count == 1
+        assert mock_run.call_args[0][0].name == "orders"
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -856,7 +911,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dlt_name="pipeline_old")
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client([_make_trigger(id=P1)])
-        assert main._run_due_pipelines(client) == {"orders"}
+        assert main._run_due_pipelines(client) == {P1}
         assert SchedulerState.load(str(self.state_dir)).get("orders") is not None
 
         (self.checkout / "pipelines" / "orders.yaml").unlink()
@@ -865,7 +920,7 @@ class TestRunDuePipelinesFiles:
 
         _write_pipeline_yaml(self.checkout, "orders.yaml", P2, dlt_name="pipeline_new")
         client = self._client([_make_trigger(id=P2, name="orders")])
-        assert main._run_due_pipelines(client) == {"orders"}
+        assert main._run_due_pipelines(client) == {P2}
         ran = mock_run.call_args[0][0]
         assert ran.id == P2
         assert dlt_pipeline_name(ran) == "pipeline_new"
@@ -898,7 +953,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         # The pending run id flows into the "running" report.
         running = client.report_pipeline_run.call_args_list[0][0][0]
         assert running.status == "running"
@@ -941,7 +996,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         mock_run.assert_called_once()
 
     @patch("dlt_worker.main.trigger_snapshot")
@@ -1014,7 +1069,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         state = SchedulerState.load(str(self.state_dir))
         assert state.get("orders") is not None
         assert state.get("sales") is None  # failure re-fires, like legacy mode
@@ -1057,7 +1112,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"password": "fr0m-f1le"}
 
@@ -1079,7 +1134,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
         ran_cfg = mock_run.call_args[0][0]
         assert ran_cfg.source_credentials == {"password": "fr0m-f1le"}
 
@@ -1102,7 +1157,7 @@ class TestRunDuePipelinesFiles:
         succeeded = main._run_due_pipelines(client)
 
         # p1 runs from its file; p2 has no file, no cache → skipped.
-        assert succeeded == {"orders"}
+        assert succeeded == {P1}
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -1158,7 +1213,7 @@ class TestRunDuePipelinesFiles:
 
         succeeded = main._run_due_pipelines(client)
 
-        assert succeeded == {"b"}
+        assert succeeded == {P2}
 
     @patch("dlt_worker.main.time.sleep")
     @patch("dlt_worker.main.trigger_snapshot")
@@ -1272,41 +1327,35 @@ class TestRunDueTransformations:
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_chained_after_pipeline_success(self, mock_run: MagicMock) -> None:
-        cfg = _make_tconfig(
-            trigger_after_pipeline_id=P1, trigger_after_pipeline_name="test-pipeline"
-        )
-        client = MagicMock()
-        client.get_transformation_configs.return_value = [cfg]
-        client.report_transformation_run.return_value = True
-        mock_run.return_value = _transformation_report()
-
-        main._run_due_transformations(client, succeeded_pipelines={"test-pipeline"})
-
-        mock_run.assert_called_once_with(cfg)
-        client.report_transformation_run.assert_called_once()
-
-    @patch("dlt_worker.main.run_transformation_isolated")
-    def test_chained_by_uid_from_an_api_without_names(
-        self, mock_run: MagicMock
-    ) -> None:
-        """An API older than names serves only the pipeline's uid: the tick
-        maps it to the name through the files' id:."""
         cfg = _make_tconfig(trigger_after_pipeline_id=P1)
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
         client.report_transformation_run.return_value = True
         mock_run.return_value = _transformation_report()
-        tick = main._Tick(names_by_id={P1: "orders"})
 
-        main._run_due_transformations(client, {"orders"}, tick=tick)
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_called_once_with(cfg)
+        client.report_transformation_run.assert_called_once()
+
+    @patch("dlt_worker.main.run_transformation_isolated")
+    def test_not_chained_after_a_run_of_another_pipeline_under_its_name(
+        self, mock_run: MagicMock
+    ) -> None:
+        """Only the uid counts: a success of the pipeline that had the name
+        before (P1) does not chain a transformation that runs after the one
+        created under it since (P2)."""
+        cfg = _make_tconfig(trigger_after_pipeline_id=P2)
+        client = MagicMock()
+        client.get_transformation_configs.return_value = [cfg]
+
+        main._run_due_transformations(client, succeeded_pipelines={P1, "orders"})
+
+        mock_run.assert_not_called()
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_not_chained_without_pipeline_success(self, mock_run: MagicMock) -> None:
-        cfg = _make_tconfig(
-            trigger_after_pipeline_id=P1, trigger_after_pipeline_name="test-pipeline"
-        )
+        cfg = _make_tconfig(trigger_after_pipeline_id=P1)
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
 
@@ -1318,7 +1367,6 @@ class TestRunDueTransformations:
     def test_trigger_now_and_chained_runs_once(self, mock_run: MagicMock) -> None:
         cfg = _make_tconfig(
             trigger_after_pipeline_id=P1,
-            trigger_after_pipeline_name="test-pipeline",
             trigger_now=True,
         )
         client = MagicMock()
@@ -1326,7 +1374,7 @@ class TestRunDueTransformations:
         client.report_transformation_run.return_value = True
         mock_run.return_value = _transformation_report()
 
-        main._run_due_transformations(client, succeeded_pipelines={"test-pipeline"})
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_called_once()
 
@@ -1335,13 +1383,12 @@ class TestRunDueTransformations:
         cfg = _make_tconfig(
             enabled=False,
             trigger_after_pipeline_id=P1,
-            trigger_after_pipeline_name="test-pipeline",
             trigger_now=True,
         )
         client = MagicMock()
         client.get_transformation_configs.return_value = [cfg]
 
-        main._run_due_transformations(client, succeeded_pipelines={"test-pipeline"})
+        main._run_due_transformations(client, succeeded_pipelines={P1})
 
         mock_run.assert_not_called()
 
@@ -1674,7 +1721,7 @@ class TestRunStartedAt:
         mock_run.assert_not_called()
 
         self.clock.at = datetime(2026, 1, 1, 11, 0, 10, tzinfo=UTC)
-        assert main._run_due_pipelines(client) == {"a_long", "b_hourly"}
+        assert main._run_due_pipelines(client) == {P1, P2}
 
     @patch("dlt_worker.main.run_transformation_isolated")
     def test_transformation_stamps_its_own_start(self, mock_run: MagicMock) -> None:

@@ -143,17 +143,18 @@ class _Tick:
     # The tick's time — the schedule baseline of every pipeline run this tick,
     # standalone or as a workflow step. A lambda so tests can move _utcnow.
     now: datetime = field(default_factory=lambda: _utcnow())
-    # Files mode definitions of this tick, by pipeline name.
+    # Files mode definitions of this tick, by pipeline name. Each carries the
+    # uid it runs under (its ``id:``, else the one the poll serves for its
+    # name) before anything after the pipelines phase looks at it.
     pipelines: dict[str, PipelineConfig] = field(default_factory=dict)
-    # Pipeline uid → name, from the files' ``id:`` and the poll: the API
-    # still names chained pipelines and workflow steps by uid when it is
-    # older than names.
-    names_by_id: dict[str, str] = field(default_factory=dict)
     polled: list[PipelineTrigger] | None = None
     state: SchedulerState | None = None
-    # Names of the pipelines that succeeded this tick.
+    # Uids of the pipelines that succeeded this tick, and pipeline runs by
+    # uid: the uid a run ran under, never its name. A name passes to a new
+    # pipeline when the old one is deleted and one is created under it, also
+    # while the old one's run is still going, and the transformations and
+    # workflows fetched after it already name the new one.
     succeeded: set[str] = field(default_factory=set)
-    # Pipeline runs by name, transformation runs by id.
     pipeline_runs: dict[str, _RunOutcome] = field(default_factory=dict)
     transformation_runs: dict[str, _RunOutcome] = field(default_factory=dict)
 
@@ -488,7 +489,7 @@ def _execute_pipeline(
                     started_at=run_started_at.isoformat(),
                     completed_at="",
                     run_id=cfg.pending_run_id,
-                    pipeline_name=cfg.name,
+                    dlt_name=cfg.dlt_name,
                 )
             )
             if not ok:
@@ -518,7 +519,7 @@ def _execute_pipeline(
 
 
 def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]:
-    """Run all due pipelines. Returns the names of pipelines that succeeded.
+    """Run all due pipelines. Returns the uids of pipelines that succeeded.
 
     Definitions and schedules come from the pipelines checkout; the poll is
     consumed only for Run-now triggers, the last-run watermark, and the
@@ -556,7 +557,6 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     tick.pipelines = {c.name: c for c in configs}
     tick.polled = polled
     tick.state = state
-    tick.names_by_id = names_by_id
     by_name: dict[str, PipelineTrigger] = {}
     if polled is None:
         telemetry.add_event("central.unreachable")
@@ -611,6 +611,14 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                     # Unlike credentials: a pipeline the poll no longer lists
                     # (disabled, deleted) has no saved destination to vouch for.
                     del _dest_cache[stale]
+
+    for cfg in configs:
+        if not cfg.id:
+            # A file without id: runs under the uid the poll serves for its
+            # name (or served last, while the API is down). Set for every
+            # file before any runs: workflow steps find their pipeline by it.
+            served = by_name.get(cfg.name)
+            cfg.id = served.id if served is not None else _uid_cache.get(cfg.name, "")
 
     for cfg in configs:
         if _shutdown:
@@ -755,10 +763,6 @@ def _process_file_pipeline(
     assert state is not None  # set by _run_due_pipelines before this runs
     now = tick.now
     api_cfg = by_name.get(cfg.name)
-    if not cfg.id:
-        # A file without id: runs under the uid the poll serves for its name
-        # (or served last, while the API is down).
-        cfg.id = api_cfg.id if api_cfg is not None else _uid_cache.get(cfg.name, "")
 
     # One-time migration: adopt central's last_run_at so existing
     # pipelines don't re-fire on the first files-mode tick.
@@ -818,7 +822,7 @@ def _record_pipeline_outcome(
     time it runs in a workflow.
     """
     status = report.status if report is not None else "failed"
-    tick.pipeline_runs[cfg.name] = _RunOutcome(
+    tick.pipeline_runs[cfg.id] = _RunOutcome(
         run_id=run_id,
         status=status,
         error_message=report.error_message if report is not None else "",
@@ -827,7 +831,7 @@ def _record_pipeline_outcome(
     )
     if status != "success":
         return
-    tick.succeeded.add(cfg.name)
+    tick.succeeded.add(cfg.id)
     # Record the tick that admitted the run (see the docstring), mirroring
     # central semantics (last_run_at = created_at of the last success).
     # Success-only: a failure backs off through _last_failure_at instead.
@@ -875,7 +879,6 @@ def _run_due_transformations(
 
     now = _utcnow()
     ran: set[str] = set(tick.transformation_runs) if tick is not None else set()
-    names_by_id = tick.names_by_id if tick is not None else {}
 
     for cfg in configs:
         if _shutdown:
@@ -885,11 +888,11 @@ def _run_due_transformations(
 
         # One broken config must not abandon the rest of the tick.
         try:
-            # succeeded_pipelines holds names. The API names the pipeline
-            # too, or (older) only its uid, mapped through the files.
-            after = names_by_id.get(cfg.trigger_after_pipeline_id) or (
-                cfg.trigger_after_pipeline_name
-            )
+            # By the uid the run ran under, never the pipeline's name: a
+            # pipeline deleted and created again under its name while the old
+            # one ran is another pipeline, and its transformations are not
+            # chained after the old one's run.
+            after = cfg.trigger_after_pipeline_id
             chained = bool(cfg.enabled and after and after in succeeded_pipelines)
             due = _should_run(cfg, now)
             if not (due or chained):
@@ -1435,15 +1438,17 @@ def _run_pipeline_step(
     # database-derived ref_enabled can lag the checkout (worker contract).
     # Checked before reuse, so a disabled pipeline that ran this tick on its
     # own Run-now still fails the step, as a disabled target must.
-    # By name: the step's own, or (an API older than names) its uid mapped
-    # through the files.
-    # The file's stem for the id first, as in the poll join.
-    name = tick.names_by_id.get(step.ref_id) or step.ref_name
-    found = tick.pipelines.get(name)
+    # By uid, never by name: the workflow configs are fetched after the
+    # pipelines phase, so a pipeline deleted and created again under its
+    # name meanwhile is named by the step but not yet by the checkout, whose
+    # file under that name (and any run of it this tick) is the old one's.
+    found = next(
+        (c for c in tick.pipelines.values() if c.id and c.id == step.ref_id), None
+    )
     if found is not None and not found.enabled:
         _fail_step(step_run, "pipeline is disabled (in its definition file)")
         return
-    prior = tick.pipeline_runs.get(name)
+    prior = tick.pipeline_runs.get(step.ref_id)
     if prior is not None:
         _reuse_outcome(step, step_run, prior)
         return
@@ -1536,6 +1541,19 @@ _RUN_IDENTITY_FIELDS = frozenset(
 )
 
 
+def _same_pipeline(fresh: PipelineConfig, cfg: PipelineConfig) -> bool:
+    """Whether a re-read file is still the pipeline a run started as.
+
+    By the uid when the file carries one, and by ``dlt_name`` always: a
+    pipeline created again under a deleted one's name gets a new
+    ``dlt_name``, and an edit of the line is refused by workspace-api, so a
+    different one is another pipeline's file (or one the API will not take).
+    """
+    if fresh.id and fresh.id != cfg.id:
+        return False
+    return fresh.dlt_name == cfg.dlt_name
+
+
 def _reload_definition(name: str) -> PipelineConfig | None:
     """The checkout's *current* definition for one pipeline, or None.
 
@@ -1593,6 +1611,15 @@ def _refresh_config(cfg: PipelineConfig, client: APIClient) -> bool:
     try:
         fresh = _reload_definition(cfg.name)
         if fresh is None:
+            return False
+        if not _same_pipeline(fresh, cfg):
+            # The name passed to another pipeline (deleted and created again
+            # under it) while this run waited: its file is not this run's.
+            logger.warning(
+                "Pipeline %s: the file under its name is now another pipeline's "
+                "— retrying with the run-start snapshot",
+                cfg.name,
+            )
             return False
         polled = _repoll(cfg, client)
         if not fresh.has_file_credentials:
@@ -1696,7 +1723,7 @@ def _run_with_retry(
         # rows for one run wherever the two stores are the same database
         # (a box serving its own workspace plane).
         report.run_id = local_run_id
-        report.pipeline_name = cfg.name
+        report.dlt_name = cfg.dlt_name
         if run_started_at is not None:
             report.started_at = run_started_at.isoformat()
 

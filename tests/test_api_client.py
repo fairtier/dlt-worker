@@ -62,7 +62,9 @@ class TestNamesOnTheWire:
             "orders"
         )
 
-    def test_step_and_chain_names(self) -> None:
+    def test_step_and_chain_go_by_uid_only(self) -> None:
+        """A step and a chain keep the uid and nothing else: the slug the API
+        serves beside it passes to a new pipeline on a delete and re-create."""
         from dlt_worker.api_client import (
             _parse_transformation_record,
             _parse_workflow_record,
@@ -71,17 +73,21 @@ class TestNamesOnTheWire:
         wf = _parse_workflow_record(
             {
                 "id": "w1",
-                "steps": [
-                    {"kind": "pipeline", "refId": "p1", "refSlug": "orders"},
-                    {"position": 1, "kind": "pipeline", "refId": "p2"},
-                ],
+                "steps": [{"kind": "pipeline", "refId": "p1", "refSlug": "orders"}],
             }
         )
-        assert [s.ref_name for s in wf.steps] == ["orders", ""]
+        assert wf.steps[0].ref_id == "p1"
+        assert not hasattr(wf.steps[0], "ref_name")
         t = _parse_transformation_record(
-            {"id": "t1", "name": "marts", "triggerAfterPipelineSlug": "orders"}
+            {
+                "id": "t1",
+                "name": "marts",
+                "triggerAfterPipelineId": "p1",
+                "triggerAfterPipelineSlug": "orders",
+            }
         )
-        assert t.trigger_after_pipeline_name == "orders"
+        assert t.trigger_after_pipeline_id == "p1"
+        assert not hasattr(t, "trigger_after_pipeline_name")
 
 
 class TestCredentialDestinationParsing:
@@ -227,12 +233,17 @@ class TestReportPipelineRun:
         assert payload["pipelineId"] == "p1"
         assert payload["status"] == "success"
         assert payload["rowsLoaded"] == 42
-        # No name, no field: an API older than names sees what it always did.
+        # A file without dlt_name: no field. The slug is never sent: it
+        # passes to another pipeline on a delete and re-create.
+        assert "dltName" not in payload
         assert "pipelineSlug" not in payload
 
-        report.pipeline_name = "orders"
+        report.dlt_name = "pipeline_0123abcd"
         client.report_pipeline_run(report)
-        assert client._session.post.call_args.kwargs["json"]["pipelineSlug"] == "orders"
+        sent = client._session.post.call_args.kwargs["json"]
+        assert sent["dltName"] == "pipeline_0123abcd"
+        assert sent["pipelineId"] == "p1"
+        assert "pipelineSlug" not in sent
 
     @staticmethod
     def _warned_report() -> PipelineRunReport:
