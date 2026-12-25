@@ -709,10 +709,38 @@ def test_an_interrupt_in_the_backoff_keeps_a_landed_commit(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(Transaction, "commit_transaction", landed_then_timeout)
-    monkeypatch.setattr(iceberg_merge.time, "sleep", interrupted)
     monkeypatch.setattr(iceberg_merge, "commit", _commit_sleeping_with(interrupted))
     with pytest.raises(KeyboardInterrupt):
         direct.merge()
+    assert direct.values() == {**{i: "a" for i in range(10)}, 3: "b", 20: "b"}
+
+
+def test_an_interrupt_while_checking_an_unknown_commit_keeps_the_files(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = Transaction.commit_transaction
+    landed = iceberg_merge.landed
+
+    def landed_then_unknown(self: Transaction) -> Table:
+        original(self)
+        raise CommitStateUnknownException("504 after the write")
+
+    def interrupted(*args: Any) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Transaction, "commit_transaction", landed_then_unknown)
+    # The replay check before the merge must still work.
+    calls = 0
+
+    def landed_once(*args: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        return landed(*args) if calls == 1 else interrupted()
+
+    monkeypatch.setattr(iceberg_merge, "landed", landed_once)
+    with pytest.raises(KeyboardInterrupt):
+        direct.merge()
+    monkeypatch.setattr(iceberg_merge, "landed", landed)
     assert direct.values() == {**{i: "a" for i in range(10)}, 3: "b", 20: "b"}
 
 
@@ -725,12 +753,41 @@ def _commit_sleeping_with(sleep: Any) -> Any:
     return commit
 
 
-def test_wide_keys_are_encoded_in_smaller_batches() -> None:
+def test_wide_keys_are_encoded_in_smaller_batches(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
     narrow = iceberg_merge.KeyCodec([pa.int64()], [0])
     wide = iceberg_merge.KeyCodec([pa.string()], [2048])
     assert narrow.batch_rows == iceberg_merge.READ_ROWS
     assert wide.batch_rows * 3 * wide.item_bytes <= iceberg_merge.READ_BYTES
-    assert wide.batch_rows >= 1024
+    # The index and the probe read with it.
+    monkeypatch.setattr(iceberg_merge.KeyCodec, "batch_rows", property(lambda c: 3))
+    probe_rows: list[int] = []
+    package_rows: list[int] = []
+    stream = iceberg_merge.stream_file
+    batches = iceberg_merge._Package.batches
+
+    def spy_stream(
+        table: Any, task: Any, projected: Any, deleted: Any, rows: int = 0
+    ) -> Any:
+        probe_rows.append(rows)
+        return (
+            stream(table, task, projected, deleted, rows)
+            if rows
+            else stream(table, task, projected, deleted)
+        )
+
+    def spy_batches(
+        self: Any, columns: Any = None, rows: int = iceberg_merge.READ_ROWS
+    ) -> Any:
+        package_rows.append(rows)
+        return batches(self, columns, rows)
+
+    monkeypatch.setattr(iceberg_merge, "stream_file", spy_stream)
+    monkeypatch.setattr(iceberg_merge._Package, "batches", spy_batches)
+    direct.merge()
+    assert 3 in probe_rows and 3 in package_rows
+    assert direct.values()[3] == "b"
 
 
 def test_an_unreachable_catalog_is_retried(

@@ -276,7 +276,7 @@ class KeyCodec:
         """Rows per batch to encode: an encoded batch is copied ~3 times
         (payload, matrix, lookup), so wide keys (one long string in the
         package widens every row) get fewer rows."""
-        return max(1024, min(READ_ROWS, READ_BYTES // (3 * self.item_bytes)))
+        return max(16, min(READ_ROWS, READ_BYTES // (3 * self.item_bytes)))
 
     @staticmethod
     def byte_lengths(array: Any) -> int:
@@ -1140,6 +1140,7 @@ def commit(
                 last = exc
                 _wait(name, attempt, attempts, backoff, exc, sleep)
             except Exception as exc:  # CommitStateUnknown and anything unforeseen
+                maybe_sent = True  # an interrupt from here on keeps the files
                 try:
                     if landed(open_table(), marker):
                         return
