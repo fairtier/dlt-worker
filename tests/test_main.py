@@ -21,6 +21,7 @@ from dlt_worker.api_client import (
     ReportResult,
     TransformationConfig,
     TransformationRunReport,
+    WorkflowRunReport,
 )
 from dlt_worker.main import _should_run
 from dlt_worker.scheduler_state import SchedulerState
@@ -2629,3 +2630,38 @@ class TestUndeliveredFinalReports:
         main._flush_outbox(client)  # does not raise
 
         assert main._outbox.run_ids() == {"run-x"}
+
+    def test_step_runs_go_before_their_workflows_report(self) -> None:
+        """Both never tried (the last flush's turn ended before them): the
+        step's run row is updated before the workflow notification names it."""
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.WORKFLOW,
+                WorkflowRunReport(
+                    run_id="wr-1",
+                    workflow_id="w1",
+                    status="failed",
+                    trigger="schedule",
+                    started_at="",
+                ),
+                local=False,
+                central=True,
+                saved_at=1.0e12,
+            )
+        )
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.PIPELINE,
+                PipelineRunReport(
+                    pipeline_id=P1,
+                    status="failed",
+                    started_at="",
+                    completed_at="",
+                    run_id="pr-1",
+                ),
+                local=False,
+                central=True,
+                saved_at=1.0e12 + 1,
+            )
+        )
+        assert [e.run_id for e in main._outbox.due()] == ["pr-1", "wr-1"]

@@ -133,9 +133,13 @@ class ReportOutbox:
         return sorted(self._entries.values(), key=lambda e: e.saved_at)
 
     def due(self) -> list[Entry]:
-        """The order a flush sends them in: least recently tried first,
-        then oldest."""
-        return sorted(self._entries.values(), key=lambda e: (e.tried_at, e.saved_at))
+        """The order a flush sends them in: least recently tried first, a
+        workflow's after the step runs it names (their row should read as
+        the workflow report says), then oldest."""
+        return sorted(
+            self._entries.values(),
+            key=lambda e: (e.tried_at, e.kind == WORKFLOW, e.saved_at),
+        )
 
     def run_ids(self) -> set[str]:
         return {e.run_id for e in self._entries.values()}

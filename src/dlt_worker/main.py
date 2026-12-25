@@ -2035,7 +2035,8 @@ def _flush_outbox(client: APIClient) -> None:
                 entry.kind,
                 entry.run_id,
             )
-            _outbox.save(entry)
+            # Counted, so a workflow is not held back by it for good.
+            entry.attempts += 1
             continue
         if local_result is ReportResult.TRANSIENT:
             local = False
