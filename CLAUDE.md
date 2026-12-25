@@ -69,7 +69,7 @@ src/dlt_worker/       # Application source
 tests/                # pytest test suite
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
-scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory and how much of the Iceberg table each merge rewrote
+scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory and how much of the Iceberg table each merge rewrote; spike.py/spike.sh: the standalone two-phase merge spike (README "Spike")
 ```
 
 ## CI/CD

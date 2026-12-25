@@ -4,12 +4,15 @@
 #
 #   run.sh up                         start source, catalog, object store
 #   run.sh seed <rows>                (re)create the source table
+#   run.sh seed-many <rows>           orders_a/b/c, for TABLES (see README)
 #   run.sh run <append|replace|merge> [sqlalchemy|pyarrow]
 #   run.sh update <uniform|recent> <n> change n source rows
 #   run.sh reset                      drop the destination tables and dlt state
 #   run.sh down                       remove everything, volumes included
 #
-# BENCH names the dataset and state (default shop). IMAGE, MEMORY,
+# BENCH names the dataset and state (default shop). TABLES lists the
+# source tables of the pipeline (default orders). LOAD_WORKERS sets dlt's
+# load.workers (default: dlt's, 20). IMAGE, MEMORY,
 # MEMORY_REQUEST, CPUS, CPUSET and TIMEOUT override the defaults,
 # which are the dlt chart's (workspace-gitops charts/dlt/values.yaml).
 set -euo pipefail
@@ -50,7 +53,8 @@ worker() {
     -e AWS_ENDPOINT_URL=http://minio:9000 -e AWS_REGION=local-01 -e S3_BUCKET=warehouse \
     -e LOAD__DELETE_COMPLETED_JOBS=true \
     -e PIPELINE_RUN_TIMEOUT_SECONDS="$TIMEOUT" \
-    -e BENCH_DATASET="$BENCH" \
+    -e BENCH_DATASET="$BENCH" -e BENCH_TABLES="${TABLES:-orders}" \
+    ${LOAD_WORKERS:+-e LOAD__WORKERS="$LOAD_WORKERS"} -e BENCH_TRACE="${BENCH_TRACE:-}" \
     -e SOURCE_URL=postgresql://postgres:postgres@source:5432/shop \
     --entrypoint python "$IMAGE" /bench/bench.py "$@"
 }
@@ -71,6 +75,17 @@ case ${1:-} in
       sed -u "s/^BENCH /BENCH $BENCH /" | tee >(grep --line-buffered '^BENCH' >>results.log)
     worker stats "$since" | grep '^STATS' | sed "s/^STATS /STATS $BENCH /" | tee -a results.log
     ;;
+  seed-many)
+    # orders_a, orders_b, orders_c: copies of the first <rows> rows of orders,
+    # for one pipeline that loads three tables (TABLES=orders_a,orders_b,orders_c).
+    for t in orders_a orders_b orders_c; do
+      psql_src -c "DROP TABLE IF EXISTS $t" \
+        -c "CREATE TABLE $t (LIKE orders INCLUDING ALL)" \
+        -c "INSERT INTO $t SELECT * FROM orders WHERE id <= ${2:?rows}" \
+        -c "VACUUM ANALYZE $t" >/dev/null
+    done
+    psql_src -c "SELECT count(*) FROM orders_a"
+    ;;
   update)
     psql_src -v pattern="${2:?pattern}" -v n="${3:?n}" <update.sql
     ;;
@@ -87,6 +102,6 @@ case ${1:-} in
     docker volume ls -q | grep '^pg-merge-bench-state-' | xargs -r docker volume rm -f >/dev/null
     ;;
   *)
-    sed -n '2,14p' "$0"; exit 2
+    sed -n '2,18p' "$0"; exit 2
     ;;
 esac
