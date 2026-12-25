@@ -28,6 +28,7 @@ from dlt_worker.pipeline_runner import (
     dlt_pipeline_name,
     run_pipeline,
 )
+from dlt_worker.sql_chunks import ByteBudgetTableLoader
 
 
 def _make_config(**overrides: Any) -> PipelineConfig:
@@ -94,6 +95,25 @@ class TestNormalizePgConnectionString:
 class TestBuildSqlDatabaseSource:
     """Tests for _build_sql_database_source."""
 
+    @pytest.fixture(autouse=True)
+    def _environ_restored(self) -> Any:
+        """The builder sets the extract's writer buffer in the environment."""
+        saved = dict(os.environ)
+        yield
+        os.environ.clear()
+        os.environ.update(saved)
+
+    def test_extract_writes_every_chunk_as_it_arrives(
+        self, mock_sql_db: MagicMock
+    ) -> None:
+        cfg = _make_config(source_config={"tables": ["orders"]})
+
+        _build_sql_database_source(cfg)
+
+        assert os.environ["SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"] == "1"
+        key = f"{cfg.name.upper()}__SOURCES__DATA_WRITER__BUFFER_MAX_ITEMS"
+        assert os.environ[key] == "1"
+
     def test_simple_tables_list(self, mock_sql_db: MagicMock) -> None:
         """Simple tables config works unchanged (full load)."""
         cfg = _make_config(source_config={"tables": ["orders", "customers"]})
@@ -104,6 +124,7 @@ class TestBuildSqlDatabaseSource:
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
             backend="sqlalchemy",
+            table_loader_class=ByteBudgetTableLoader,
         )
 
     @pytest.mark.parametrize("backend", ["pyarrow", "sqlalchemy"])
@@ -126,6 +147,40 @@ class TestBuildSqlDatabaseSource:
         _build_sql_database_source(cfg)
 
         assert mock_sql_db.call_args.kwargs["backend"] == "sqlalchemy"
+
+    def test_chunks_sized_by_bytes_up_to_dlts_default(
+        self, mock_sql_db: MagicMock
+    ) -> None:
+        """No chunk_size: dlt's own (default or config) is the cap, not passed."""
+        cfg = _make_config(source_config={"tables": ["orders"]})
+
+        _build_sql_database_source(cfg)
+
+        kwargs = mock_sql_db.call_args.kwargs
+        assert "chunk_size" not in kwargs
+        assert kwargs["table_loader_class"] is ByteBudgetTableLoader
+
+    def test_explicit_chunk_size_is_the_cap(self, mock_sql_db: MagicMock) -> None:
+        cfg = _make_config(source_config={"tables": ["orders"], "chunk_size": 200_000})
+
+        _build_sql_database_source(cfg)
+
+        kwargs = mock_sql_db.call_args.kwargs
+        assert kwargs["chunk_size"] == 200_000
+        loader = kwargs["table_loader_class"]
+        assert issubclass(loader, ByteBudgetTableLoader)
+        assert loader.explicit_chunk_size is True
+        assert ByteBudgetTableLoader.explicit_chunk_size is False
+
+    @pytest.mark.parametrize("bad", [0, -5, "1000", 1.5, True])
+    def test_bad_chunk_size_is_refused(
+        self, mock_sql_db: MagicMock, bad: object
+    ) -> None:
+        cfg = _make_config(source_config={"tables": ["orders"], "chunk_size": bad})
+
+        with pytest.raises(ValueError, match="source_config.chunk_size"):
+            _build_sql_database_source(cfg)
+        mock_sql_db.assert_not_called()
 
     def test_unknown_backend_is_refused(self, mock_sql_db: MagicMock) -> None:
         cfg = _make_config(source_config={"tables": ["orders"], "backend": "pandas"})
@@ -151,6 +206,7 @@ class TestBuildSqlDatabaseSource:
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
             backend="sqlalchemy",
+            table_loader_class=ByteBudgetTableLoader,
         )
         # No apply_hints called when there's no incremental config
         source = mock_sql_db.return_value
@@ -187,6 +243,7 @@ class TestBuildSqlDatabaseSource:
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["orders", "customers"],
             backend="sqlalchemy",
+            table_loader_class=ByteBudgetTableLoader,
         )
 
         # Only orders should get apply_hints (it has incremental config)
@@ -241,6 +298,7 @@ class TestBuildSqlDatabaseSource:
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=["used_table"],
             backend="sqlalchemy",
+            table_loader_class=ByteBudgetTableLoader,
         )
         assert "'tables' will be ignored" in caplog.text
 
@@ -254,6 +312,7 @@ class TestBuildSqlDatabaseSource:
             credentials="postgresql+psycopg://u:p@host/db",
             table_names=None,
             backend="sqlalchemy",
+            table_loader_class=ByteBudgetTableLoader,
         )
 
     def test_missing_connection_string_raises(self, mock_sql_db: MagicMock) -> None:

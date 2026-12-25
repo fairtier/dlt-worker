@@ -69,7 +69,6 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from dlt.common.destination.exceptions import (
@@ -77,7 +76,7 @@ from dlt.common.destination.exceptions import (
     DestinationTransientException,
 )
 
-from dlt_worker import telemetry
+from dlt_worker import memory, telemetry
 from dlt_worker.memory import release_memory
 
 logger = logging.getLogger(__name__)
@@ -117,8 +116,6 @@ NO_CGROUP_BUDGET_MIB = 64
 COMMIT_ATTEMPTS = 4
 COMMIT_BACKOFF_SECONDS = 2.0
 
-CGROUP = Path("/sys/fs/cgroup")
-
 
 class MergeConflict(DestinationTransientException):
     """The table moved under the merge, or the commit was refused: retried."""
@@ -131,46 +128,20 @@ class MergeRefused(DestinationTerminalException):
 # --- memory -------------------------------------------------------------------
 
 
-def _cgroup_limit() -> int | None:
-    try:
-        raw = (CGROUP / "memory.max").read_text().strip()
-    except OSError:
-        return None
-    if raw == "max":
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
-def _anon() -> int:
-    """The cgroup's anonymous memory: what the OOM killer counts. Not
-    ``memory.current``, which includes page cache the kernel reclaims."""
-    try:
-        for line in (CGROUP / "memory.stat").read_text().splitlines():
-            name, _, value = line.partition(" ")
-            if name == "anon":
-                return int(value)
-    except (OSError, ValueError):
-        pass
-    return 0
-
-
 def _mem() -> str:
-    return f"anon={_anon() // MIB}MB rss={telemetry.rss_bytes() // MIB}MB"
+    return f"anon={memory.cgroup_anon() // MIB}MB rss={telemetry.rss_bytes() // MIB}MB"
 
 
 def key_budget() -> int:
     """Key bytes one probe pass may hold, from what the cgroup has left."""
-    limit = _cgroup_limit()
+    limit = memory.cgroup_limit()
     if limit is None:
         try:
             mib = int(os.environ.get(NO_CGROUP_BUDGET_ENV, NO_CGROUP_BUDGET_MIB))
         except ValueError:
             mib = NO_CGROUP_BUDGET_MIB
         return max(mib * MIB, 1)
-    free = limit - _anon() - REWRITE_RESERVE - PROBE_FIXED
+    free = limit - memory.cgroup_anon() - REWRITE_RESERVE - PROBE_FIXED
     return max(int(free / INDEX_OVERHEAD), MIN_PASS_BYTES)
 
 

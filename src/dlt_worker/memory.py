@@ -25,6 +25,7 @@ import ctypes
 import ctypes.util
 import gc
 import logging
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -67,3 +68,62 @@ def release_memory() -> None:
         logger.debug("pyarrow pool release skipped", exc_info=True)
     if _malloc_trim is not None:
         _malloc_trim(0)
+
+
+def trim_heap() -> None:
+    """(2) and (3) without (1): for a loop that frees by reference counting,
+    where ``gc.collect()`` would cost more than it finds (0.2 s a call on a
+    process holding a table's metadata)."""
+    try:
+        import pyarrow
+
+        pyarrow.default_memory_pool().release_unused()
+    except Exception:
+        logger.debug("pyarrow pool release skipped", exc_info=True)
+    if _malloc_trim is not None:
+        _malloc_trim(0)
+
+
+# --- the cgroup's own view --------------------------------------------------
+#
+# What the OOM killer counts is the container cgroup's anonymous memory, the
+# worker and every child it starts, not one process's RSS. The merge budgets
+# its key passes from it (iceberg_merge), the sql_database extract its chunks
+# (sql_chunks).
+
+CGROUP = Path("/sys/fs/cgroup")
+
+
+def cgroup_limit() -> int | None:
+    """``memory.max`` of the cgroup, or None without a limit (a laptop, a test)."""
+    try:
+        raw = (CGROUP / "memory.max").read_text().strip()
+    except OSError:
+        return None
+    if raw == "max":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def cgroup_anon() -> int:
+    """The cgroup's anonymous memory: what the OOM killer counts. Not
+    ``memory.current``, which includes page cache the kernel reclaims."""
+    try:
+        for line in (CGROUP / "memory.stat").read_text().splitlines():
+            name, _, value = line.partition(" ")
+            if name == "anon":
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def describe() -> str:
+    """The cgroup's limit and anon, for a log line."""
+    limit = cgroup_limit()
+    mib = 1024 * 1024
+    shown = f"{limit // mib} MiB" if limit is not None else "none"
+    return f"cgroup limit {shown}, anon {cgroup_anon() // mib} MiB"
