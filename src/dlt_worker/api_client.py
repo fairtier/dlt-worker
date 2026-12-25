@@ -113,6 +113,11 @@ class PipelineTrigger:
     last_run_at: datetime | None = None
     # See PipelineConfig.served_destination.
     credential_destination: Any = None
+    # The dlt name workspace-api keeps for the pipeline (0.58.0 and later;
+    # "" from an older one). A file without ``id:`` is joined to this record
+    # by name, and checked against it: a checkout that lags a delete and
+    # re-create under the name still holds the old pipeline's file.
+    dlt_name: str = ""
 
 
 @dataclass
@@ -932,6 +937,7 @@ def _parse_trigger_record(p: dict[str, Any]) -> PipelineTrigger:
         pending_run_id=_str(p, "pendingRunId"),
         last_run_at=_parse_last_run_at(p),
         credential_destination=_parse_destination(_str(p, "credentialDestination")),
+        dlt_name=_str(p, "dltName"),
     )
 
 

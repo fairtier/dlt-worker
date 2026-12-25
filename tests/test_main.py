@@ -714,6 +714,7 @@ class TestRunDuePipelinesFiles:
         main._shutdown = False
         main._creds_cache.clear()
         main._uid_cache.clear()
+        main._served_dlt_cache.clear()
         main._last_failure_at.clear()
         yield
         config.PIPELINES_DIR = ""
@@ -798,7 +799,7 @@ class TestRunDuePipelinesFiles:
         mock_run.assert_not_called()
         state = SchedulerState.load(str(self.state_dir))
         assert state.get("orders") == ran_today
-        assert state.get("sales") == ran_today
+        assert state.get("dlt/pipeline_2") == ran_today
         # Kept for a worker rolled back to the id-keyed version.
         assert state.get(P1) == ran_today and state.get(P2) == ran_today
 
@@ -946,11 +947,12 @@ class TestRunDuePipelinesFiles:
         mock_run.side_effect = lambda c: _success_report(c)
         client = self._client([_make_trigger(id=P1)])
         assert main._run_due_pipelines(client) == {P1}
-        assert SchedulerState.load(str(self.state_dir)).get("orders") is not None
+        state = SchedulerState.load(str(self.state_dir))
+        assert state.get("dlt/pipeline_old") is not None
 
         (self.checkout / "pipelines" / "orders.yaml").unlink()
         assert main._run_due_pipelines(self._client([])) == set()
-        assert SchedulerState.load(str(self.state_dir)).get("orders") is None
+        assert SchedulerState.load(str(self.state_dir)).get("dlt/pipeline_old") is None
 
         _write_pipeline_yaml(self.checkout, "orders.yaml", P2, dlt_name="pipeline_new")
         client = self._client([_make_trigger(id=P2, name="orders")])
@@ -958,6 +960,156 @@ class TestRunDuePipelinesFiles:
         ran = mock_run.call_args[0][0]
         assert ran.id == P2
         assert dlt_pipeline_name(ran) == "pipeline_new"
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_lagging_file_of_a_recreated_pipeline_is_not_run(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """orders deleted and created again while the checkout still holds
+        the old file (no id:). The poll's record for the name is the new
+        pipeline's, and its dlt_name is not the file's: the file is not run
+        under the new uid, and the new pipeline's run now waits for its own
+        file. Also during an outage, from what the last poll served."""
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_old"
+        )
+        self._age_key({"orders": {"password": "x"}})
+        mock_run.side_effect = lambda c: _success_report(c)
+        new = _make_trigger(
+            id=P2,
+            name="orders",
+            dlt_name="pipeline_new",
+            trigger_now=True,
+            pending_run_id="r1",
+        )
+
+        assert main._run_due_pipelines(self._client([new])) == set()
+        mock_run.assert_not_called()
+        assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
+
+        # The converge writes the new pipeline's file: it runs.
+        _write_pipeline_yaml(
+            self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_new"
+        )
+        assert main._run_due_pipelines(self._client([new])) == {P2}
+        ran = mock_run.call_args[0][0]
+        assert (ran.id, ran.dlt_name) == (P2, "pipeline_new")
+
+    @pytest.mark.parametrize(
+        ("served_dlt", "runs"),
+        [
+            ("", True),  # workspace-api before 0.58.0: nothing to check
+            ("orders", True),  # the display name, what the worker derives
+            ("pipeline_" + P1.replace("-", ""), True),  # from the uid
+            ("pipeline_other", False),
+        ],
+    )
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_file_without_dlt_name_is_checked_against_what_it_would_run_under(
+        self,
+        mock_run: MagicMock,
+        mock_snapshot: MagicMock,
+        served_dlt: str,
+        runs: bool,
+    ) -> None:
+        _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
+        mock_run.side_effect = lambda c: _success_report(c)
+        client = self._client(
+            [
+                _make_trigger(
+                    id=P1,
+                    name="orders",
+                    dlt_name=served_dlt,
+                    trigger_now=True,
+                    pending_run_id="r1",
+                )
+            ]
+        )
+
+        assert main._run_due_pipelines(client) == ({P1} if runs else set())
+        assert mock_run.called == runs
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_late_finish_does_not_stamp_a_pipeline_recreated_under_its_name(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """orders runs; while it runs it is deleted and created again (the
+        converge has written the new file). Its finish stamps the old
+        pipeline's entry, so the new orders reads as never run and fires on
+        its first tick instead of waiting for its next slot."""
+        _write_pipeline_yaml(
+            self.checkout,
+            "orders.yaml",
+            None,
+            schedule="0 0 * * *",
+            dlt_name="pipeline_old",
+        )
+        old = _make_trigger(id=P1, name="orders", dlt_name="pipeline_old")
+        new = _make_trigger(id=P2, name="orders", dlt_name="pipeline_new")
+
+        def run_and_recreate(c: PipelineConfig) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout,
+                "orders.yaml",
+                None,
+                schedule="0 0 * * *",
+                dlt_name="pipeline_new",
+            )
+            return _success_report(c)
+
+        mock_run.side_effect = run_and_recreate
+        assert main._run_due_pipelines(self._client([old])) == {P1}
+        state = SchedulerState.load(str(self.state_dir))
+        assert state.get("dlt/pipeline_old") is not None
+        assert state.get("dlt/pipeline_new") is None and "orders" not in state
+
+        mock_run.side_effect = lambda c: _success_report(c)
+        assert main._run_due_pipelines(self._client([new])) == {P2}
+        assert mock_run.call_args[0][0].dlt_name == "pipeline_new"
+        state = SchedulerState.load(str(self.state_dir))
+        assert "dlt/pipeline_old" not in state
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_late_failure_does_not_back_off_a_pipeline_recreated_under_its_name(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        old = _make_config(id=P1, name="orders", dlt_name="pipeline_old")
+        new = _make_config(id=P2, name="orders", dlt_name="pipeline_new")
+        main._last_failure_at[main._failure_key(old)] = datetime.now(UTC)
+        assert main._failure_key(new) not in main._last_failure_at
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_upgrade_during_an_outage_keeps_name_keyed_state(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """A worker that kept scheduler.json by name (0.32.0 to 0.33.0),
+        files without id:, the API down: the name's entry becomes the
+        dlt_name's, and nothing reads as never run."""
+        _write_pipeline_yaml(
+            self.checkout,
+            "orders.yaml",
+            None,
+            schedule="0 0 * * *",
+            dlt_name="pipeline_1",
+        )
+        ran_today = datetime.now(UTC) - timedelta(minutes=1)
+        (self.state_dir / "scheduler.json").write_text(
+            json.dumps({"orders": ran_today.isoformat()})
+        )
+        self._age_key({"orders": {"password": "x"}})
+        main._uid_cache["orders"] = P1
+
+        assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
+        state = SchedulerState.load(str(self.state_dir))
+        assert state.get("dlt/pipeline_1") == ran_today
+        assert "orders" not in state
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")

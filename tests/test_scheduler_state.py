@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from dlt_worker.scheduler_state import SchedulerState
@@ -142,3 +142,47 @@ def test_sync_ids_with_nothing_to_change_writes_nothing(tmp_path: Path) -> None:
     state = SchedulerState.load(str(tmp_path))
     state.sync_ids({_ID: "orders"})
     assert not (tmp_path / "scheduler.json").exists()
+
+
+def test_adopt_names_moves_an_older_workers_name_entry_to_the_key(
+    tmp_path: Path,
+) -> None:
+    """A worker before dlt_name keys wrote the name. The entry moves to the
+    key and the name's goes, so a pipeline created under the name later can
+    never be taken for the one that ran."""
+    (tmp_path / "scheduler.json").write_text(json.dumps({"orders": _T1.isoformat()}))
+    state = SchedulerState.load(str(tmp_path))
+
+    state.adopt_names({"orders": "dlt/pipeline_a", "plain": "plain"})
+
+    reloaded = SchedulerState.load(str(tmp_path))
+    assert reloaded.get("dlt/pipeline_a") == _T1
+    assert "orders" not in reloaded
+
+
+def test_adopt_names_keeps_the_later_stamp(tmp_path: Path) -> None:
+    later = _T1 + timedelta(hours=1)
+    (tmp_path / "scheduler.json").write_text(
+        json.dumps({"orders": later.isoformat(), "dlt/pipeline_a": _T1.isoformat()})
+    )
+    state = SchedulerState.load(str(tmp_path))
+
+    state.adopt_names({"orders": "dlt/pipeline_a"})
+
+    assert state.get("dlt/pipeline_a") == later
+    assert "orders" not in state
+
+
+def test_a_late_finish_does_not_stamp_a_pipeline_recreated_under_the_name(
+    tmp_path: Path,
+) -> None:
+    """orders (dlt_name a) finishes after it was deleted and a new orders
+    (dlt_name b) was created: the stamp is a's, and goes with the prune."""
+    state = SchedulerState.load(str(tmp_path))
+    state.record("dlt/pipeline_a", _T1)
+
+    state.adopt_names({"orders": "dlt/pipeline_b"})
+    state.prune({"dlt/pipeline_b"})
+
+    assert state.get("dlt/pipeline_b") is None
+    assert "dlt/pipeline_a" not in state
