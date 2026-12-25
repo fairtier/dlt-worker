@@ -30,7 +30,10 @@ from typing import Any
 
 CGROUP = Path("/sys/fs/cgroup")
 DATASET = os.environ.get("BENCH_DATASET", "shop")
-TABLE = "orders"
+# One pipeline, several tables: BENCH_TABLES=orders_a,orders_b,orders_c
+# (run.sh seed-many makes them). dlt loads the tables of one package in
+# parallel, up to its load.workers (LOAD__WORKERS, 20 by default).
+TABLES = os.environ.get("BENCH_TABLES", "orders").split(",")
 
 
 def _read_int(name: str) -> int:
@@ -75,8 +78,17 @@ class Sampler(threading.Thread):
         self._stop = threading.Event()
 
     def run(self) -> None:
+        # BENCH_TRACE=1: the cgroup's anon memory once a second, to line up
+        # with the run's log (what it holds when the load step starts).
+        trace = bool(os.environ.get("BENCH_TRACE"))
+        last = 0.0
         while not self._stop.is_set():
-            self.max_anon = max(self.max_anon, _anon())
+            anon = _anon()
+            if trace and time.time() - last >= 1:
+                last = time.time()
+                stamp = time.strftime("%H:%M:%S", time.gmtime(last))
+                print(f"ANON {stamp} {anon // (1024 * 1024)}", flush=True)
+            self.max_anon = max(self.max_anon, anon)
             self.max_rss = max(self.max_rss, _rss_sum())
             self.max_current = max(self.max_current, _read_int("memory.current"))
             self._stop.wait(self.interval)
@@ -134,7 +146,8 @@ def run(disposition: str, backend: str) -> None:
         source_type="sql_database",
         source_config={
             "tables_config": [
-                {"name": TABLE, "incremental": {"cursor_path": "updated_at"}}
+                {"name": table, "incremental": {"cursor_path": "updated_at"}}
+                for table in TABLES
             ]
         },
         source_credentials={"connection_string": os.environ["SOURCE_URL"]},
@@ -156,6 +169,8 @@ def run(disposition: str, backend: str) -> None:
             {
                 "disposition": disposition,
                 "backend": backend,
+                "tables": len(TABLES),
+                "load_workers": os.environ.get("LOAD__WORKERS", "default (20)"),
                 "status": report.status,
                 "rows": report.rows_loaded,
                 "seconds": round(seconds, 1),
@@ -198,7 +213,12 @@ def drop() -> None:
 
 
 def stats(since_ms: int) -> None:
-    table = _catalog().load_table(f"{DATASET}.{TABLE}")
+    for name in TABLES:
+        _stats(name, since_ms)
+
+
+def _stats(name: str, since_ms: int) -> None:
+    table = _catalog().load_table(f"{DATASET}.{name}")
     keys = (
         "added-data-files",
         "deleted-data-files",
@@ -219,6 +239,7 @@ def stats(since_ms: int) -> None:
         "STATS "
         + json.dumps(
             {
+                "table": name,
                 "snapshots": len(snapshots),
                 **sums,
                 "total-data-files": int(total.get("total-data-files", 0)),
