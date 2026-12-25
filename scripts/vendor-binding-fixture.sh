@@ -9,7 +9,7 @@
 #   workspace/testdata/credential_binding/cases.json
 #     -> tests/fixtures/credential_binding/cases.json
 #
-# Usage: scripts/vendor-binding-fixture.sh [<commit sha or tag>]
+# Usage: scripts/vendor-binding-fixture.sh [<release tag>]   (the pin is a released tag)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

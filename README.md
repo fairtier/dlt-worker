@@ -221,7 +221,7 @@ pin files to the exact one workspace-api last rendered.)
 
 The shapes on both sides are pinned by workspace-api's fixture
 `tests/fixtures/credential_binding/cases.json` (the rendered pipeline file and
-the binding, per case), vendored at the commit in `.workspace-api-version` by
+the binding, per case), vendored at the workspace-api release tag in `.workspace-api-version` by
 `scripts/vendor-binding-fixture.sh`; CI re-fetches it and fails on drift, and
 `tests/test_credential_binding_fixture.py` reads each file with this worker's
 YAML reader and computes its destination.
