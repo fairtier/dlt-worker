@@ -6,6 +6,8 @@ the commit and replay tests call the merge of one table directly.
 
 from __future__ import annotations
 
+import copy
+import datetime
 import random
 from collections.abc import Iterator
 from pathlib import Path
@@ -273,6 +275,17 @@ def test_insert_only_keeps_what_the_table_has(lake: Lake) -> None:
         ("id", lambda i: {"id": i}),
         ("code", lambda i: {"code": f"k{i:05d}" + "x" * (i % 7)}),
         (["a", "b"], lambda i: {"a": i % 13, "b": f"s{i}"}),
+        (
+            "d",
+            lambda i: {"d": datetime.date(2000, 1, 1) + datetime.timedelta(days=i)},
+        ),
+        (
+            ["d", "s"],
+            lambda i: {
+                "d": datetime.date(2000, 1, 1) + datetime.timedelta(days=i % 11),
+                "s": f"s{i}",
+            },
+        ),
     ],
 )
 def test_forced_key_ranges_give_the_same_result(
@@ -355,6 +368,8 @@ def test_key_codec_never_matches_a_value_longer_than_the_package() -> None:
         ),
         pa.array([b"abcd", b"abce", None], pa.binary(4)),
         pa.array([True, False, None]),
+        pa.array([datetime.date(2001, 1, 2), datetime.date(1969, 5, 1), None]),
+        pa.array([datetime.time(1, 2), datetime.time(0, 0, 1), None], pa.time32("s")),
     ],
 )
 def test_key_codec_types(array: pa.Array) -> None:
@@ -565,6 +580,116 @@ def test_an_unknown_commit_that_landed_is_success(
     monkeypatch.setattr(Transaction, "commit_transaction", landed_then_lost)
     direct.merge()
     assert direct.values()[3] == "b"
+
+
+def test_an_unexpected_error_after_the_commit_landed_keeps_the_files(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalog took the commit, reading its answer failed: whatever the
+    exception, the files the table now points at stay."""
+    import requests
+
+    original = Transaction.commit_transaction
+    calls = 0
+
+    def landed_then_garbled(self: Transaction) -> Table:
+        nonlocal calls
+        calls += 1
+        original(self)
+        raise requests.exceptions.ChunkedEncodingError("response ended early")
+
+    monkeypatch.setattr(Transaction, "commit_transaction", landed_then_garbled)
+    direct.merge()
+    assert calls == 1
+    assert direct.values() == {**{i: "a" for i in range(10)}, 3: "b", 20: "b"}
+
+
+def test_an_unexpected_error_that_did_not_land_keeps_the_files(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = direct.data_files()
+
+    def garbled(self: Transaction) -> Table:
+        raise ValueError("unparseable response")
+
+    monkeypatch.setattr(Transaction, "commit_transaction", garbled)
+    with pytest.raises(iceberg_merge.MergeConflict, match="may or may not"):
+        direct.merge()
+    assert len(direct.data_files() - before) == 2
+    assert direct.values() == {i: "a" for i in range(10)}
+
+
+def test_a_refusal_after_a_lost_first_attempt_that_landed_is_success(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attempt one lands but its connection resets; attempt two is refused
+    (the table moved, by attempt one). Its files are the table's: success."""
+    import requests
+
+    original = Transaction.commit_transaction
+    calls = 0
+
+    def reset_then_refused(self: Transaction) -> Table:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            original(self)
+            raise requests.exceptions.ConnectionError("connection reset")
+        raise CommitFailedException("requirement failed")
+
+    # Attempt two must reach the catalog with the stale base: no re-check.
+    opened = 0
+    real_open = direct.open
+    base_table = real_open()
+
+    def open_stale() -> Table:
+        nonlocal opened
+        opened += 1
+        # A commit replaces its table's metadata: hand out copies.
+        stale = opened == 1 or calls == 1 and opened == 2
+        return copy.copy(base_table) if stale else real_open()
+
+    monkeypatch.setattr(Transaction, "commit_transaction", reset_then_refused)
+    monkeypatch.setattr(iceberg_merge.time, "sleep", lambda s: None)
+    replaced = [t.file for t in base_table.scan().plan_files()]
+    writer = iceberg_merge.Writer(iceberg_merge._Held(real_open, "t", 0))
+    out = writer.output()
+    out.write(pa.table({"id": pa.array([1], pa.int64()), "v": ["z"]}))
+    out.close()
+    iceberg_merge.commit(
+        open_stale,
+        "t",
+        iceberg_merge._snapshot_id(base_table),
+        replaced,
+        writer,
+        "m",
+    )
+    assert calls == 2
+    assert direct.values() == {1: "z"}
+
+
+def test_a_refusal_with_the_table_unmoved_keeps_the_files(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused while the head is still the base: an earlier attempt of ours
+    may still be in flight, so nothing is deleted."""
+    import requests
+
+    before = direct.data_files()
+    calls = 0
+
+    def reset_then_refused(self: Transaction) -> Table:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.exceptions.ConnectionError("connection reset")
+        raise CommitFailedException("requirement failed")
+
+    monkeypatch.setattr(Transaction, "commit_transaction", reset_then_refused)
+    monkeypatch.setattr(iceberg_merge.time, "sleep", lambda s: None)
+    with pytest.raises(iceberg_merge.MergeConflict):
+        direct.merge()
+    assert len(direct.data_files() - before) == 2
 
 
 def test_an_unreachable_catalog_is_retried(

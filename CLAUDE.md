@@ -46,8 +46,9 @@ src/dlt_worker/       # Application source
   pipeline_files.py   # Files mode: load pipeline definitions from a git checkout
   scheduler_state.py  # Files mode: worker-owned last_run_at (scheduler.json)
   pipeline_runner.py  # dlt pipeline execution (child process only); pins dlt's load.workers to 1 (README "One table at a time")
-  iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with the columns they lack made nullable (README "Schema changes between runs")
-  iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back
+  iceberg_stream.py   # Streamed Iceberg append/replace in place of dlt's materializing load; evolves tables with the columns they lack made nullable (README "Schema changes between runs"); hands a merge to iceberg_merge
+  iceberg_merge.py    # The worker's own merge (README "Merge"): one job per table chain, key ranges under the cgroup-anon budget, sorted probe, one streamed rewrite per file with existing position deletes applied, one overwrite commit per table with a replay marker, nested tables, insert-only, hard_delete. Built on PyIceberg private helpers, so pyiceberg is pinned exactly
+  iceberg_merge_guard.py  # Refuses a merge when PyIceberg would miss some of the table's deletes and bring the rows back (one of iceberg_merge's gates)
   nested_merge_guard.py   # Refuses a merge into nested tables that append or replace filled, before dlt reads the source; checks only the resources that merge
   rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")
   schemas/            # rest_api_source_config.schema.json — generated, committed, vendored by workspace-api; a test fails when it drifts from the installed dlt
@@ -68,9 +69,10 @@ src/dlt_worker/       # Application source
   workspace_db.py     # Local-first run recording into the workspace Postgres database; a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
+  _patching.py        # What iceberg_stream.apply() does to dlt, undone after a test; every test that loads Iceberg uses it
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
-scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory and how much of the Iceberg table each merge rewrote; `run.sh three`: the 3-table append; spike.py/spike.sh: the standalone two-phase merge spike (README "Spike")
+scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory, how much of the Iceberg table each merge rewrote, and `verify` against the source; `run.sh three`: the 3-table load; the merge's cases (README "The merge"); spike.py/spike.sh: the standalone spike it was designed from (README "Spike"). Re-run the merge cases on any change to iceberg_merge.py or a pyiceberg/pyarrow/dlt bump
 ```
 
 ## CI/CD

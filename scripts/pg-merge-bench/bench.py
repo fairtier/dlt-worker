@@ -322,7 +322,7 @@ def verify(deleted: str) -> None:
     import psycopg
 
     sys.path.insert(0, str(Path(__file__).parent))
-    import spike  # ty: ignore[unresolved-import]
+    import spike
 
     ok = True
     con = spike._duck()
@@ -343,8 +343,12 @@ def verify(deleted: str) -> None:
                     "WHERE NOT EXISTS (SELECT 1 FROM gone g"
                     " WHERE g.id = t.id AND g.updated_at = t.updated_at)"
                 )
-            source = _sums(pg.execute(_PG_SUMS.format(table=name, where=where)).fetchone())
-        duck = _sums(con.execute(_DUCK_SUMS.format(table=f"lake.{DATASET}.{name}")).fetchone())
+            source = _sums(
+                pg.execute(_PG_SUMS.format(table=name, where=where)).fetchone()  # ty: ignore[no-matching-overload]
+            )
+        duck = _sums(
+            con.execute(_DUCK_SUMS.format(table=f"lake.{DATASET}.{name}")).fetchone()
+        )
         reader = catalog.load_table(f"{DATASET}.{name}").scan().to_arrow_batch_reader()  # noqa: F841
         pyiceberg = _sums(con.execute(_DUCK_SUMS.format(table="reader")).fetchone())
         same = source == duck == pyiceberg
@@ -430,7 +434,9 @@ def nested_run(orders: int, round_: int, changes: int) -> None:
     error = ""
     try:
         pipeline.run(
-            dlt.resource(rows(), name="orders", primary_key="id", write_disposition="merge"),
+            dlt.resource(
+                rows(), name="orders", primary_key="id", write_disposition="merge"
+            ),
             table_format="iceberg",
         )
         status = "success"
@@ -460,7 +466,7 @@ def nested_run(orders: int, round_: int, changes: int) -> None:
 
 def nested_verify(orders: int, rounds: int, changes: int) -> None:
     sys.path.insert(0, str(Path(__file__).parent))
-    import spike  # ty: ignore[unresolved-import]
+    import spike
 
     version = [0] * orders
     for r in range(1, rounds + 1):
@@ -471,7 +477,10 @@ def nested_verify(orders: int, rounds: int, changes: int) -> None:
         _notes(i, v, n) for i, v in enumerate(version) for n in range(_items(i, v))
     )
     con = spike._duck()
-    o, it, no = (f"lake.{DATASET}.{t}" for t in ("orders", "orders__items", "orders__items__notes"))
+    o, it, no = (
+        f"lake.{DATASET}.{t}"
+        for t in ("orders", "orders__items", "orders__items__notes")
+    )
     q = {
         "orders": f"SELECT count(*) FROM {o}",
         "versions": f"SELECT sum(v) FROM {o}",
@@ -484,7 +493,9 @@ def nested_verify(orders: int, rounds: int, changes: int) -> None:
         " WHERE split_part(n.n, '-', 2)::BIGINT != r.v",
         "orphan_notes": f"SELECT count(*) FROM {no} n ANTI JOIN {o} r ON n._dlt_root_id = r._dlt_id",
     }
-    got = {k: int((con.execute(sql).fetchone() or (0,))[0] or 0) for k, sql in q.items()}
+    got = {
+        k: int((con.execute(sql).fetchone() or (0,))[0] or 0) for k, sql in q.items()
+    }
     expected = {
         "orders": orders,
         "versions": sum(version),
@@ -496,7 +507,10 @@ def nested_verify(orders: int, rounds: int, changes: int) -> None:
         "orphan_notes": 0,
     }
     ok = got == expected
-    print(f"VERIFY {json.dumps({'nested': DATASET, 'got': got, 'expected': expected, 'ok': ok})}", flush=True)
+    print(
+        f"VERIFY {json.dumps({'nested': DATASET, 'got': got, 'expected': expected, 'ok': ok})}",
+        flush=True,
+    )
     if not ok:
         sys.exit(1)
 

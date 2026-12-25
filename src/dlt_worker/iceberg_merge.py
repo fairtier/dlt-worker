@@ -299,7 +299,7 @@ class KeyCodec:
             if a.null_count:
                 valid &= np.asarray(a.is_valid().to_numpy(zero_copy_only=False))
         if self.fast:
-            a = arrays[0]
+            a = _as_integers(arrays[0])
             ints = a.cast(pa.int64()) if a.type != pa.int64() else a
             values = ints.fill_null(0).to_numpy(zero_copy_only=False)
             return values.astype(np.int64, copy=False), valid
@@ -324,7 +324,9 @@ class KeyCodec:
             return values.astype(np.uint8).reshape(n, 1)
         if col.kind in ("int", "uint"):
             target = pa.int64() if col.kind == "int" else pa.uint64()
-            values = a.cast(target).fill_null(0).to_numpy(zero_copy_only=False)
+            values = (
+                _as_integers(a).cast(target).fill_null(0).to_numpy(zero_copy_only=False)
+            )
             u = values.astype(np.int64 if col.kind == "int" else np.uint64).view(
                 np.uint64
             )
@@ -375,14 +377,24 @@ class KeyCodec:
         lengths = np.diff(offsets)
         out = np.zeros((n, col.width), dtype=np.uint8)
         take = np.minimum(lengths, width)
-        total = int(take.sum())
-        if total:
-            rows = np.repeat(np.arange(n), take)
-            starts = np.repeat(offsets[:-1], take)
-            within = np.arange(total) - np.repeat(np.cumsum(take) - take, take)
-            out[rows, within] = flat[starts + within]
+        # One byte position at a time: O(n) temporaries, where a flat index of
+        # every byte costs ~30 times the encoded size.
+        starts = offsets[:-1]
+        for j in range(int(take.max()) if n else 0):
+            rows = np.flatnonzero(take > j)
+            out[rows, j] = flat[starts[rows] + j]
         out[:, width:] = lengths.astype(">u4").view(np.uint8).reshape(n, 4)
         return out
+
+
+def _as_integers(a: Any) -> Any:
+    """Dates, times, timestamps and durations as their integer storage: Arrow
+    casts date32 and time32 to no integer wider than their own."""
+    import pyarrow as pa
+
+    if pa.types.is_temporal(a.type):
+        return a.view(pa.int32() if a.type.bit_width == 32 else pa.int64())
+    return a
 
 
 # --- the package ----------------------------------------------------------------
@@ -1038,18 +1050,43 @@ def commit(
 ) -> None:
     """One overwrite: ``replaced`` out, ``writer.files`` in, ``marker`` on it.
 
-    Copied in spirit from iceberg-maintenance's ``commit_swap``. A definite
-    refusal deletes what this attempt wrote; an unknown outcome keeps it, since
-    it may be the table's now.
+    Copied in spirit from iceberg-maintenance's ``commit_swap``. ``commit``
+    owns what happens to the written files, on every way out: it deletes them
+    only when the table provably does not and cannot point at them (the
+    marker is absent from a table whose head has moved past ``base``, so no
+    request of ours that asserted ``base`` can land any more), and keeps them
+    (for the orphan sweep) whenever that is not proven.
     """
-    from pyiceberg.exceptions import (
-        CommitFailedException,
-        CommitStateUnknownException,
-        ValidationException,
-    )
+    from pyiceberg.exceptions import CommitFailedException, ValidationException
 
     unavailable = _unavailable()
     last: BaseException | None = None
+    # An attempt whose request may have reached the catalog: a reset or a
+    # timeout after the POST can still land, and a later refusal is then
+    # likely our own first attempt.
+    maybe_sent = False
+
+    def settle(reason: str, cause: BaseException | None) -> None:
+        """Head moved or the commit was refused: was it us?"""
+        try:
+            table = open_table()
+        except Exception as exc:  # noqa: BLE001 - cannot tell: keep
+            writer.keep_written()
+            raise MergeConflict(
+                f"{reason}, and {name} could not be re-read ({exc}); its files"
+                " are kept and the merge starts over"
+            ) from cause
+        if landed(table, marker):
+            logger.info("Iceberg merge: %s had committed after all", name)
+            return
+        if maybe_sent and _snapshot_id(table) == base:
+            # Refused, but the table has not moved: an earlier request of
+            # ours may still be in flight.
+            writer.keep_written()
+        else:
+            writer.delete_written()
+        raise MergeConflict(f"{reason}; the merge starts over") from cause
+
     for attempt in range(1, max(attempts, 1) + 1):
         try:
             table = open_table()
@@ -1057,18 +1094,15 @@ def commit(
             last = exc
             _wait(name, attempt, attempts, backoff, exc, sleep)
             continue
+        except BaseException:
+            writer.keep_written() if maybe_sent else writer.delete_written()
+            raise
         head = _snapshot_id(table)
         if head != base:
-            if landed(table, marker):
-                logger.info("Iceberg merge: %s had committed after all", name)
-                return
-            writer.delete_written()
-            raise MergeConflict(
-                f"{name} changed while merging (snapshot {base} -> {head});"
-                " the merge starts over"
-            )
-        _without_inner_retry(table)
+            settle(f"{name} changed while merging (snapshot {base} -> {head})", None)
+            return
         try:
+            _without_inner_retry(table)
             txn = table.transaction()
             update = txn.update_snapshot(snapshot_properties={MARKER: marker})
             if replaced:
@@ -1081,25 +1115,35 @@ def commit(
                 with update.fast_append() as append:
                     for data_file in writer.files:
                         append.append_data_file(data_file)
+        except BaseException:
+            # Nothing of this attempt was sent.
+            writer.keep_written() if maybe_sent else writer.delete_written()
+            raise
+        try:
             txn.commit_transaction()
             return
         except (CommitFailedException, ValidationException) as exc:
-            writer.delete_written()
-            raise MergeConflict(f"commit to {name} refused: {exc}") from exc
-        except CommitStateUnknownException as exc:
+            settle(f"commit to {name} refused: {exc}", exc)
+            return
+        except unavailable as exc:
+            maybe_sent = True
+            last = exc
+            _wait(name, attempt, attempts, backoff, exc, sleep)
+        except Exception as exc:  # CommitStateUnknown and anything unforeseen
             try:
                 if landed(open_table(), marker):
                     return
-            except unavailable:
+            except Exception:  # noqa: BLE001, S110 - cannot tell: keep
                 pass
             writer.keep_written()
             raise MergeConflict(
-                f"the commit to {name} may or may not have landed ({exc}); its"
-                " files are kept and the merge starts over"
+                f"the commit to {name} may or may not have landed"
+                f" ({type(exc).__name__}: {exc}); its files are kept and the"
+                " merge starts over"
             ) from exc
-        except unavailable as exc:
-            last = exc
-            _wait(name, attempt, attempts, backoff, exc, sleep)
+        except BaseException:
+            writer.keep_written()
+            raise
     # The last attempt may have reached the catalog: keep what it points at.
     writer.keep_written()
     raise MergeConflict(
@@ -1322,9 +1366,10 @@ def merge_table(
         # 7. commit
         commit(open_table, plan.name, held.base, replaced, writer, marker)
     except BaseException:
-        # A commit whose outcome is unknown kept its files (``commit`` forgets
-        # their paths); every other failure left nothing a snapshot points at.
-        # A kill leaves them too: unreachable, for the orphan sweep.
+        # Before the commit nothing points at what was written. ``commit``
+        # settles its files itself on every way out and forgets their paths,
+        # so this deletes nothing it kept. A kill leaves them: unreachable,
+        # for the orphan sweep.
         writer.delete_written()
         raise
     finally:
@@ -1347,6 +1392,7 @@ def _keep(plan: TablePlan, batch: Any, row: int, matched_rows: Any) -> Any | Non
     """Which package rows of ``batch`` (starting at package row ``row``) are
     written; None for all of them."""
     import numpy as np
+    import pyarrow as pa
     import pyarrow.compute as pc
 
     keep = None
@@ -1355,6 +1401,8 @@ def _keep(plan: TablePlan, batch: Any, row: int, matched_rows: Any) -> Any | Non
         keep = ~matched_rows[row : row + n]
     if plan.drop_column and plan.drop_column in batch.schema.names:
         flag = batch.column(plan.drop_column)
+        if pa.types.is_null(flag.type):
+            flag = pa.array([False] * len(flag)) if plan.drop_is_bool else flag
         if plan.drop_is_bool:
             flagged = pc.fill_null(flag, False).to_numpy(zero_copy_only=False)
         else:
@@ -1686,6 +1734,8 @@ def _hard_deleted_ids(
     width = 0
     for batch in package.batches([column, dlt_id]):
         flag = batch.column(column)
+        if pa.types.is_null(flag.type):
+            continue  # in no file of the package: nothing flagged
         flagged = pc.fill_null(flag, False) if is_bool else flag.is_valid()
         chosen = batch.column(dlt_id).filter(flagged)
         if len(chosen):
