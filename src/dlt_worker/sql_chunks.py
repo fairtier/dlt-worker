@@ -287,7 +287,9 @@ class ByteBudgetTableLoader(TableLoader):
                 if smallest == cap:
                     self._report_clamp(size, cap, per_row, base._budget)
                 smallest = size
-            if base._smallest is None or size < base._smallest:
+            # Only what the budget lowered: a small chunk_size alone is no
+            # reason to write normalize's files in small row groups.
+            if size < cap and (base._smallest is None or size < base._smallest):
                 base._smallest = size
 
     def _convert(

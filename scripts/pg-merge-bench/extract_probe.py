@@ -133,6 +133,12 @@ def main() -> None:
     sampler.start()
     started = time.monotonic()
     rows = 0
+    if a.worker:
+        # The buffers run_pipeline holds for a sql_database run.
+        from dlt_worker.sql_chunks import writer_buffers
+
+        buffers = writer_buffers("probe")
+        buffers.__enter__()
     if a.stage == "read":
         for item in source.resources[a.table]:
             rows += getattr(item, "num_rows", None) or 1
