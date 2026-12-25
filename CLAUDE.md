@@ -74,6 +74,7 @@ src/dlt_worker/       # Application source
 tests/                # pytest test suite
   _patching.py        # What iceberg_stream.apply() does to dlt, undone after a test; every test that loads Iceberg uses it
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
+scripts/vendor-binding-fixture.sh  # vendors workspace-api's credential-binding fixture (tests/fixtures/credential_binding/) at the commit in .workspace-api-version; CI fails on drift
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
 scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory, how much of the Iceberg table each merge rewrote, and `verify` against the source; `run.sh three`: the 3-table load; the merge's cases (README "The merge"); spike.py/spike.sh: the standalone spike it was designed from (README "Spike"). Re-run the merge cases on any change to iceberg_merge.py or a pyiceberg/pyarrow/dlt bump
 ```

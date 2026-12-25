@@ -204,7 +204,27 @@ that is a file with no binding for a pipeline the poll does not list (disabled
 or deleted there), one workspace-api created from a file in the repository and
 nobody has entered credentials for since (it serves no destination for those),
 or a worker that has not reached a workspace-api 0.50.0 or later since it
-started.
+started while the file predates the binding (workspace-api renders every file
+it owns again on its own startup, so that is only until it has run once).
+
+What stays open: a credential file written before 0.50.0 carries no binding,
+and every pipeline older than that has one in the repository's history. A
+member who may both edit the pipeline in the Console and push to the
+repository can move its destination (entering any credentials there, so the
+poll vouches for the new one), then push the old file back, and the old
+credentials go to the new destination. **Rotate every `filesystem` and
+`duckdb` credential saved before workspace-api 0.50.0** and enter the new one
+in the Console; that retires the old files, and nothing then distinguishes a
+replayed file from a current one. (Such a member can already read the
+workspace's own credentials in other ways, which is why the worker does not
+pin files to the exact one workspace-api last rendered.)
+
+The shapes on both sides are pinned by workspace-api's fixture
+`tests/fixtures/credential_binding/cases.json` (the rendered pipeline file and
+the binding, per case), vendored at the commit in `.workspace-api-version` by
+`scripts/vendor-binding-fixture.sh`; CI re-fetches it and fails on drift, and
+`tests/test_credential_binding_fixture.py` reads each file with this worker's
+YAML reader and computes its destination.
 
 What this changes for existing pipelines:
 

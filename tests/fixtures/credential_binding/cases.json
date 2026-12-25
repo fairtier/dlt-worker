@@ -1,0 +1,283 @@
+[
+  {
+    "name": "filesystem s3",
+    "source_type": "filesystem",
+    "source_config": {
+      "bucket_url": "s3://bucket/prefix/",
+      "file_glob": "**/*.csv"
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://bucket/prefix/\n    file_glob: '**/*.csv'\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "bucket_url": "s3://bucket/prefix/",
+      "source_type": "filesystem"
+    }
+  },
+  {
+    "name": "filesystem tables (file upload)",
+    "source_type": "filesystem",
+    "source_config": {
+      "bucket_url": "s3://ft-acme/uploads/p1/",
+      "tables": [
+        {
+          "name": "orders",
+          "file_glob": "orders.csv"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://ft-acme/uploads/p1/\n    tables:\n        - file_glob: orders.csv\n          name: orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "bucket_url": "s3://ft-acme/uploads/p1/",
+      "source_type": "filesystem"
+    }
+  },
+  {
+    "name": "filesystem public https",
+    "source_type": "filesystem",
+    "source_config": {
+      "bucket_url": "https://data.example.org/nyc/",
+      "tables": [
+        {
+          "name": "t",
+          "files": [
+            "a.parquet"
+          ]
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: https://data.example.org/nyc/\n    tables:\n        - files:\n            - a.parquet\n          name: t\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "bucket_url": "https://data.example.org/nyc/",
+      "source_type": "filesystem"
+    }
+  },
+  {
+    "name": "duckdb attach, default and explicit query",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": "host={host} user={user} password={password} database=shop",
+      "tables": [
+        {
+          "name": "orders"
+        },
+        {
+          "name": "items",
+          "query": "SELECT * FROM src.items"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host} user={user} password={password} database=shop\n    extension: mysql\n    tables:\n        - name: orders\n        - name: items\n          query: SELECT * FROM src.items\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "host={host} user={user} password={password} database=shop",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        "",
+        "SELECT * FROM src.items"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb plural extensions with a repeat",
+    "source_type": "duckdb",
+    "source_config": {
+      "extensions": [
+        "gdrive",
+        "pdf",
+        "gdrive"
+      ],
+      "tables": [
+        {
+          "name": "inv",
+          "query": "SELECT * FROM read_pdf('gdrive://x')"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extensions:\n        - gdrive\n        - pdf\n        - gdrive\n    tables:\n        - name: inv\n          query: SELECT * FROM read_pdf('gdrive://x')\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "",
+      "extensions": [
+        "gdrive",
+        "pdf"
+      ],
+      "queries": [
+        "SELECT * FROM read_pdf('gdrive://x')"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb no attach, no tables",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "webbed"
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: webbed\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "",
+      "extensions": [
+        "webbed"
+      ],
+      "queries": [],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb multi-line query starting with a space",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": "host={host}",
+      "tables": [
+        {
+          "name": "a",
+          "query": " SELECT 1\nFROM src.a"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \" SELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "host={host}",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        " SELECT 1\nFROM src.a"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb multi-line query, every line indented",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": "host={host}",
+      "tables": [
+        {
+          "name": "a",
+          "query": "  SELECT 1\n  FROM src.a\n"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \"  SELECT 1\\n  FROM src.a\\n\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "host={host}",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        "  SELECT 1\n  FROM src.a\n"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb queries YAML 1.1 reads as something else",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": "=",
+      "tables": [
+        {
+          "name": "a",
+          "query": "\u003c\u003c"
+        },
+        {
+          "name": "b",
+          "query": "yes"
+        },
+        {
+          "name": "c",
+          "query": "1:20"
+        },
+        {
+          "name": "d",
+          "query": "0x1F"
+        },
+        {
+          "name": "e",
+          "query": "~"
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"=\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\u003c\u003c\"\n        - name: b\n          query: \"yes\"\n        - name: c\n          query: \"1:20\"\n        - name: d\n          query: \"0x1F\"\n        - name: e\n          query: \"~\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "=",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        "\u003c\u003c",
+        "yes",
+        "1:20",
+        "0x1F",
+        "~"
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb CRLF, tabs and unicode",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": "host={host}\tport=3306",
+      "tables": [
+        {
+          "name": "a",
+          "query": "SELECT 'ž'\r\nFROM src.a\u2028 "
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"host={host}\\tport=3306\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"SELECT 'ž'\\r\\nFROM src.a\\L \"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "host={host}\tport=3306",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        "SELECT 'ž'\r\nFROM src.a\u2028 "
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "duckdb null attach and query",
+    "source_type": "duckdb",
+    "source_config": {
+      "extension": "mysql",
+      "attach": null,
+      "tables": [
+        {
+          "name": "a",
+          "query": null
+        }
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: null\n    extension: mysql\n    tables:\n        - name: a\n          query: null\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "attach": "",
+      "extensions": [
+        "mysql"
+      ],
+      "queries": [
+        ""
+      ],
+      "source_type": "duckdb"
+    }
+  },
+  {
+    "name": "sql_database: no binding",
+    "source_type": "sql_database",
+    "source_config": {
+      "tables": [
+        "orders"
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    tables:\n        - orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": null
+  }
+]
