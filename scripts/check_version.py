@@ -18,7 +18,6 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROJECT = "dlt-worker"
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -29,9 +28,12 @@ def parse(version: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+PROJECT: str = PYPROJECT["name"]
+
+
 def pyproject_version() -> str:
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    return data["project"]["version"]
+    return PYPROJECT["version"]
 
 
 def lock_version() -> str:
