@@ -6,7 +6,7 @@
       "bucket_url": "s3://bucket/prefix/",
       "file_glob": "**/*.csv"
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://bucket/prefix/\n    file_glob: '**/*.csv'\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://bucket/prefix/\n    file_glob: '**/*.csv'\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "bucket_url": "s3://bucket/prefix/",
       "source_type": "filesystem"
@@ -24,7 +24,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://ft-acme/uploads/p1/\n    tables:\n        - file_glob: orders.csv\n          name: orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: s3://ft-acme/uploads/p1/\n    tables:\n        - file_glob: orders.csv\n          name: orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "bucket_url": "s3://ft-acme/uploads/p1/",
       "source_type": "filesystem"
@@ -44,7 +44,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: https://data.example.org/nyc/\n    tables:\n        - files:\n            - a.parquet\n          name: t\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: filesystem\nsource_config:\n    bucket_url: https://data.example.org/nyc/\n    tables:\n        - files:\n            - a.parquet\n          name: t\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "bucket_url": "https://data.example.org/nyc/",
       "source_type": "filesystem"
@@ -66,7 +66,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host} user={user} password={password} database=shop\n    extension: mysql\n    tables:\n        - name: orders\n        - name: items\n          query: SELECT * FROM src.items\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host} user={user} password={password} database=shop\n    extension: mysql\n    tables:\n        - name: orders\n        - name: items\n          query: SELECT * FROM src.items\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "host={host} user={user} password={password} database=shop",
       "extensions": [
@@ -95,7 +95,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extensions:\n        - gdrive\n        - pdf\n        - gdrive\n    tables:\n        - name: inv\n          query: SELECT * FROM read_pdf('gdrive://x')\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extensions:\n        - gdrive\n        - pdf\n        - gdrive\n    tables:\n        - name: inv\n          query: SELECT * FROM read_pdf('gdrive://x')\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "",
       "extensions": [
@@ -114,7 +114,7 @@
     "source_config": {
       "extension": "webbed"
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: webbed\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: webbed\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "",
       "extensions": [
@@ -137,7 +137,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \" SELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \" SELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "host={host}",
       "extensions": [
@@ -162,7 +162,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \"  SELECT 1\\n  FROM src.a\\n\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: host={host}\n    extension: mysql\n    tables:\n        - name: a\n          query: \"  SELECT 1\\n  FROM src.a\\n\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "host={host}",
       "extensions": [
@@ -203,7 +203,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"=\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\u003c\u003c\"\n        - name: b\n          query: \"yes\"\n        - name: c\n          query: \"1:20\"\n        - name: d\n          query: \"0x1F\"\n        - name: e\n          query: \"~\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"=\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\u003c\u003c\"\n        - name: b\n          query: \"yes\"\n        - name: c\n          query: \"1:20\"\n        - name: d\n          query: \"0x1F\"\n        - name: e\n          query: \"~\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "=",
       "extensions": [
@@ -232,7 +232,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"host={host}\\tport=3306\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"SELECT 'ž'\\r\\nFROM src.a\\L \"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: \"host={host}\\tport=3306\"\n    extension: mysql\n    tables:\n        - name: a\n          query: \"SELECT 'ž'\\r\\nFROM src.a\\L \"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "host={host}\tport=3306",
       "extensions": [
@@ -257,7 +257,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: null\n    extension: mysql\n    tables:\n        - name: a\n          query: null\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    attach: null\n    extension: mysql\n    tables:\n        - name: a\n          query: null\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "",
       "extensions": [
@@ -281,7 +281,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\\LSELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: duckdb\nsource_config:\n    extension: mysql\n    tables:\n        - name: a\n          query: \"\\LSELECT 1\\nFROM src.a\"\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": {
       "attach": "",
       "extensions": [
@@ -318,7 +318,7 @@
         }
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: rest_api\nsource_config:\n    client:\n        base_url: https://example.com\n        headers:\n            \"1:20\": t\n            \"\u003c\u003c\": a\n            \"=\": b\n            x:\n                \"\u003c\u003c\": c\n            \"yes\": \"y\"\n    resources:\n        - endpoint:\n            path: r\n          name: r\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: rest_api\nsource_config:\n    client:\n        base_url: https://example.com\n        headers:\n            \"1:20\": t\n            \"\u003c\u003c\": a\n            \"=\": b\n            x:\n                \"\u003c\u003c\": c\n            \"yes\": \"y\"\n    resources:\n        - endpoint:\n            path: r\n          name: r\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": null
   },
   {
@@ -329,7 +329,7 @@
         "orders"
       ]
     },
-    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\nid: 00000000-0000-4000-8000-000000000001\nname: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    tables:\n        - orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    tables:\n        - orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": null
   }
 ]

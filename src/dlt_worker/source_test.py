@@ -47,6 +47,11 @@ _LABEL_PREFIX = f"Pipeline {_LABEL!r}: "
 def probe_source(test: SourceTest) -> SourceTestReport:
     """Run one probe and return its report. Never raises."""
     try:
+        if test.source_type in ("duckdb", "sql_database"):
+            # A run's first check, so a test refuses what a run would.
+            from dlt_worker import source_config_check
+
+            source_config_check.check(test.source_type, test.source_config)
         if test.source_type == "duckdb":
             message, details = _probe_duckdb(test)
         elif test.source_type == "sql_database":
@@ -214,9 +219,10 @@ def _probe_sql_database(test: SourceTest) -> tuple[str, list[str]]:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
             inspector = inspect(conn)
-            schema = test.source_config.get("schema") or None
-            existing = set(inspector.get_table_names(schema=schema)) | set(
-                inspector.get_view_names(schema=schema)
+            # The default schema, as a run reads it: sql_database takes no
+            # schema setting (source_config_check refuses one).
+            existing = set(inspector.get_table_names()) | set(
+                inspector.get_view_names()
             )
     finally:
         engine.dispose()

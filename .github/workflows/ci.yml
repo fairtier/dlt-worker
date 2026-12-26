@@ -58,12 +58,13 @@ jobs:
       - name: ty check
         run: uv run ty check
 
-      # The shared credential-binding fixture must match workspace-api at the
-      # pin in .workspace-api-version: re-fetch and fail on any difference.
-      - name: credential-binding fixture matches the pin
+      # The shared credential-binding fixture and the pipeline schema must
+      # match workspace-api at the pin in .workspace-api-version: re-fetch and
+      # fail on any difference.
+      - name: workspace-api fixture and schema match the pin
         run: |
-          scripts/vendor-binding-fixture.sh
-          git diff --exit-code -- tests/fixtures/credential_binding
+          scripts/vendor-workspace-api.sh
+          git diff --exit-code -- tests/fixtures/credential_binding src/dlt_worker/schemas/workspace_pipeline.schema.json
 
   test:
     name: Test

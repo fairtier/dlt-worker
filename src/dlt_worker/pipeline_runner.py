@@ -23,6 +23,7 @@ from dlt_worker import (
     pgurl,
     rest_api_config,
     scrub,
+    source_config_check,
     telemetry,
 )
 from dlt_worker.api_client import PipelineConfig, PipelineRunReport, RunWarning
@@ -275,6 +276,11 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                 # Refused before anything is built: no dlt pipeline, no state,
                 # no request. The message says what to change.
                 fallbacks = paginator_fallback.FallbackWatch(_prepare_rest_api(cfg))
+            else:
+                # The other source types, against workspace-api's published
+                # schema: a key the worker does not read is refused, not
+                # ignored (source_config_check).
+                source_config_check.check(cfg.source_type, cfg.source_config)
 
             # destination="filesystem" writes Iceberg files to S3; unrelated to
             # source_type="filesystem" which *reads* files from S3.

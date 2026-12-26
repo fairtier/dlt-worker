@@ -2,7 +2,7 @@
 
 For each case workspace-api renders a pipeline file and binds the credentials
 to a destination (tests/fixtures/credential_binding/cases.json, vendored by
-scripts/vendor-binding-fixture.sh). The worker must read the file back to the
+scripts/vendor-workspace-api.sh). The worker must read the file back to the
 same source_config with its own YAML reader, and compute the same destination
 from it: otherwise a pipeline is skipped, or every run of it refused.
 """

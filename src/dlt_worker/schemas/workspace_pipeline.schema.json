@@ -1,0 +1,2478 @@
+{
+  "type": "object",
+  "properties": {
+    "display_name": {
+      "type": "string",
+      "description": "What the Console shows; the one name a rename changes."
+    },
+    "dlt_name": {
+      "type": "string",
+      "description": "The name dlt keeps the pipeline's load state under, incremental cursors included. The workspace writes it when the pipeline is created or taken from a file and it never changes: changing it is refused, and a file without it runs under its display name, as a file written before it did.",
+      "pattern": "^[^ \\x00-\\x1f\\x7f\"%*./:\u003c\u003e?\\\\{|}]([^\\x00-\\x1f\\x7f\"%*./:\u003c\u003e?\\\\{|}]*[^ \\x00-\\x1f\\x7f\"%*./:\u003c\u003e?\\\\{|}])?$",
+      "not": {
+        "pattern": "^([Aa][Uu][Xx]|[Cc][Ll][Oo][Cc][Kk]\\$|[Cc][Oo][Mm]0|[Cc][Oo][Mm]1|[Cc][Oo][Mm]2|[Cc][Oo][Mm]3|[Cc][Oo][Mm]4|[Cc][Oo][Mm]5|[Cc][Oo][Mm]6|[Cc][Oo][Mm]7|[Cc][Oo][Mm]8|[Cc][Oo][Mm]9|[Cc][Oo][Mm]²|[Cc][Oo][Mm]³|[Cc][Oo][Mm]¹|[Cc][Oo][Nn]|[Ll][Pp][Tt]0|[Ll][Pp][Tt]1|[Ll][Pp][Tt]2|[Ll][Pp][Tt]3|[Ll][Pp][Tt]4|[Ll][Pp][Tt]5|[Ll][Pp][Tt]6|[Ll][Pp][Tt]7|[Ll][Pp][Tt]8|[Ll][Pp][Tt]9|[Ll][Pp][Tt]²|[Ll][Pp][Tt]³|[Ll][Pp][Tt]¹|[Nn][Uu][Ll]|[Pp][Rr][Nn])$"
+      }
+    },
+    "connection": {
+      "type": "string",
+      "description": "The name of the workspace connection whose Google sign-in the pipeline uses.",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "source_type": {
+      "type": "string",
+      "description": "What the pipeline reads; it decides the shape of source_config, and cannot change from a file.",
+      "enum": [
+        "rest_api",
+        "sql_database",
+        "filesystem",
+        "google_sheets",
+        "duckdb",
+        "file_upload"
+      ]
+    },
+    "source_config": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "The source's settings, in the shape of source_type. Never a secret."
+    },
+    "dataset_name": {
+      "type": "string",
+      "description": "The namespace the tables are written to.",
+      "minLength": 1
+    },
+    "schedule": {
+      "type": "string",
+      "description": "A cron expression the worker runs the pipeline on; absent: manual only."
+    },
+    "write_disposition": {
+      "type": "string",
+      "description": "How a run writes its rows; absent means append.",
+      "enum": [
+        "append",
+        "replace",
+        "merge"
+      ]
+    },
+    "merge_strategy": {
+      "type": "string",
+      "description": "dlt's merge strategy, for write_disposition: merge.",
+      "enum": [
+        "delete-insert",
+        "upsert",
+        "insert-only",
+        "scd2"
+      ]
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Whether the schedule runs."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "rest_api.AnyValue": {
+      "if": {
+        "type": "object",
+        "required": [
+          "$secret"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/rest_api.SecretRef"
+      },
+      "else": {
+        "items": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "additionalProperties": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        }
+      }
+    },
+    "rest_api.ApiKeyAuthConfig": {
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        },
+        "location": {
+          "type": "string",
+          "enum": [
+            "header",
+            "cookie",
+            "query",
+            "param"
+          ]
+        },
+        "name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "type": {
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
+          ]
+        }
+      },
+      "required": [
+        "api_key",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.Auth": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "bearer"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.BearerTokenAuthConfig"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "api_key"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.ApiKeyAuthConfig"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "http_basic"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.HttpBasicAuthConfig"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "oauth2_client_credentials"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.OAuth2ClientCredentialsConfig"
+          }
+        }
+      ]
+    },
+    "rest_api.BearerTokenAuthConfig": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
+          ]
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.ClientConfig": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/rest_api.Auth"
+        },
+        "base_url": {
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f]+$"
+        },
+        "headers": {
+          "$ref": "#/$defs/rest_api.Headers"
+        },
+        "paginator": {
+          "$ref": "#/$defs/rest_api.Paginator"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.Endpoint": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/rest_api.Auth"
+        },
+        "data": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "data_selector": {
+          "type": "string"
+        },
+        "headers": {
+          "$ref": "#/$defs/rest_api.Headers"
+        },
+        "incremental": {
+          "$ref": "#/$defs/rest_api.IncrementalConfig"
+        },
+        "json": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.AnyValue"
+          }
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "paginator": {
+          "$ref": "#/$defs/rest_api.Paginator"
+        },
+        "params": {
+          "$ref": "#/$defs/rest_api.Params"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+        },
+        "response_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.ResponseActionDict"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.EndpointResource": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "endpoint": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.Endpoint"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+              }
+            }
+          ]
+        },
+        "include_from_parent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.StringOrSecret"
+          }
+        },
+        "max_table_nesting": {
+          "type": "integer"
+        },
+        "merge_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+        },
+        "nested_hints": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.TResourceNestedHints"
+          }
+        },
+        "parallelized": {
+          "type": "boolean"
+        },
+        "parent_table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.TTableReferenceInline"
+          }
+        },
+        "schema_contract": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.TSchemaContractDict"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "type": "string",
+                "enum": [
+                  "evolve",
+                  "discard_value",
+                  "freeze",
+                  "discard_row"
+                ]
+              }
+            }
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "write_disposition": {
+          "$ref": "#/$defs/rest_api.WriteDisposition"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.EndpointResourceBase": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "endpoint": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.Endpoint"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+              }
+            }
+          ]
+        },
+        "include_from_parent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.StringOrSecret"
+          }
+        },
+        "max_table_nesting": {
+          "type": "integer"
+        },
+        "merge_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "nested_hints": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.TResourceNestedHints"
+          }
+        },
+        "parallelized": {
+          "type": "boolean"
+        },
+        "parent_table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.TTableReferenceInline"
+          }
+        },
+        "schema_contract": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.TSchemaContractDict"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "type": "string",
+                "enum": [
+                  "evolve",
+                  "discard_value",
+                  "freeze",
+                  "discard_row"
+                ]
+              }
+            }
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "write_disposition": {
+          "$ref": "#/$defs/rest_api.WriteDisposition"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.HeaderCursorPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "cursor_key": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "cursor_param": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.HeaderLinkPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "links_next_key": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.Headers": {
+      "type": "object",
+      "patternProperties": {
+        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])(AUTH|AUTh|AUth|Auth|auth)($|[-_.])|(^|[-_.])(AUTh|AUth|Auth|auth)[A-Z]|[a-z]A(UTH|UTh|Uth|uth)($|[-_.])|[a-z]A(UTh|Uth|uth)[A-Z]": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/rest_api.StringOrSecret"
+      },
+      "propertyNames": {
+        "not": {
+          "pattern": "[\\x00-\\x1f\\x7f]"
+        }
+      }
+    },
+    "rest_api.HttpBasicAuthConfig": {
+      "type": "object",
+      "properties": {
+        "password": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        },
+        "type": {
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
+          ]
+        },
+        "username": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        }
+      },
+      "required": [
+        "password",
+        "type",
+        "username"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.IncrementalConfig": {
+      "type": "object",
+      "properties": {
+        "allow_external_schedulers": {
+          "type": "boolean"
+        },
+        "cursor_path": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "end_param": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "end_value": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "initial_value": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "lag": {
+          "type": "number"
+        },
+        "last_value_func": {
+          "type": "string",
+          "enum": [
+            "min",
+            "max"
+          ]
+        },
+        "on_cursor_value_missing": {
+          "type": "string",
+          "enum": [
+            "raise",
+            "include",
+            "exclude"
+          ]
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "range_end": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "range_start": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "row_order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "start_param": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.IncrementalParamConfig": {
+      "type": "object",
+      "properties": {
+        "allow_external_schedulers": {
+          "type": "boolean"
+        },
+        "cursor_path": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "end_value": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "initial_value": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "lag": {
+          "type": "number"
+        },
+        "last_value_func": {
+          "type": "string",
+          "enum": [
+            "min",
+            "max"
+          ]
+        },
+        "on_cursor_value_missing": {
+          "type": "string",
+          "enum": [
+            "raise",
+            "include",
+            "exclude"
+          ]
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "range_end": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "range_start": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "row_order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "type": {
+          "enum": [
+            "resolve",
+            "incremental"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.JSONLinkPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "next_url_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.JSONResponseCursorPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "cursor_body_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "cursor_param": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "cursor_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "has_more_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "stop_after_empty_page": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.OAuth2ClientCredentialsConfig": {
+      "type": "object",
+      "properties": {
+        "access_token": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        },
+        "access_token_request_data": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.AnyValue"
+          }
+        },
+        "access_token_url": {
+          "type": "string",
+          "pattern": "^[^\\x00-\\x20\\x7f]+$"
+        },
+        "client_id": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "client_secret": {
+          "$ref": "#/$defs/rest_api.SecretRef"
+        },
+        "default_token_expiration": {
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "bearer",
+            "api_key",
+            "http_basic",
+            "oauth2_client_credentials"
+          ]
+        }
+      },
+      "required": [
+        "access_token_url",
+        "client_id",
+        "client_secret",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.OffsetPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "has_more_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "limit_body_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "limit_param": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "maximum_offset": {
+          "type": [
+            "null",
+            "number"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "offset": {
+          "type": [
+            "null",
+            "number"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "offset_body_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "offset_param": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "stop_after_empty_page": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "total_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "limit",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.PageNumberPaginatorConfig": {
+      "type": "object",
+      "properties": {
+        "base_page": {
+          "type": [
+            "null",
+            "number"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "has_more_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "maximum_page": {
+          "type": [
+            "null",
+            "number"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "page": {
+          "type": [
+            "null",
+            "number"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "page_body_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "page_param": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "stop_after_empty_page": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "total_path": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.Paginator": {
+      "type": [
+        "object",
+        "string"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "enum": [
+              "json_link",
+              "header_link",
+              "header_cursor",
+              "auto",
+              "single_page",
+              "cursor",
+              "page_number"
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object"
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "json_link",
+                  "header_link",
+                  "header_cursor",
+                  "auto",
+                  "single_page",
+                  "cursor",
+                  "offset",
+                  "page_number"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "auto"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.PaginatorTypeConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "single_page"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.PaginatorTypeConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "json_link"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.JSONLinkPaginatorConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "header_link"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.HeaderLinkPaginatorConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "header_cursor"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.HeaderCursorPaginatorConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "cursor"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.JSONResponseCursorPaginatorConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "offset"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.OffsetPaginatorConfig"
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "page_number"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.PageNumberPaginatorConfig"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "rest_api.PaginatorTypeConfig": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "json_link",
+            "json_response",
+            "header_link",
+            "header_cursor",
+            "auto",
+            "single_page",
+            "cursor",
+            "offset",
+            "page_number"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.ParamBinding": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "resolve",
+            "incremental"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "resolve"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.ResolveParamConfig"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "incremental"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.IncrementalParamConfig"
+          }
+        }
+      ]
+    },
+    "rest_api.Params": {
+      "type": "object",
+      "patternProperties": {
+        "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$|^[Cc][Oo][Oo][Kk][Ii][Ee]$|[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|(^|[-_.])(AUTH|AUTh|AUth|Auth|auth)($|[-_.])|(^|[-_.])(AUTh|AUth|Auth|auth)[A-Z]|[a-z]A(UTH|UTh|Uth|uth)($|[-_.])|[a-z]A(UTh|Uth|uth)[A-Z]": {
+          "if": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "resolve",
+                  "incremental"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.ParamBinding"
+          },
+          "else": {
+            "$ref": "#/$defs/rest_api.SecretRef"
+          }
+        }
+      },
+      "additionalProperties": {
+        "if": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "resolve",
+                "incremental"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        "then": {
+          "$ref": "#/$defs/rest_api.ParamBinding"
+        },
+        "else": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        }
+      },
+      "propertyNames": {
+        "not": {
+          "pattern": "[\\x00-\\x1f\\x7f]"
+        }
+      }
+    },
+    "rest_api.ResolveParamConfig": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "resource": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "resolve",
+            "incremental"
+          ]
+        }
+      },
+      "required": [
+        "field",
+        "resource",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.ResourceDefaults": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/rest_api.Endpoint"
+        },
+        "include_from_parent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.StringOrSecret"
+          }
+        },
+        "max_table_nesting": {
+          "type": "integer"
+        },
+        "merge_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "nested_hints": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.TResourceNestedHints"
+          }
+        },
+        "parallelized": {
+          "type": "boolean"
+        },
+        "parent_table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.TTableReferenceInline"
+          }
+        },
+        "schema_contract": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.TSchemaContractDict"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "type": "string",
+                "enum": [
+                  "evolve",
+                  "discard_value",
+                  "freeze",
+                  "discard_row"
+                ]
+              }
+            }
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.ResponseActionDict": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "content": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "status_code": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "number"
+              },
+              "then": {
+                "type": "integer"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.StringOrSecret"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.SecretRef": {
+      "type": "object",
+      "properties": {
+        "$secret": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+        }
+      },
+      "description": "A reference to a secret of the pipeline: {\"$secret\": \"\u003cname\u003e\"}.",
+      "required": [
+        "$secret"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.StringOrSecret": {
+      "type": [
+        "object",
+        "string"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "type": "object"
+          },
+          "then": {
+            "$ref": "#/$defs/rest_api.SecretRef"
+          }
+        }
+      ]
+    },
+    "rest_api.TMergeDispositionDict": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "const": "merge"
+        },
+        "strategy": {
+          "enum": [
+            "upsert",
+            "insert-only"
+          ]
+        }
+      },
+      "required": [
+        "disposition"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.TReplaceDispositionDict": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "const": "replace"
+        },
+        "exclude_resource_state": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "disposition"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.TResourceNestedHints": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "$ref": "#/$defs/rest_api.AnyValue"
+        },
+        "merge_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "parent_table_name": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "primary_key": {
+          "type": [
+            "array",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.TTableReferenceInline"
+          }
+        },
+        "schema_contract": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.TSchemaContractDict"
+              }
+            },
+            {
+              "if": {
+                "type": "string"
+              },
+              "then": {
+                "type": "string",
+                "enum": [
+                  "evolve",
+                  "discard_value",
+                  "freeze",
+                  "discard_row"
+                ]
+              }
+            }
+          ]
+        },
+        "write_disposition": {
+          "$ref": "#/$defs/rest_api.WriteDisposition"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.TSchemaContractDict": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
+          ]
+        },
+        "data_type": {
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
+          ]
+        },
+        "tables": {
+          "type": "string",
+          "enum": [
+            "evolve",
+            "discard_value",
+            "freeze",
+            "discard_row"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.TTableReferenceInline": {
+      "type": "object",
+      "properties": {
+        "cardinality": {
+          "type": "string",
+          "enum": [
+            "zero_to_one",
+            "one_to_zero",
+            "zero_to_many",
+            "many_to_zero",
+            "one_to_many",
+            "many_to_one",
+            "one_to_one",
+            "many_to_many"
+          ]
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.StringOrSecret"
+          }
+        },
+        "label": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "referenced_columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rest_api.StringOrSecret"
+          }
+        },
+        "referenced_table": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        },
+        "table": {
+          "$ref": "#/$defs/rest_api.StringOrSecret"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rest_api.TUpsertStrategyDict": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "enum": [
+            "skip",
+            "append",
+            "replace",
+            "merge"
+          ]
+        },
+        "extra_placeholders": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/rest_api.AnyValue"
+          }
+        },
+        "row_version_column_name": {
+          "type": "string"
+        },
+        "skip_unchanged_rows": {
+          "type": "boolean"
+        },
+        "source_filter": {
+          "type": "string"
+        },
+        "strategy": {
+          "const": "upsert"
+        }
+      },
+      "required": [
+        "disposition",
+        "strategy"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.TWriteDispositionDict": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "enum": [
+            "skip",
+            "append",
+            "replace",
+            "merge"
+          ]
+        }
+      },
+      "required": [
+        "disposition"
+      ],
+      "additionalProperties": false
+    },
+    "rest_api.WriteDisposition": {
+      "type": [
+        "object",
+        "string"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "enum": [
+              "skip",
+              "append",
+              "replace",
+              "merge"
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object"
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "disposition": {
+                "enum": [
+                  "skip",
+                  "append",
+                  "replace",
+                  "merge"
+                ]
+              }
+            },
+            "required": [
+              "disposition"
+            ],
+            "if": {
+              "properties": {
+                "disposition": {
+                  "const": "merge"
+                },
+                "strategy": {
+                  "const": "upsert"
+                }
+              },
+              "required": [
+                "disposition",
+                "strategy"
+              ]
+            },
+            "then": {
+              "$ref": "#/$defs/rest_api.TUpsertStrategyDict"
+            },
+            "else": {
+              "if": {
+                "properties": {
+                  "disposition": {
+                    "const": "merge"
+                  }
+                },
+                "required": [
+                  "disposition"
+                ]
+              },
+              "then": {
+                "$ref": "#/$defs/rest_api.TMergeDispositionDict"
+              },
+              "else": {
+                "if": {
+                  "properties": {
+                    "disposition": {
+                      "const": "replace"
+                    }
+                  },
+                  "required": [
+                    "disposition"
+                  ]
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.TReplaceDispositionDict"
+                },
+                "else": {
+                  "$ref": "#/$defs/rest_api.TWriteDispositionDict"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "source_config.duckdb": {
+      "type": "object",
+      "properties": {
+        "extension": {
+          "description": "The extension to load.",
+          "enum": [
+            "gdrive",
+            "httpfs",
+            "mssql",
+            "mysql",
+            "pdf",
+            "webbed",
+            "",
+            null
+          ]
+        },
+        "extensions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "gdrive",
+              "httpfs",
+              "mssql",
+              "mysql",
+              "pdf",
+              "webbed"
+            ]
+          },
+          "description": "The extensions to load, in order, when one reads another's filesystem (a PDF in Drive: [gdrive, pdf]). Not with extension."
+        },
+        "attach": {
+          "type": "string",
+          "description": "An ATTACH template; its {placeholders} are filled from the credentials' attach_params."
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "query": {
+                "type": "string",
+                "description": "The read the table is loaded from; required without attach."
+              },
+              "cursor_column": {
+                "type": "string",
+                "description": "A plain column whose highest loaded value the next run starts after.",
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "initial_value": true,
+              "primary_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "description": "A source DuckDB reads through one of its extensions: a MySQL or SQL Server database, PDFs, web pages, Google Drive.",
+      "required": [
+        "tables"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "extension": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "extension"
+          ]
+        },
+        {
+          "properties": {
+            "extensions": {
+              "type": "array",
+              "minItems": 1
+            }
+          },
+          "required": [
+            "extensions"
+          ]
+        }
+      ]
+    },
+    "source_config.file_upload": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "file": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._ -]{0,199}$",
+                "allOf": [
+                  {
+                    "pattern": ".(\\.[Cc][Ss][Vv]|\\.[Jj][Ss][Oo][Nn][Ll]|\\.[Nn][Dd][Jj][Ss][Oo][Nn]|\\.[Pp][Aa][Rr][Qq][Uu][Ee][Tt]|\\.[Tt][Ss][Vv])$"
+                  }
+                ]
+              },
+              "size_bytes": {
+                "type": "integer"
+              },
+              "uploaded_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "file"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "description": "Files uploaded through the Console. Its file is rendered as the filesystem source the worker reads, over the pipeline's own uploads prefix; the list is the Console's to keep.",
+      "additionalProperties": false
+    },
+    "source_config.filesystem": {
+      "type": "object",
+      "properties": {
+        "bucket_url": {
+          "type": "string",
+          "description": "The bucket and prefix the files are under (s3://, gs://, az://, r2://, …), or a public http(s) URL.",
+          "pattern": "^([Aa][Bb][Ff][Ss]|[Aa][Bb][Ff][Ss][Ss]|[Aa][Zz]|[Gg][Cc][Ss]|[Gg][Ss]|[Hh][Tt][Tt][Pp]|[Hh][Tt][Tt][Pp][Ss]|[Rr]2|[Ss]3|[Ss]3[Aa])://."
+        },
+        "file_glob": {
+          "type": "string",
+          "description": "Without tables: the files to list, relative to bucket_url.",
+          "not": {
+            "pattern": "^/|://|(^|/)\\.\\.(/|$)"
+          }
+        },
+        "tables": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file_glob": {
+                "type": "string",
+                "description": "The files of this table, relative to bucket_url; the extension picks the reader.",
+                "not": {
+                  "pattern": "^/|://|(^|/)\\.\\.(/|$)"
+                }
+              },
+              "files": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "The objects to read, by key: required when bucket_url is http(s), which cannot be listed."
+              }
+            },
+            "description": "One table, read from the files its glob matches (or, over http(s), the files it names).",
+            "additionalProperties": false
+          }
+        }
+      },
+      "description": "Files in an object store or on a public web host (dlt's filesystem source).",
+      "required": [
+        "bucket_url"
+      ],
+      "additionalProperties": false
+    },
+    "source_config.google_sheets": {
+      "type": "object",
+      "properties": {
+        "spreadsheet_url_or_id": {
+          "type": "string",
+          "description": "The spreadsheet's URL or id.",
+          "minLength": 1
+        },
+        "range_names": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "description": "Tabs, A1 ranges or named ranges, one table each; every tab when absent."
+        }
+      },
+      "description": "A Google spreadsheet; the sign-in is the pipeline's connection or its credentials.",
+      "required": [
+        "spreadsheet_url_or_id"
+      ],
+      "additionalProperties": false
+    },
+    "source_config.rest_api": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/rest_api.ClientConfig"
+        },
+        "resource_defaults": {
+          "$ref": "#/$defs/rest_api.ResourceDefaults"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": [
+              "object",
+              "string"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "type": "object"
+                },
+                "then": {
+                  "$ref": "#/$defs/rest_api.EndpointResource"
+                }
+              },
+              {
+                "if": {
+                  "type": "string"
+                },
+                "then": {
+                  "pattern": "^[^\\x00-\\x20\\x7f{]([^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f])?$"
+                }
+              }
+            ]
+          },
+          "minItems": 1
+        }
+      },
+      "title": "rest_api source_config (a dlt RESTAPIConfig)",
+      "description": "A dlt RESTAPIConfig, with FairTier's restrictions (workspace-api docs/pipeline-sources.md).",
+      "required": [
+        "client",
+        "resources"
+      ],
+      "additionalProperties": false
+    },
+    "source_config.sql_database": {
+      "type": "object",
+      "properties": {
+        "tables": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The tables to load in full on every run; every table when absent. Ignored when tables_config is set."
+        },
+        "tables_config": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "incremental": {
+                "type": "object",
+                "properties": {
+                  "cursor_path": {
+                    "type": "string",
+                    "description": "The column whose highest loaded value the next run starts after.",
+                    "minLength": 1
+                  },
+                  "initial_value": {
+                    "description": "Where the first run starts."
+                  }
+                },
+                "required": [
+                  "cursor_path"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          },
+          "description": "The tables to load, each optionally incremental."
+        },
+        "backend": {
+          "description": "How rows are read. Absent or null means sqlalchemy, for good; a new pipeline is created with pyarrow.",
+          "enum": [
+            "sqlalchemy",
+            "pyarrow",
+            null
+          ]
+        },
+        "chunk_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "At most this many rows per chunk; dlt's default when absent.",
+          "minimum": 1
+        }
+      },
+      "description": "A PostgreSQL database (dlt's sql_database source); the connection string is a credential.",
+      "additionalProperties": false
+    }
+  },
+  "title": "FairTier pipeline definition",
+  "description": "A FairTier workspace's pipelines/\u003cname\u003e.yaml file. The file's path is its name (lower-case letters, digits and -), and the workspace refuses a file this schema accepts only for what a schema cannot check: names of things the workspace must have, reserved names, and the checks listed in the workspace-api README.",
+  "required": [
+    "source_type",
+    "dataset_name",
+    "enabled"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "rest_api"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "merge_strategy": {
+            "enum": [
+              "insert-only",
+              "upsert"
+            ]
+          },
+          "source_config": {
+            "$ref": "#/$defs/source_config.rest_api"
+          }
+        },
+        "required": [
+          "source_config"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "sql_database"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source_config": {
+            "$ref": "#/$defs/source_config.sql_database"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "filesystem"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source_config": {
+            "$ref": "#/$defs/source_config.filesystem"
+          }
+        },
+        "required": [
+          "source_config"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "google_sheets"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source_config": {
+            "$ref": "#/$defs/source_config.google_sheets"
+          }
+        },
+        "required": [
+          "source_config"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "duckdb"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source_config": {
+            "$ref": "#/$defs/source_config.duckdb"
+          }
+        },
+        "required": [
+          "source_config"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_type": {
+            "const": "file_upload"
+          }
+        },
+        "required": [
+          "source_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source_config": {
+            "$ref": "#/$defs/source_config.file_upload"
+          }
+        }
+      }
+    }
+  ]
+}
