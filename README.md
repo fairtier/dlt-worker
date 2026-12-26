@@ -900,7 +900,7 @@ Besides `/healthz` and structured logs, the worker emits OpenTelemetry traces an
 
 ## Development
 
-Requires Python 3.12+ and [uv](https://github.com/astral-sh/uv).
+Requires [uv](https://github.com/astral-sh/uv); it runs the Python in `.python-version`, the one the image ships.
 
 ```bash
 # Install dependencies
