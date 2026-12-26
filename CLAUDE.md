@@ -83,4 +83,5 @@ scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database p
 ## CI/CD
 
 - **CI**: GitHub Actions runs `ruff check`, `ruff format`, `ty check`, and `pytest` on push to master and PRs; on master a separate job publishes a coverage badge to the `gh-pages` branch
-- **Release**: Tag `v*` triggers Docker build + push to GHCR (linux/amd64 + linux/arm64)
+- **Release**: Tag `v*` triggers Docker build + push to GHCR (linux/amd64 + linux/arm64). `pyproject.toml`'s `version` is the one source of the version (the image reports it as telemetry's `service.version`): bump it and `uv.lock` (`uv lock`) in a PR, merge, then tag that commit `v<version>`. `scripts/check_version.py` refuses a tag that differs (release.yml, before anything is built) and, in CI, a version below the newest `v*` tag
+- **Python version**: `.python-version` is the one source; uv runs lint and tests on it, and CI fails unless every `FROM python:` in the Dockerfile is the same minor (Dependabot bumps the FROM only, so move both in its PR)
