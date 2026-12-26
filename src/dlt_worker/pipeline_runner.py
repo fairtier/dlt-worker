@@ -264,6 +264,12 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
     ):
         try:
             fallbacks: paginator_fallback.FallbackWatch | None = None
+            if cfg.source_type != "rest_api":
+                # The other source types, against workspace-api's published
+                # schema: a key the worker does not read is refused, not
+                # ignored (source_config_check). First, so a misspelt
+                # bucket_url is named as such, not as a moved destination.
+                source_config_check.check(cfg.source_type, cfg.source_config)
             # Before anything is built: a credential goes only to the
             # destination it was saved for, whatever the repo file says.
             credential_binding.check(
@@ -276,11 +282,6 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
                 # Refused before anything is built: no dlt pipeline, no state,
                 # no request. The message says what to change.
                 fallbacks = paginator_fallback.FallbackWatch(_prepare_rest_api(cfg))
-            else:
-                # The other source types, against workspace-api's published
-                # schema: a key the worker does not read is refused, not
-                # ignored (source_config_check).
-                source_config_check.check(cfg.source_type, cfg.source_config)
 
             # destination="filesystem" writes Iceberg files to S3; unrelated to
             # source_type="filesystem" which *reads* files from S3.

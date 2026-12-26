@@ -163,8 +163,8 @@ is checked against workspace-api's published pipeline schema
 (`src/dlt_worker/schemas/workspace_pipeline.schema.json`, its
 `source_config.<type>` part; [`source_config_check.py`](./src/dlt_worker/source_config_check.py)).
 Each source type takes exactly the keys this worker reads for it, so a key
-the schema does not name, at any depth (`sql_database`'s `schema`, a table's
-`primary_key`, a misspelt `file_glob`), fails the run before anything
+the schema does not name, at any depth (`sql_database`'s `schema`, a `sql_database`
+table's `primary_key`, a misspelt `file_glob`), fails the run before anything
 connects, with the key in the message. Only keys are checked here; values
 stay the builders' to check, as listed above (the worker takes some values the
 workspace's schema does not, such as a DuckDB extension linked into its

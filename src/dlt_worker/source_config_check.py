@@ -53,10 +53,12 @@ def _validators() -> dict[str, Any]:
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     out: dict[str, Any] = {}
-    for key, sub in schema["$defs"].items():
+    for key in schema["$defs"]:
         source_type = key.removeprefix("source_config.")
         if source_type == key or source_type in _NOT_HERE:
             continue
+        # Through the whole document, so a $ref inside a type resolves.
+        sub = {"$defs": schema["$defs"], "$ref": f"#/$defs/{key}"}
         Draft202012Validator.check_schema(sub)
         out[source_type] = Draft202012Validator(sub)
     return out
