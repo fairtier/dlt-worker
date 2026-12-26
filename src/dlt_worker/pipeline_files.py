@@ -64,7 +64,8 @@ class PipelineFilesResult:
 
 
 # The Console guarantees these; a file missing any of them cannot be run
-# and is treated as broken rather than defaulted.
+# and is treated as broken rather than defaulted (enabled, also required, is
+# checked for its type below).
 _REQUIRED_FIELDS = ("source_type", "dataset_name")
 
 
@@ -218,6 +219,14 @@ def _load_one(path: str) -> PipelineConfig | None:
         logger.warning("Skipping pipeline file %s: id is not a UUID", path)
         return None
 
+    # Required, and a boolean, as in workspace-api's schema, which refuses a
+    # file without it: a missing line must not run a schedule, and YAML
+    # reads `enabled: "false"` as a string bool() takes for true.
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        logger.warning("Skipping pipeline file %s: enabled must be true or false", path)
+        return None
+
     source_config = data.get("source_config") or {}
     if not isinstance(source_config, dict):
         logger.warning("Skipping pipeline file %s: source_config not a mapping", path)
@@ -226,7 +235,10 @@ def _load_one(path: str) -> PipelineConfig | None:
     # An invalid cron string is a broken file, caught here at load time —
     # discovered at schedule time it would raise inside the tick loop
     # instead of being isolated to this one pipeline.
-    schedule = str(data["schedule"]) if data.get("schedule") else None
+    # Blank is no schedule, as workspace-api reads it (spaces and tabs around
+    # an expression are trimmed there too).
+    schedule = str(data["schedule"]).strip(" \t") if data.get("schedule") else None
+    schedule = schedule or None
     if schedule is not None and not croniter.is_valid(schedule):
         logger.warning(
             "Skipping pipeline file %s: invalid cron schedule %r", path, schedule
@@ -253,7 +265,7 @@ def _load_one(path: str) -> PipelineConfig | None:
         write_disposition=data.get("write_disposition") or "append",
         merge_strategy=str(data.get("merge_strategy") or ""),
         dlt_name=str(data.get("dlt_name") or ""),
-        enabled=bool(data.get("enabled", True)),
+        enabled=enabled,
     )
 
 

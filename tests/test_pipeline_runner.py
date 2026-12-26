@@ -1573,3 +1573,24 @@ class TestDltPipelineName:
         cfg = _make_config(id=self._ID, name="Orders", dlt_name="a.b")
         with pytest.raises(ValueError, match="put back the dlt_name"):
             dlt_pipeline_name(cfg)
+
+
+class TestRunPipelineUnknownKeyRefusal:
+    """A key the workspace's schema refuses fails the run before anything is
+    built (source_config_check), for every source type but rest_api."""
+
+    @patch("dlt_worker.pipeline_runner.dlt.pipeline")
+    def test_sql_database_schema_is_refused(self, mock_pipeline: MagicMock) -> None:
+        cfg = _make_config(
+            source_type="sql_database",
+            source_config={"schema": "sales", "tables": ["orders"]},
+            source_credentials={
+                "connection_string": "postgresql://u:p@db.example.com/app"
+            },
+        )
+        report = run_pipeline(cfg)
+        assert report.status == "failed"
+        assert "source_config.schema: is not a sql_database setting" in (
+            report.error_message or ""
+        )
+        mock_pipeline.assert_not_called()

@@ -83,15 +83,29 @@ def test_defaults_mirror_api_mapping(tmp_path: Path) -> None:
     assert cfg.source_config == {}
 
 
-def test_enabled_defaults_true(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "line", ["", "enabled: yes-please\n", 'enabled: "false"\n', "enabled: 1\n"]
+)
+def test_enabled_is_required_and_boolean(tmp_path: Path, line: str) -> None:
+    # As workspace-api's schema: a file without enabled, or with one that is
+    # not true or false, is refused rather than defaulted to running.
     d = _checkout(tmp_path)
-    (d / "p.yaml").write_text(
-        "id: 00000000-0000-4000-8000-000000000003\nsource_type: rest_api\ndataset_name: raw\n"
-    )
+    (d / "p.yaml").write_text("source_type: rest_api\ndataset_name: raw\n" + line)
+    (d / "orders.yaml").write_text(_FULL_YAML)
 
     result = load_pipeline_configs(str(tmp_path))
 
-    assert result.configs[0].enabled is True
+    assert result.had_errors is True
+    assert [c.name for c in result.configs] == ["orders"]
+
+
+def test_enabled_false_is_read(tmp_path: Path) -> None:
+    d = _checkout(tmp_path)
+    (d / "p.yaml").write_text(
+        "source_type: rest_api\ndataset_name: raw\nenabled: false\n"
+    )
+
+    assert load_pipeline_configs(str(tmp_path)).configs[0].enabled is False
 
 
 def test_non_yaml_files_ignored(tmp_path: Path) -> None:
@@ -158,7 +172,7 @@ def test_reads_the_dlt_name(tmp_path: Path) -> None:
     (d / "p.yaml").write_text(
         "id: 00000000-0000-4000-8000-000000000003\nname: merge-0.27-check\n"
         "dlt_name: pipeline_00000000000040008000000000000003\n"
-        "source_type: rest_api\ndataset_name: raw\n"
+        "source_type: rest_api\ndataset_name: raw\nenabled: true\n"
     )
     cfg = load_pipeline_configs(str(tmp_path)).configs[0]
     assert cfg.name == "p"
@@ -175,7 +189,8 @@ def test_a_file_without_a_dlt_name_has_none(tmp_path: Path) -> None:
 def test_name_falls_back_to_file_stem(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
     (d / "fallback.yaml").write_text(
-        "id: 00000000-0000-4000-8000-000000000004\nsource_type: rest_api\ndataset_name: raw\n"
+        "id: 00000000-0000-4000-8000-000000000004\nsource_type: rest_api\n"
+        "dataset_name: raw\nenabled: true\n"
     )
 
     result = load_pipeline_configs(str(tmp_path))
@@ -371,7 +386,7 @@ def test_a_file_without_an_id_is_named_by_its_path(tmp_path: Path) -> None:
     d = _checkout(tmp_path)
     (d / "orders.yaml").write_text(
         "display_name: Orders (EU)\ndlt_name: pipeline_abc\n"
-        "source_type: rest_api\ndataset_name: raw\n"
+        "source_type: rest_api\ndataset_name: raw\nenabled: true\n"
     )
 
     result = load_pipeline_configs(str(tmp_path))

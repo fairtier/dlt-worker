@@ -239,3 +239,22 @@ class TestRestApiProbe:
         assert "client.auth.api_key" in report.message
         assert "plain-key-1234" not in report.message
         assert api.requests == []
+
+
+class TestSourceConfigKeys:
+    def test_a_key_a_run_would_refuse_fails_the_test_unopened(self) -> None:
+        # sql_database takes no schema: a run reads the default one, so a
+        # test that looked elsewhere would pass for tables the run never
+        # finds. Refused before any connection is made.
+        report = probe_source(
+            _test(
+                source_type="sql_database",
+                source_config={"schema": "sales", "tables": ["orders"]},
+                source_credentials={
+                    "connection_string": "postgresql://u:p@127.0.0.1:1/db"
+                },
+            )
+        )
+        assert report.status == "failed"
+        assert "source_config.schema: is not a sql_database setting" in report.message
+        assert "Connected" not in report.message

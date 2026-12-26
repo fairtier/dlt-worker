@@ -23,6 +23,7 @@ from dlt_worker import (
     pgurl,
     rest_api_config,
     scrub,
+    source_config_check,
     telemetry,
 )
 from dlt_worker.api_client import PipelineConfig, PipelineRunReport, RunWarning
@@ -263,6 +264,12 @@ def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
     ):
         try:
             fallbacks: paginator_fallback.FallbackWatch | None = None
+            if cfg.source_type != "rest_api":
+                # The other source types, against workspace-api's published
+                # schema: a key the worker does not read is refused, not
+                # ignored (source_config_check). First, so a misspelt
+                # bucket_url is named as such, not as a moved destination.
+                source_config_check.check(cfg.source_type, cfg.source_config)
             # Before anything is built: a credential goes only to the
             # destination it was saved for, whatever the repo file says.
             credential_binding.check(
