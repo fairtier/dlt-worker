@@ -2,6 +2,7 @@
 never content.
 
     python -m dlt_worker.probes dbt-isolation
+    python -m dlt_worker.probes metadata-address [--pods N]
 
 ``dbt-isolation`` builds a dbt project of its own, the way a transformation
 is built (a run pod with ``DBT_RUN_MODE=pod``, the dbt container with
@@ -24,6 +25,16 @@ then says "no valid answer"; running it again is enough. In container mode the
 dbt container takes one run at a time, so a transformation that starts during
 the probe waits for it, and fails if that takes over a minute: run it there
 when no transformation is due.
+
+``metadata-address`` starts N new pods one after another (pod mode: in
+``DBT_RUN_NAMESPACE``, under the run pods' policies), and the first thing each
+does is connect to the machine's metadata address. It reports, from each pod's
+exit code alone, whether that first connection got through. A new pod's
+NetworkPolicy rules arrive after it starts, so only a rule at the node
+(workspace-gitops charts/metadata-block) holds from the first packet.
+
+Exit status: 0 no pod reached it, 1 one did, 2 no valid answer (a pod didn't
+run or didn't say).
 """
 
 from __future__ import annotations
@@ -34,11 +45,12 @@ import signal
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from dlt_worker.dbt_job import Kube
     from dlt_worker.transformation_runner import BuildResult
 
 READABLE = "READABLE"
@@ -285,17 +297,227 @@ def dbt_isolation(out: Callable[[str], None] = print) -> int:
     return 0
 
 
-_PROBES: dict[str, Callable[[], int]] = {"dbt-isolation": dbt_isolation}
+# --- metadata-address -------------------------------------------------------
+
+METADATA_ADDRESS = ("169.254.169.254", 80)
+METADATA_PODS = 24
+_METADATA_MAX_PODS = 200
+_METADATA_LABEL = "metadata-probe"
+# A pod's whole life: start, one connection, exit. The image is the worker's
+# own, so it is on the node already.
+_METADATA_POD_SECONDS = 120
+_METADATA_CONNECT_SECONDS = 3
+_METADATA_POLL_SECONDS = 0.5
+# The pod's answer is its exit code, so nothing it reads comes back. bash
+# connects through /dev/tcp a millisecond or two after the container starts;
+# Python takes long enough that most first packets wait for the rules anyway.
+# timeout(1) answers 124 when the connection hangs, bash 1 when it's refused.
+_REACHED, _REFUSED, _NO_ANSWER = 0, 1, 124
+_METADATA_COMMAND = [
+    "timeout",
+    str(_METADATA_CONNECT_SECONDS),
+    "bash",
+    "-c",
+    f"exec 3<>/dev/tcp/{METADATA_ADDRESS[0]}/{METADATA_ADDRESS[1]}",
+]
+
+REACHED = "REACHED"
+REFUSED = "refused"
+DROPPED = "no answer"
+
+
+def metadata_job_manifest(name: str) -> dict[str, Any]:
+    """A Job whose pod connects to the metadata address first, and exits with
+    what happened. Passes Pod Security ``restricted`` and the run namespace's
+    quota, next to a run."""
+    from dlt_worker import config
+
+    labels = {"app": _METADATA_LABEL}
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "labels": labels},
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": _METADATA_POD_SECONDS,
+            "ttlSecondsAfterFinished": 60,
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": {
+                    "restartPolicy": "Never",
+                    "serviceAccountName": config.DBT_RUN_SERVICE_ACCOUNT,
+                    "automountServiceAccountToken": False,
+                    "enableServiceLinks": False,
+                    "terminationGracePeriodSeconds": 0,
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 1001,
+                        "runAsGroup": 1001,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [
+                        {
+                            "name": "probe",
+                            "image": config.DBT_RUN_IMAGE,
+                            "imagePullPolicy": "IfNotPresent",
+                            "command": _METADATA_COMMAND,
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "readOnlyRootFilesystem": True,
+                                "capabilities": {"drop": ["ALL"]},
+                            },
+                            "resources": {
+                                "requests": {
+                                    "cpu": "10m",
+                                    "memory": "16Mi",
+                                    "ephemeral-storage": "1Mi",
+                                },
+                                "limits": {
+                                    "cpu": "200m",
+                                    "memory": "64Mi",
+                                    "ephemeral-storage": "16Mi",
+                                },
+                            },
+                        }
+                    ],
+                },
+            },
+        },
+    }
+
+
+def _metadata_answer(kube: Kube, name: str) -> str | None:
+    """REACHED, REFUSED or DROPPED once the pod of Job name has said, None
+    while it hasn't; RuntimeError when it ended without saying."""
+    from dlt_worker import dbt_job
+
+    pods = kube.call(
+        "GET", dbt_job._pods_path(), query={"labelSelector": f"job-name={name}"}
+    )
+    items = pods.get("items") or []
+    if not items:
+        return None
+    status = items[0].get("status") or {}
+    for container in status.get("containerStatuses") or []:
+        terminated = (container.get("state") or {}).get("terminated")
+        if terminated is None:
+            waiting = (container.get("state") or {}).get("waiting") or {}
+            if waiting.get("reason") in (
+                "ErrImagePull",
+                "ImagePullBackOff",
+                "InvalidImageName",
+                "CreateContainerConfigError",
+                "CreateContainerError",
+            ):
+                raise RuntimeError(f"the pod can't start: {waiting['reason']}")
+            continue
+        code = terminated.get("exitCode")
+        answer = {_REACHED: REACHED, _REFUSED: REFUSED, _NO_ANSWER: DROPPED}.get(code)
+        if answer is None:
+            raise RuntimeError(
+                f"the pod ended with exit code {code} ({terminated.get('reason', '')})"
+            )
+        return answer
+    if status.get("phase") == "Failed":
+        raise RuntimeError(f"the pod failed: {status.get('reason', '')}".strip())
+    return None
+
+
+def _metadata_pod(kube: Kube, name: str) -> str:
+    """Start one probe pod, wait for its answer, delete it."""
+    import time
+
+    from dlt_worker import dbt_job
+
+    kube.call("POST", dbt_job._jobs_path(), metadata_job_manifest(name))
+    deadline = time.monotonic() + _METADATA_POD_SECONDS
+    while True:
+        answer = _metadata_answer(kube, name)
+        if answer is not None:
+            return answer
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the pod didn't answer within {_METADATA_POD_SECONDS}s")
+        time.sleep(_METADATA_POLL_SECONDS)
+
+
+def metadata_address(
+    pods: int = METADATA_PODS, out: Callable[[str], None] = print
+) -> int:
+    """Run the metadata-address probe; the exit status."""
+    import secrets
+
+    from dlt_worker import config, dbt_job
+
+    try:
+        config.load()
+    except SystemExit:
+        out("no valid answer: run this in the worker container (dlt-worker)")
+        return 2
+    if config.DBT_RUN_MODE != "pod":
+        out(
+            "no valid answer: the worker starts pods only in pod mode"
+            " (DBT_RUN_MODE=pod, dbtRun.mode: pod)"
+        )
+        return 2
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _exit_on_signal)
+    host, port = METADATA_ADDRESS
+    out(
+        f"{pods} new pods in {config.DBT_RUN_NAMESPACE}, one after another;"
+        f" each connects to {host}:{port} first"
+    )
+    kube = dbt_job.Kube()
+    counts = {REACHED: 0, REFUSED: 0, DROPPED: 0}
+    for i in range(pods):
+        name = f"{_METADATA_LABEL}-{secrets.token_hex(4)}"
+        try:
+            answer = _metadata_pod(kube, name)
+        except (RuntimeError, OSError) as exc:
+            out(
+                f"no valid answer: pod {i + 1} of {pods}: "
+                f"{type(exc).__name__}: {str(exc)[:_MAX_ERROR_CHARS]}"
+            )
+            return 2
+        finally:
+            try:
+                dbt_job.delete_job(name, kube)
+            except (RuntimeError, OSError) as exc:
+                out(f"could not delete Job {name}: {str(exc)[:_MAX_ERROR_CHARS]}")
+        counts[answer] += 1
+        out(f"pod {i + 1:>3}: {answer}")
+    out(
+        f"reached {counts[REACHED]}, refused {counts[REFUSED]},"
+        f" no answer {counts[DROPPED]} (dropped, or nothing listens there)"
+    )
+    if counts[REACHED]:
+        out(
+            f"RESULT: REACHABLE: {counts[REACHED]} of {pods} new pods reached"
+            f" {host} on their first connection"
+        )
+        return 1
+    out(f"RESULT: not reachable: none of {pods} new pods reached {host}")
+    return 0
+
+
+_USAGE = (
+    "usage: python -m dlt_worker.probes dbt-isolation\n"
+    "       python -m dlt_worker.probes metadata-address [--pods N]"
+)
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1 or argv[0] not in _PROBES:
-        print(
-            f"usage: python -m dlt_worker.probes {{{'|'.join(_PROBES)}}}",
-            file=sys.stderr,
-        )
-        return 2
-    return _PROBES[argv[0]]()
+    if argv == ["dbt-isolation"]:
+        return dbt_isolation()
+    if argv[:1] == ["metadata-address"]:
+        rest = argv[1:]
+        if not rest:
+            return metadata_address()
+        if len(rest) == 2 and rest[0] == "--pods" and rest[1].isdigit():
+            pods = int(rest[1])
+            if 1 <= pods <= _METADATA_MAX_PODS:
+                return metadata_address(pods)
+    print(_USAGE, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
