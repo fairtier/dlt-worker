@@ -53,7 +53,7 @@ src/dlt_worker/       # Application source
   rest_api_schema.py  # Generates the rest_api source_config JSON Schema from dlt's RESTAPIConfig + FairTier overlay; `uv run python -m dlt_worker.rest_api_schema` rewrites schemas/ (README "The rest_api format")
   schemas/            # rest_api_source_config.schema.json — generated, committed, vendored by workspace-api; a test fails when it drifts from the installed dlt. workspace_pipeline.schema.json — vendored from workspace-api (scripts/vendor-workspace-api.sh), never edited here
   rest_api_config.py  # rest_api: old-format refusal, schema + rule checks, $secret resolution, origin binding, pipeline disposition injected as resource_defaults
-  credential_binding.py   # filesystem/duckdb: refuses a run whose definition sends the credentials elsewhere than the `destination` workspace-api bound them to (README "Where a credential may go")
+  credential_binding.py   # filesystem/duckdb/sql_database (connection in source_config): refuses a run whose definition sends the credentials elsewhere than the `destination` workspace-api bound them to (README "Where a credential may go")
   paginator_fallback.py   # Notices per resource when dlt fell back to reading a single page (no paginator set); the run report carries it as a `paginator_fallback` warning
   source_config_check.py  # Every non-rest_api source_config: refuses a key workspace-api's vendored pipeline schema does not name (README "Supported source types"); keys only, values stay the builders'
   source_test.py      # "Test connection" probes (duckdb, sql_database, rest_api): read at most a row/page per table or resource, land nothing, scrubbed messages (README "Source tests")

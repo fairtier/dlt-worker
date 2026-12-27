@@ -331,5 +331,45 @@
     },
     "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    tables:\n        - orders\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
     "destination": null
+  },
+  {
+    "name": "sql_database: the connection in the config",
+    "source_type": "sql_database",
+    "source_config": {
+      "host": "db.example.com",
+      "port": 6432,
+      "database": "shop",
+      "username": "reader",
+      "sslmode": "require",
+      "tables": [
+        "orders"
+      ]
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    database: shop\n    host: db.example.com\n    port: 6432\n    sslmode: require\n    tables:\n        - orders\n    username: reader\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "database": "shop",
+      "host": "db.example.com",
+      "port": 6432,
+      "source_type": "sql_database",
+      "sslmode": "require",
+      "username": "reader"
+    }
+  },
+  {
+    "name": "sql_database: host and username alone",
+    "source_type": "sql_database",
+    "source_config": {
+      "host": "10.0.0.5",
+      "username": "reader"
+    },
+    "file": "# Rendered by the FairTier Console — a Console save overwrites this file.\n# yaml-language-server: $schema=../.fairtier/schemas/pipeline.schema.json\ndisplay_name: fixture\ndlt_name: fixture\nsource_type: sql_database\nsource_config:\n    host: 10.0.0.5\n    username: reader\ndataset_name: raw\nwrite_disposition: replace\nenabled: true\n",
+    "destination": {
+      "database": "",
+      "host": "10.0.0.5",
+      "port": 0,
+      "source_type": "sql_database",
+      "sslmode": "",
+      "username": "reader"
+    }
   }
 ]

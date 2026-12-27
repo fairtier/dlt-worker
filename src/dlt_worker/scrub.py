@@ -82,6 +82,8 @@ def scrub_credentials(text: str, credentials: dict[str, Any]) -> str:
         set(credential_values(credentials)), key=lambda v: len(v), reverse=True
     )
     for value in values:
-        for variant in (value, quote(value, safe="")):
+        # quote(safe=" +") is how SQLAlchemy writes a password into a URL
+        # (pgurl.sql_database_url).
+        for variant in (value, quote(value, safe=""), quote(value, safe=" +")):
             text = text.replace(variant, "***")
     return text
