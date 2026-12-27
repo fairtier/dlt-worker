@@ -893,11 +893,27 @@ def test_the_startup_claim_cancels_a_run_whose_own_cancel_was_requested(
     cancels = recorder.workflow_cancels()
     pipelines, transformations = recorder.claim_orphaned_runs((), cancels)
 
-    assert cancels == workspace_db.WorkflowCancels(
-        runs=frozenset(), step_runs=frozenset({pipe, trans})
-    )
+    assert cancels == workspace_db.NO_CANCELS
     assert sorted((r.run_id, r.status) for r in pipelines) == sorted(
         [(pipe, "cancelled"), (plain, "failed")]
     )
     assert [(r.run_id, r.status) for r in transformations] == [(trans, "cancelled")]
     assert recorder.orphaned_workflow_runs((), cancels) == []
+
+
+def test_the_stale_sweep_cancels_a_run_whose_own_cancel_was_requested(
+    db: _DB, recorder: WorkspaceRecorder, with_run_cancel_request: None
+) -> None:
+    """The backstop for a startup claim that could not reach the database
+    honours the request too: cancelled, never an announced failure."""
+    old = datetime.now(UTC) - timedelta(hours=3)
+    pipe = db.pipeline_run("running", started_at=old, cancel_requested_at=old)
+    trans = db.transformation_run("running", started_at=old, cancel_requested_at=old)
+    plain = db.pipeline_run("running", started_at=old)
+
+    pipelines, transformations = recorder.finalize_stale_runs()
+
+    assert sorted((r.run_id, r.status) for r in pipelines) == sorted(
+        [(pipe, "cancelled"), (plain, "failed")]
+    )
+    assert [(r.run_id, r.status) for r in transformations] == [(trans, "cancelled")]

@@ -676,7 +676,13 @@ class WorkspaceRecorder:
 
         The rows in ``cancelled`` (``WorkflowCancels.step_runs``) are ended
         ``cancelled`` instead: the step they ran for was being cancelled, so
-        the run and its step agree, and nothing announces it."""
+        the run and its step agree, and nothing announces it. So is a row
+        carrying a ``cancel_requested_at`` of its own (workspace-api
+        migration 000033: the API's stuck-run sweep ended an unheeded
+        workflow cancel and left the step's run ``running`` with the
+        request), on both paths, the startup claim and the stale sweep. The
+        column is read through ``to_jsonb``, so a schema before 000033
+        simply has no request."""
         skip = sorted(exclude)
         stop = sorted(cancelled)
         params = (
@@ -694,9 +700,11 @@ class WorkspaceRecorder:
                     """
                     UPDATE pipeline_runs
                        SET status = CASE WHEN id::text = ANY(%s::text[])
+                                              OR COALESCE(to_jsonb(pipeline_runs) ->> 'cancel_requested_at', '') <> ''
                                          THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
                            error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                     OR COALESCE(to_jsonb(pipeline_runs) ->> 'cancel_requested_at', '') <> ''
                                                 THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
@@ -711,9 +719,11 @@ class WorkspaceRecorder:
                     """
                     UPDATE transformation_runs
                        SET status = CASE WHEN id::text = ANY(%s::text[])
+                                              OR COALESCE(to_jsonb(transformation_runs) ->> 'cancel_requested_at', '') <> ''
                                          THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
                            error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                     OR COALESCE(to_jsonb(transformation_runs) ->> 'cancel_requested_at', '') <> ''
                                                 THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
@@ -807,13 +817,6 @@ class WorkspaceRecorder:
         ``orphaned_workflow_runs``: two readings could straddle a cancel and
         end a step cancelled while its run is failed.
 
-        Also the ``running`` pipeline and transformation runs carrying a
-        ``cancel_requested_at`` of their own (workspace-api migration
-        000033): the API's stuck-run sweep ended their workflow run
-        ``cancelled`` for an unheeded cancel and left the step's run
-        ``running`` with the request, so an orphan of it ends ``cancelled``
-        too, never as an announced failure.
-
         The worker that ran them stopped before it acted on the cancel, and
         stopped is what was asked for. None without the workflow tables or
         the column (read through ``to_jsonb``, so an older schema simply has
@@ -836,18 +839,6 @@ class WorkspaceRecorder:
                        AND COALESCE(to_jsonb(r) ->> 'cancel_requested_at', '')
                            <> ''
                        AND r.id::text <> ALL(%s::text[])
-                    UNION ALL
-                    SELECT NULL, p.id::text
-                      FROM pipeline_runs p
-                     WHERE p.status = 'running'
-                       AND COALESCE(to_jsonb(p) ->> 'cancel_requested_at', '')
-                           <> ''
-                    UNION ALL
-                    SELECT NULL, t.id::text
-                      FROM transformation_runs t
-                     WHERE t.status = 'running'
-                       AND COALESCE(to_jsonb(t) ->> 'cancel_requested_at', '')
-                           <> ''
                     """,
                     (sorted(exclude),),
                 ).fetchall()
@@ -859,7 +850,7 @@ class WorkspaceRecorder:
             )
             return NO_CANCELS
         return WorkflowCancels(
-            runs=frozenset(row[0] for row in rows if row[0]),
+            runs=frozenset(row[0] for row in rows),
             step_runs=frozenset(row[1] for row in rows if row[1]),
         )
 
