@@ -1859,6 +1859,10 @@ class TestLocalFirstRecording:
         mock_run.assert_called_once()
         self.recorder.record_pipeline_run_end.assert_called_once()
         assert "run-42 has already finished" in caplog.text
+        # No central "running" mark over the finished row; the final report
+        # still goes out.
+        statuses = [c.args[0].status for c in client.report_pipeline_run.call_args_list]
+        assert statuses == ["success"]
 
     @patch("dlt_worker.main.run_pipeline_isolated")
     def test_recorded_start_logs_nothing(
@@ -1874,6 +1878,25 @@ class TestLocalFirstRecording:
 
         with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
             main._execute_pipeline(cfg, datetime.now(UTC), client)
+
+        assert "already finished" not in caplog.text
+        statuses = [c.args[0].status for c in client.report_pipeline_run.call_args_list]
+        assert statuses == ["running", "success"]
+
+    @patch("dlt_worker.main.run_transformation_isolated")
+    def test_recorded_transformation_start_logs_nothing(
+        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        client = MagicMock()
+        client.report_transformation_run.return_value = True
+        mock_run.return_value = _transformation_report()
+        self.recorder.record_transformation_run_start.return_value = (
+            workspace_db.StartResult.RECORDED
+        )
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            main._execute_transformation(cfg, datetime.now(UTC), client, "manual")
 
         assert "already finished" not in caplog.text
 

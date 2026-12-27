@@ -161,6 +161,28 @@ class TestWrites:
         for query, guard in zip(queries, guards, strict=True):
             assert " ".join(query.split()).endswith(guard)
 
+    def test_end_writes_carry_the_reports_start(self) -> None:
+        """A start refused over a finished row left the last attempt's
+        started_at; the end write puts this run's there (the row's own when
+        the report has none)."""
+        old = OldSchemaConnection()
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=old):
+            self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_transformation_run_end(
+                "run-2", _transformation_report()
+            )
+        queries = ["".join(q.split()) for q, _ in old.executed + self.conn.executed]
+        assert len(queries) == 3
+        for query, table in zip(
+            queries,
+            ["pipeline_runs", "pipeline_runs", "transformation_runs"],
+            strict=True,
+        ):
+            assert (
+                f"started_at=COALESCE(EXCLUDED.started_at,{table}.started_at)" in query
+            )
+
     @pytest.mark.parametrize(
         ("rowcount", "expected"),
         [

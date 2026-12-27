@@ -257,7 +257,7 @@ class WorkspaceRecorder:
     ) -> StartResult:
         # Upsert: a Run-now id retried after a crash reuses its row — reset
         # the outcome columns so the row reads as a fresh attempt. Only while
-        # the row has not finished (_NOT_FINISHED): a retried or late start of
+        # the row has not finished (_FINISHED): a retried or late start of
         # a run already success/failed changes nothing (StartResult.FINISHED).
         #
         # Reset to the column DEFAULT, not NULL: rows_loaded and
@@ -304,7 +304,9 @@ class WorkspaceRecorder:
         self, run_id: str, report: PipelineRunReport
     ) -> ReportResult:
         # Upsert, not UPDATE: if the start write failed (db blip), the end
-        # write alone still leaves a complete row behind.
+        # write alone still leaves a complete row behind. started_at too: a
+        # start refused over a finished row (StartResult.FINISHED) left the
+        # last attempt's start there, and this report carries this run's.
         values = (
             run_id,
             report.pipeline_id,
@@ -325,6 +327,7 @@ class WorkspaceRecorder:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
+                started_at = COALESCE(EXCLUDED.started_at, pipeline_runs.started_at),
                 completed_at = EXCLUDED.completed_at,
                 rows_loaded = EXCLUDED.rows_loaded,
                 error_message = EXCLUDED.error_message,
@@ -341,6 +344,9 @@ class WorkspaceRecorder:
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (id) DO UPDATE SET
                     status = EXCLUDED.status,
+                    started_at = COALESCE(
+                        EXCLUDED.started_at, pipeline_runs.started_at
+                    ),
                     completed_at = EXCLUDED.completed_at,
                     rows_loaded = EXCLUDED.rows_loaded,
                     error_message = EXCLUDED.error_message
@@ -395,6 +401,9 @@ class WorkspaceRecorder:
                     COALESCE(NULLIF(%s, '')::jsonb, '[]'::jsonb), %s)
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
+                started_at = COALESCE(
+                    EXCLUDED.started_at, transformation_runs.started_at
+                ),
                 completed_at = EXCLUDED.completed_at,
                 commit_sha = EXCLUDED.commit_sha,
                 models_total = EXCLUDED.models_total,

@@ -466,16 +466,18 @@ def _poll_and_run(client: APIClient) -> None:
 
 def _note_finished_start(
     result: workspace_db.StartResult, kind: str, run_id: str, span: Span
-) -> None:
+) -> bool:
     """Log a start write the workspace database refused because the run's row
-    has already finished (workspace_db._FINISHED).
+    has already finished (workspace_db._FINISHED); True when it was.
 
     Not an error: the row keeps its outcome, as workspace-api keeps it for a
     late "running" report, and the run goes ahead. Its final report lands as
-    any final report does, over the finished row.
+    any final report does, over the finished row. The caller then sends no
+    central "running" mark either: a workspace-api older than 0.86.0 would
+    write it over the same row (on a box the database is shared).
     """
     if result is not workspace_db.StartResult.FINISHED:
-        return
+        return False
     span.add_event("workspace_db.run_already_finished")
     logger.warning(
         "%s run %s has already finished in the workspace database; its"
@@ -484,6 +486,7 @@ def _note_finished_start(
         kind.capitalize(),
         run_id,
     )
+    return True
 
 
 def _execute_pipeline(
@@ -532,11 +535,12 @@ def _execute_pipeline(
             telemetry.ATTR_RUN_ID: local_run_id,
         },
     ) as span:
+        finished = False
         if _recorder:
             started_row = _recorder.record_pipeline_run_start(
                 local_run_id, cfg.id, run_started_at
             )
-            _note_finished_start(started_row, "pipeline", local_run_id, span)
+            finished = _note_finished_start(started_row, "pipeline", local_run_id, span)
         if on_start is not None:
             on_start(local_run_id)
 
@@ -544,8 +548,9 @@ def _execute_pipeline(
         # stops showing it as queued. Only triggered runs: a scheduled run has
         # no row on the API side yet, and the final report creates it.
         # A failure here needs no fallback — the final report carries the same
-        # id and is an upsert, so the row converges either way.
-        if cfg.pending_run_id:
+        # id and is an upsert, so the row converges either way. Not over a
+        # finished row (_note_finished_start).
+        if cfg.pending_run_id and not finished:
             ok = client.report_pipeline_run(
                 PipelineRunReport(
                     pipeline_id=cfg.id,
@@ -1844,8 +1849,8 @@ def _run_with_retry(
 
     ``run_started_at``, when given, replaces each attempt's own start on the
     report: the run row is one identity across attempts, and the local end
-    write never touches started_at, so the central report has to carry the
-    run's start too for the two stores to agree.
+    write keeps the start row's started_at only while the report has none, so
+    the report has to carry the run's start for the two stores to agree.
 
     Returns the final run report."""
     max_attempts = config.PIPELINE_MAX_RETRIES + 1
