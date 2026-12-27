@@ -921,8 +921,9 @@ says `no answer`.
 | 1 | `RESULT: REACHABLE: k of N new pods reached ...` |
 | 2 | `no valid answer ...`: not pod mode, or a pod didn't start or didn't say (it names which) |
 
-The run namespace's quota allows two pods, so the probe's one leaves room for a
-transformation's. The worker deletes only its own run Jobs (`app=dbt-run`); the
+The run namespace's quota allows two pods, one of them for a run pod that is
+still terminating; the probe takes that one, so run it when no transformation is
+due. The worker deletes only its own run Jobs (`app=dbt-run`); the
 probe's are `app=metadata-probe`, and their deadline and TTL end any it leaves.
 
 ### When the catalog restarts during a run
