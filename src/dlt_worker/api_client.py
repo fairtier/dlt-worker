@@ -298,6 +298,10 @@ class WorkflowStepRunReport:
     # The attempt the step is on or ended on: 1 for its first run of the
     # target, 2 for the first retry; 0 for a step that has not started.
     attempt: int = 0
+    # The attempts the step is allowed in this run: its retries + 1 in the
+    # config the run uses (workspace-api 0.94.0 keeps the first it gets as
+    # the run's snapshot; an older one ignores it). 0 = not said.
+    max_attempts: int = 0
 
 
 @dataclass
@@ -754,6 +758,7 @@ class APIClient:
                             "completedAt": s.completed_at,
                             "errorMessage": s.error_message,
                             "attempt": s.attempt,
+                            "maxAttempts": s.max_attempts,
                         }
                         for s in report.step_runs
                     ],

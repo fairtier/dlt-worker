@@ -1090,6 +1090,7 @@ class TestReportWorkflowRun:
             "completedAt": "",
             "errorMessage": "boom",
             "attempt": 0,
+            "maxAttempts": 0,
         }
         assert payload["stepRuns"][1]["status"] == "skipped"
 
@@ -1150,13 +1151,20 @@ class TestReportWorkflowRun:
                 started_at="2025-06-01T03:00:00+00:00",
                 step_runs=[
                     WorkflowStepRunReport(
-                        0, "pipeline", "p1", "a", "running", attempt=3
+                        0,
+                        "pipeline",
+                        "p1",
+                        "a",
+                        "running",
+                        attempt=3,
+                        max_attempts=4,
                     )
                 ],
             )
         )
         payload = client._session.post.call_args.kwargs["json"]
         assert payload["stepRuns"][0]["attempt"] == 3
+        assert payload["stepRuns"][0]["maxAttempts"] == 4
 
     def test_http_error_is_transient(self) -> None:
         from dlt_worker.api_client import ReportResult, WorkflowRunReport

@@ -726,7 +726,8 @@ def test_an_orphan_being_cancelled_is_reported_cancelled(
     )
     failing = _workflow_run(db, "running", [("pipeline", "running")])
 
-    reports = {r.run_id: r for r in recorder.orphaned_workflow_runs()}
+    cancels = recorder.workflow_cancels()
+    reports = {r.run_id: r for r in recorder.orphaned_workflow_runs((), cancels)}
 
     cancelled = reports[cancelling]
     assert cancelled.status == "cancelled"
@@ -759,7 +760,8 @@ def test_the_startup_claim_cancels_the_run_of_a_step_being_cancelled(
     )
     _workflow_run(db, "running", [("pipeline", "running")], links=[orphan])
 
-    pipelines, transformations = recorder.claim_orphaned_runs(exclude={kept})
+    cancels = recorder.workflow_cancels({kept})
+    pipelines, transformations = recorder.claim_orphaned_runs({kept}, cancels)
 
     assert [(r.run_id, r.status) for r in transformations] == [(stopped, "cancelled")]
     assert transformations[0].error_message == workspace_db._ORPHANED_CANCELLED
@@ -782,9 +784,39 @@ def test_a_kept_workflow_run_cancels_nothing(
         db, "running", [("pipeline", "running")], cancel_requested=True, links=[stopped]
     )
 
-    pipelines, _ = recorder.claim_orphaned_runs(exclude={wf_run})
+    cancels = recorder.workflow_cancels({wf_run})
+    pipelines, _ = recorder.claim_orphaned_runs({wf_run}, cancels)
 
+    assert cancels == workspace_db.NO_CANCELS
     assert [(r.run_id, r.status) for r in pipelines] == [(stopped, "failed")]
+
+
+def test_a_cancel_after_the_reading_changes_neither_claim(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    """Both claims act on one reading: a cancel that lands between them
+    (here: after the reading, before either claim) leaves the step, its run
+    and the workflow run all failed, never a cancelled step whose run reads
+    failed."""
+    step_run = db.pipeline_run("running")
+    wf_run = _workflow_run(db, "running", [("pipeline", "running")], links=[step_run])
+
+    cancels = recorder.workflow_cancels()
+    db.sql(
+        "UPDATE workflow_runs SET cancel_requested_at = now() WHERE id = %s",
+        (wf_run,),
+    )
+    pipelines, _ = recorder.claim_orphaned_runs((), cancels)
+    [report] = recorder.orphaned_workflow_runs((), cancels)
+
+    assert [(r.run_id, r.status) for r in pipelines] == [(step_run, "failed")]
+    assert (report.run_id, report.status) == (wf_run, "failed")
+    assert [s.status for s in report.step_runs] == ["failed"]
+
+    # Read again (the next start), the same cancel is acted on whole.
+    assert recorder.workflow_cancels() == workspace_db.WorkflowCancels(
+        runs=frozenset({wf_run}), step_runs=frozenset({step_run})
+    )
 
 
 @pytest.fixture
@@ -812,10 +844,12 @@ def test_orphans_and_lookups_before_the_cancel_migration(
     running = _workflow_run(db, "running", [("pipeline", "running")], links=[orphan])
     done = _workflow_run(db, "success", [("pipeline", "success")])
 
-    pipelines, _ = recorder.claim_orphaned_runs()
-    [report] = recorder.orphaned_workflow_runs()
+    cancels = recorder.workflow_cancels()
+    pipelines, _ = recorder.claim_orphaned_runs((), cancels)
+    [report] = recorder.orphaned_workflow_runs((), cancels)
     found = recorder.finished_workflow_run(done)
 
+    assert cancels == workspace_db.NO_CANCELS
     assert [(r.run_id, r.status) for r in pipelines] == [(orphan, "failed")]
     assert (report.run_id, report.status) == (running, "failed")
     assert isinstance(found, WorkflowRunReport)
