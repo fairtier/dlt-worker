@@ -612,7 +612,7 @@ class WorkspaceRecorder:
         )
 
     def claim_orphaned_runs(
-        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
+        self, exclude: Collection[str], cancels: WorkflowCancels
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
         """At startup: fail EVERY ``running`` pipeline/transformation row,
         and return each as the final report that says so.
@@ -807,6 +807,13 @@ class WorkspaceRecorder:
         ``orphaned_workflow_runs``: two readings could straddle a cancel and
         end a step cancelled while its run is failed.
 
+        Also the ``running`` pipeline and transformation runs carrying a
+        ``cancel_requested_at`` of their own (workspace-api migration
+        000033): the API's stuck-run sweep ended their workflow run
+        ``cancelled`` for an unheeded cancel and left the step's run
+        ``running`` with the request, so an orphan of it ends ``cancelled``
+        too, never as an announced failure.
+
         The worker that ran them stopped before it acted on the cancel, and
         stopped is what was asked for. None without the workflow tables or
         the column (read through ``to_jsonb``, so an older schema simply has
@@ -829,6 +836,18 @@ class WorkspaceRecorder:
                        AND COALESCE(to_jsonb(r) ->> 'cancel_requested_at', '')
                            <> ''
                        AND r.id::text <> ALL(%s::text[])
+                    UNION ALL
+                    SELECT NULL, p.id::text
+                      FROM pipeline_runs p
+                     WHERE p.status = 'running'
+                       AND COALESCE(to_jsonb(p) ->> 'cancel_requested_at', '')
+                           <> ''
+                    UNION ALL
+                    SELECT NULL, t.id::text
+                      FROM transformation_runs t
+                     WHERE t.status = 'running'
+                       AND COALESCE(to_jsonb(t) ->> 'cancel_requested_at', '')
+                           <> ''
                     """,
                     (sorted(exclude),),
                 ).fetchall()
@@ -840,12 +859,12 @@ class WorkspaceRecorder:
             )
             return NO_CANCELS
         return WorkflowCancels(
-            runs=frozenset(row[0] for row in rows),
+            runs=frozenset(row[0] for row in rows if row[0]),
             step_runs=frozenset(row[1] for row in rows if row[1]),
         )
 
     def orphaned_workflow_runs(
-        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
+        self, exclude: Collection[str], cancels: WorkflowCancels
     ) -> list[WorkflowRunReport]:
         """Every ``running`` workflow run, as the report that fails it — but
         those in ``exclude``, whose real final report the worker still holds
