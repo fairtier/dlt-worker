@@ -893,6 +893,39 @@ ends the probe's run: that gives exit 2, and running it again is enough. The dbt
 container takes one run at a time, so there a transformation starting during the
 probe waits for it and fails after a minute: run it when none is due.
 
+### Checking that new pods can't reach the metadata address
+
+From 0.39.0, in the worker container of a worker in pod mode:
+
+```bash
+kubectl -n fairtier-system exec dlt-worker-0 -c dlt-worker -- python -m dlt_worker.probes metadata-address --pods 24
+```
+
+It starts N new pods (default 24, at most 200) one after another in
+`DBT_RUN_NAMESPACE`, under the run pods' NetworkPolicies, with the worker's image,
+no token, no volume and no environment. The first thing each does is connect to
+`169.254.169.254:80` (bash's `/dev/tcp` under `timeout 3`, a millisecond or two
+after the container starts; Python starts too slowly to hit the first moment
+reliably). Its exit code is the whole answer: `REACHED`, `refused` (the
+NetworkPolicy's answer) or `no answer` (a drop, or nothing listening). The probe
+deletes each pod's Job before it starts the next.
+
+This is the first moment of a pod, before its NetworkPolicy rules exist: on k3s
+most such first connections get through. What closes it is a rule at the node
+(workspace-gitops `charts/metadata-block`), which drops them, so with it every pod
+says `no answer`.
+
+| Exit | Last line |
+| ---- | --------- |
+| 0 | `RESULT: not reachable: none of N new pods reached 169.254.169.254` |
+| 1 | `RESULT: REACHABLE: k of N new pods reached ...` |
+| 2 | `no valid answer ...`: not pod mode, or a pod didn't start or didn't say (it names which) |
+
+The run namespace's quota allows two pods, one of them for a run pod that is
+still terminating; the probe takes that one, so run it when no transformation is
+due. The worker deletes only its own run Jobs (`app=dbt-run`); the
+probe's are `app=metadata-probe`, and their deadline and TTL end any it leaves.
+
 ### When the catalog restarts during a run
 
 DuckDB repeats a failed request for about half a second. If that isn't enough, the
