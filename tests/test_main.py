@@ -58,6 +58,7 @@ def mock_recorder() -> MagicMock:
     recorder.finished_transformation_run.return_value = (
         workspace_db.RunLookup.NOT_FINISHED
     )
+    recorder.finished_workflow_run.return_value = workspace_db.RunLookup.NOT_FINISHED
     return recorder
 
 
@@ -2163,6 +2164,165 @@ class TestServedRunRunsOnce:
         assert run_id != self.RUN
         assert self.recorder.record_pipeline_run_start.call_args.args[0] == run_id
         assert "run.finished_check_failed" in [c.args[0] for c in event.call_args_list]
+
+    # --- bounded waits ---
+
+    def test_unreadable_id_is_given_up_after_the_bound(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A database that can never say whether the id ran holds its Run-now
+        back for _SERVED_RUN_MAX_ATTEMPTS ticks, then the id is failed and
+        reported once, with the reason — and never run."""
+        cfg = _make_config(name="orders", dlt_name="o_dlt")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+
+        for _ in range(main._SERVED_RUN_MAX_ATTEMPTS - 1):
+            self._process(cfg)
+        self.client.report_pipeline_run.assert_not_called()
+
+        with (
+            caplog.at_level(logging.ERROR, logger="dlt_worker.main"),
+            patch("dlt_worker.main.telemetry.add_event") as event,
+        ):
+            self._process(cfg)
+            for _ in range(3):
+                self._process(cfg)
+
+        self.run.assert_not_called()
+        self.recorder.record_pipeline_run_start.assert_not_called()
+        # Central only: the row may hold the real outcome.
+        self.recorder.record_pipeline_run_end.assert_not_called()
+        [sent] = [c.args[0] for c in self.client.report_pipeline_run.call_args_list]
+        assert (sent.run_id, sent.status, sent.pipeline_id, sent.dlt_name) == (
+            self.RUN,
+            "failed",
+            cfg.id,
+            "o_dlt",
+        )
+        assert "could not say whether" in sent.error_message
+        assert caplog.text.count("giving up on it") == 1
+        assert "run.given_up" in [c.args[0] for c in event.call_args_list]
+        # Asked no more once given up.
+        assert (
+            self.recorder.finished_pipeline_run.call_count
+            == main._SERVED_RUN_MAX_ATTEMPTS
+        )
+        assert len(main._outbox) == 0
+
+    def test_given_up_report_the_api_misses_is_kept_and_sent_again(self) -> None:
+        cfg = _make_config(name="orders")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+        self.client.report_pipeline_run.return_value = ReportResult.TRANSIENT
+        for _ in range(main._SERVED_RUN_MAX_ATTEMPTS):
+            self._process(cfg)
+
+        entry = main._outbox.get(report_outbox.PIPELINE, self.RUN)
+        assert entry is not None and entry.report.status == "failed"
+        assert entry.central and not entry.local
+
+        self.client.report_pipeline_run.return_value = ReportResult.DELIVERED
+        main._flush_outbox(self.client)
+        assert len(main._outbox) == 0
+        self.run.assert_not_called()
+
+    def test_unfinished_after_an_unreadable_tick_runs_under_its_id(self) -> None:
+        """The wait ends as soon as the database answers: an id that has not
+        run here runs under its own id."""
+        cfg = _make_config(name="orders")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+        self._process(cfg)
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.NOT_FINISHED
+        )
+        self.recorder.record_pipeline_run_start.return_value = (
+            workspace_db.StartResult.RECORDED
+        )
+
+        self._process(cfg)
+
+        self.run.assert_called_once()
+        assert self.run.call_args.args[0].pending_run_id == self.RUN
+        assert main._served_waits == {}
+
+    def test_resend_the_api_refuses_is_given_up_after_the_bound(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A rebuilt report workspace-api refuses for good comes back every
+        tick the id is served: after _SERVED_RUN_MAX_ATTEMPTS refusals the id
+        is failed and reported once instead, and then left alone."""
+        cfg = _make_config(name="orders")
+        stored = self._stored(cfg)
+        self.recorder.finished_pipeline_run.return_value = stored
+        sent: list[PipelineRunReport] = []
+
+        def report(r: PipelineRunReport) -> ReportResult:
+            sent.append(r)
+            return ReportResult.REJECTED if r is stored else ReportResult.DELIVERED
+
+        self.client.report_pipeline_run.side_effect = report
+
+        with caplog.at_level(logging.ERROR, logger="dlt_worker.main"):
+            for _ in range(main._SERVED_RUN_MAX_ATTEMPTS + 3):
+                self._process(cfg)
+
+        self.run.assert_not_called()
+        assert sent[:-1] == [stored] * main._SERVED_RUN_MAX_ATTEMPTS
+        failure = sent[-1]
+        assert (failure.run_id, failure.status) == (self.RUN, "failed")
+        assert "refused its final report 10 times" in failure.error_message
+        assert caplog.text.count("giving up on it") == 1
+        self.recorder.record_pipeline_run_end.assert_not_called()
+
+    def test_refused_resend_without_a_database_is_never_run(self) -> None:
+        """No database to rebuild from: the refused kept report leaves the
+        outbox, and the next time the id is served it is given up — not
+        run a second time."""
+        main._recorder = None
+        cfg = _make_config(name="orders")
+        kept = _success_report(cfg)
+        kept.run_id = self.RUN
+        main._outbox.put(
+            report_outbox.Entry(report_outbox.PIPELINE, kept, local=False, central=True)
+        )
+        self.client.report_pipeline_run.side_effect = [
+            ReportResult.REJECTED,
+            ReportResult.DELIVERED,
+        ]
+
+        self._process(cfg)
+        assert len(main._outbox) == 0
+        self._process(cfg)
+        self._process(cfg)
+
+        self.run.assert_not_called()
+        sent = [c.args[0] for c in self.client.report_pipeline_run.call_args_list]
+        assert [r.status for r in sent] == ["success", "failed"]
+
+    def test_given_up_transformation_report(self) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        self.recorder.finished_transformation_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+        self.client.get_transformation_configs.return_value = [cfg]
+
+        for _ in range(main._SERVED_RUN_MAX_ATTEMPTS + 1):
+            main._run_due_transformations(self.client, set(), tick=main._Tick())
+
+        self.t_run.assert_not_called()
+        [sent] = [
+            c.args[0] for c in self.client.report_transformation_run.call_args_list
+        ]
+        assert (sent.run_id, sent.status, sent.transformation_id) == (
+            "run-7",
+            "failed",
+            cfg.id,
+        )
 
     # --- transformations ---
 

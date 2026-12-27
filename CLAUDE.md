@@ -70,12 +70,14 @@ src/dlt_worker/       # Application source
   dbt_macros/         # dbt-oss's duckdb__create_table_as + Iceberg write.parquet.row-group-size, written into the clone (DuckDB 2.0 buffers 128 MB row groups otherwise). Follows DBT_VERSION in the Dockerfile
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in
-  report_outbox.py    # Final run reports not delivered yet, on the worker's volume ($DLT_STATE_DIR/..run-reports), sent again at startup and every tick (README "Undelivered final reports")
-  workspace_db.py     # Local-first run recording into the workspace Postgres database; reads a finished run back as its report (main._redeliver: a run id executes at most once, README local-first section); a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
+  report_outbox.py    # Final run reports not delivered yet, on the worker's volume ($DLT_STATE_DIR/..run-reports), sent again at startup and every tick (README "Undelivered final reports"); plus ..run-reports-ran/ markers that outlive them, the record that a served id ran here (main._finished_here)
+  workspace_db.py     # Local-first run recording into the workspace Postgres database; reads a finished pipeline, transformation or workflow run back as its report (main._redeliver: a run id executes at most once, a served id's wait is bounded by main._SERVED_RUN_MAX_ATTEMPTS, README local-first section); a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
   _patching.py        # What iceberg_stream.apply() does to dlt, undone after a test; every test that loads Iceberg uses it
+  test_workspace_db_postgres.py  # marked `db`: workspace_db's SQL against a real Postgres at TEST_DATABASE_URL, skipped without it (README "Development")
   fixtures/rest_api/  # shared rest_api corpus (valid/, invalid/), vendored by workspace-api with the schema
+scripts/apply-workspace-api-migrations.sh  # builds the `db` tests' schema from workspace-api's postgres/migrations at the tag in .workspace-api-version (CI's DB job)
 scripts/vendor-workspace-api.sh  # vendors workspace-api's credential-binding fixture (tests/fixtures/credential_binding/) and published pipeline schema (src/dlt_worker/schemas/workspace_pipeline.schema.json) at the release tag in .workspace-api-version; CI fails on drift
 scripts/dbt-read-check/  # Docker-based check that what the image's dbt writes reads the same in DuckFlight, Rill's DuckDB and PyIceberg, also after a PyIceberg delete and iceberg-maintenance; re-run on any dbt/driver bump
 scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database pipeline under the chart's 640Mi/1-CPU limits: initial load, then incremental merges, with peak memory, how much of the Iceberg table each merge rewrote, and `verify` against the source; `run.sh three`: the 3-table load; the merge's cases (README "The merge"); spike.py/spike.sh: the standalone spike it was designed from (README "Spike"). Re-run the merge cases on any change to iceberg_merge.py or a pyiceberg/pyarrow/dlt bump
@@ -83,6 +85,6 @@ scripts/pg-merge-bench/  # Docker-based measurement of a Postgres sql_database p
 
 ## CI/CD
 
-- **CI**: GitHub Actions runs `ruff check`, `ruff format`, `ty check`, and `pytest` on push to master and PRs; on master a separate job publishes a coverage badge to the `gh-pages` branch
+- **CI**: GitHub Actions runs `ruff check`, `ruff format`, `ty check`, and `pytest` on push to master and PRs, and a DB job runs `pytest -m db` against a postgres:17 service migrated to workspace-api's schema at `.workspace-api-version` (locally: README "Development"); on master a separate job publishes a coverage badge to the `gh-pages` branch
 - **Release**: Tag `v*` triggers Docker build + push to GHCR (linux/amd64 + linux/arm64). `pyproject.toml`'s `version` is the one source of the version (the image reports it as telemetry's `service.version`): bump it and `uv.lock` (`uv lock`) in a PR, merge, then tag that commit `v<version>`. `scripts/check_version.py` refuses a tag that differs (release.yml, before anything is built) and, in CI, a version below the newest `v*` tag
 - **Python version**: `.python-version` is the one source; uv runs lint and tests on it, and CI fails unless every `FROM python:` in the Dockerfile is the same minor (Dependabot bumps the FROM only, so move both in its PR)

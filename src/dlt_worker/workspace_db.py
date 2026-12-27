@@ -790,16 +790,11 @@ class WorkspaceRecorder:
                 if not runs:
                     return []
                 steps = conn.execute(
-                    """
-                    SELECT workflow_run_id::text, position, kind, ref_id::text,
-                           name, status,
-                           COALESCE(pipeline_run_id::text, ''),
-                           COALESCE(transformation_run_id::text, ''),
-                           started_at, completed_at, error_message
-                      FROM workflow_step_runs
-                     WHERE workflow_run_id = ANY(%s::uuid[])
-                     ORDER BY workflow_run_id, position
-                    """,
+                    "SELECT workflow_run_id::text, "
+                    + _STEP_COLUMNS
+                    + " FROM workflow_step_runs"
+                    " WHERE workflow_run_id = ANY(%s::uuid[])"
+                    " ORDER BY workflow_run_id, position",
                     ([row[0] for row in runs],),
                 ).fetchall()
         except Exception:
@@ -814,6 +809,64 @@ class WorkspaceRecorder:
             _orphan_failure(run, [st for st in steps if st[0] == run[0]], now)
             for run in runs
         ]
+
+    def finished_workflow_run(self, run_id: str) -> WorkflowRunReport | RunLookup:
+        """As ``finished_pipeline_run``, for a workflow run: its final report
+        rebuilt from the ``workflow_runs`` row and its step rows.
+
+        Those tables exist only where this database is workspace-api's own
+        (``_workflow_tables_present``); a standalone store has none, and
+        reads as NOT_FINISHED — the outbox is then the only record. Asked
+        in the same connection as the run, so a database error is
+        UNREADABLE, never "no tables".
+        """
+        desc = f"workflow run {run_id}"
+        try:
+            with self._connect() as conn:
+                present = conn.execute(
+                    "SELECT to_regclass('workflow_runs') IS NOT NULL"
+                    " AND to_regclass('workflow_step_runs') IS NOT NULL",
+                    (),
+                ).fetchone()
+                if not (present and present[0]):
+                    return RunLookup.NOT_FINISHED
+                run = conn.execute(
+                    """
+                    SELECT workflow_id::text, status, trigger, started_at,
+                           completed_at, error_message
+                      FROM workflow_runs
+                     WHERE id = %s AND (status = 'running' OR workflow_runs."""
+                    + _FINISHED
+                    + ")",
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    return RunLookup.NOT_FINISHED
+                if run[1] == "running":
+                    return RunLookup.STARTED
+                steps = conn.execute(
+                    "SELECT "
+                    + _STEP_COLUMNS
+                    + " FROM workflow_step_runs WHERE workflow_run_id = %s"
+                    " ORDER BY position",
+                    (run_id,),
+                ).fetchall()
+        except Exception:
+            logger.warning(
+                "Workspace DB: could not read the finished %s", desc, exc_info=True
+            )
+            return RunLookup.UNREADABLE
+        workflow_id, status, trigger, started_at, completed_at, error = run
+        return WorkflowRunReport(
+            run_id=run_id,
+            workflow_id=workflow_id,
+            status=status,
+            trigger=trigger,
+            started_at=_iso(started_at),
+            completed_at=_iso(completed_at),
+            error_message=error,
+            step_runs=[_step_report(row) for row in steps],
+        )
 
 
 _ORPHANED = "worker restarted mid-run"
@@ -847,6 +900,32 @@ def _run_warnings(raw: Any) -> list[RunWarning]:
     return warnings
 
 
+# A workflow_step_runs row as _step_report reads it.
+_STEP_COLUMNS: LiteralString = (
+    "position, kind, ref_id::text, name, status,"
+    " COALESCE(pipeline_run_id::text, ''),"
+    " COALESCE(transformation_run_id::text, ''),"
+    " started_at, completed_at, error_message"
+)
+
+
+def _step_report(row: tuple[Any, ...]) -> WorkflowStepRunReport:
+    """A step row (``_STEP_COLUMNS``) as the step's report."""
+    position, kind, ref_id, name, status, p_run, t_run, s_at, c_at, err = row
+    return WorkflowStepRunReport(
+        position=position,
+        kind=kind,
+        ref_id=ref_id,
+        name=name,
+        status=status,
+        pipeline_run_id=p_run,
+        transformation_run_id=t_run,
+        started_at=_iso(s_at),
+        completed_at=_iso(c_at),
+        error_message=err,
+    )
+
+
 def _orphan_failure(
     run: tuple[Any, ...], steps: list[tuple[Any, ...]], now: datetime
 ) -> WorkflowRunReport:
@@ -855,25 +934,14 @@ def _orphan_failure(
     run_id, workflow_id, trigger, started_at = run
     step_runs: list[WorkflowStepRunReport] = []
     interrupted: WorkflowStepRunReport | None = None
-    for _, position, kind, ref_id, name, status, p_run, t_run, s_at, c_at, err in steps:
-        step = WorkflowStepRunReport(
-            position=position,
-            kind=kind,
-            ref_id=ref_id,
-            name=name,
-            status=status,
-            pipeline_run_id=p_run,
-            transformation_run_id=t_run,
-            started_at=_iso(s_at),
-            completed_at=_iso(c_at),
-            error_message=err,
-        )
-        if status == "running":
+    for row in steps:
+        step = _step_report(row[1:])
+        if step.status == "running":
             step.status = "failed"
             step.completed_at = now.isoformat()
             step.error_message = f"{_ORPHANED} (the worker stopped while this step ran)"
             interrupted = interrupted or step
-        elif status == "pending":
+        elif step.status == "pending":
             step.status = "skipped"
         step_runs.append(step)
     if interrupted is not None:

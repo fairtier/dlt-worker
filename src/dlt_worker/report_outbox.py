@@ -20,6 +20,10 @@ depth, so the snapshot sidecar never commits a report to Gitea (scheduler.json
 uses the same pattern for its temp file). A lost PVC loses the reports, and
 the sweeps then cover those runs as before.
 
+Every kept report also leaves an empty ``..run-reports-ran/<kind>-<run id>``
+marker that outlives it (``RAN_MAX_AGE_SECONDS``): the worker's record that the id ran
+here, for an id the API serves again after its report is gone.
+
 Bounded: at most ``MAX_ENTRIES`` reports, ``MAX_BYTES`` in all, none older
 than ``MAX_AGE_SECONDS`` — the oldest go first, and each drop is logged and
 counted. Written atomically (temp file, fsync, rename), mode 0600. A report
@@ -64,6 +68,15 @@ MAX_AGE_SECONDS = 7 * 24 * 3600
 MAX_ENTRIES = 500
 # dbt's per-node results are the only large part (a few KB per model).
 MAX_BYTES = 64 * 1024 * 1024
+# A run whose final report was kept leaves an empty marker,
+# ``<dir>-ran/<kind>-<run id>``, that outlives the report: once the report is gone
+# (delivered, refused for good, or dropped by the bounds above), the marker
+# still says the id ran here, so a served id is never run twice
+# (main._finished_here). Twice the report's age, so a report dropped as too
+# old still leaves a week of marker; bounded in count as well.
+RAN_MAX_AGE_SECONDS = 2 * MAX_AGE_SECONDS
+RAN_MAX_ENTRIES = 10 * MAX_ENTRIES
+_RAN_SUFFIX = "-ran"
 
 _FORMAT = 1
 # Run ids are UUIDs (the API's pending id, or the worker's uuid4); anything
@@ -118,8 +131,11 @@ class ReportOutbox:
     def __init__(self, directory: str | None = None) -> None:
         self._dir = directory
         self._entries: dict[str, Entry] = {}
+        # "<kind>-<run id>" -> when its first final report was kept.
+        self._ran: dict[str, float] = {}
         if directory is not None:
             self._load()
+            self._load_ran()
 
     @classmethod
     def in_state_dir(cls, state_dir: str) -> ReportOutbox:
@@ -165,7 +181,51 @@ class ReportOutbox:
         entry.saved_at = entry.saved_at or time.time()
         self._entries[entry.key] = entry
         self._write(entry)
+        self._mark_ran(entry)
         self.prune()
+
+    def ran(self, kind: str, run_id: str) -> bool:
+        """Whether a final report of this run was ever kept here (within
+        RAN_MAX_AGE_SECONDS), delivered since or not."""
+        return f"{kind}-{run_id}" in self._ran
+
+    def mark_ran(self, kind: str, run_id: str) -> None:
+        """Record, durably, that a run of this id has started here — for a
+        run with no other record until its end (a workflow run: main's
+        _execute_workflow), so a worker killed mid-run never runs the served
+        id again."""
+        self._mark(f"{kind}-{run_id}", run_id, durable=True)
+
+    def _mark_ran(self, entry: Entry) -> None:
+        self._mark(entry.key, entry.run_id, durable=False)
+
+    def _mark(self, key: str, run_id: str, *, durable: bool) -> None:
+        if key in self._ran:
+            return
+        self._ran[key] = time.time()
+        if self._dir is None or not _SAFE_ID.match(run_id):
+            return
+        ran_dir = self._dir + _RAN_SUFFIX
+        try:
+            os.makedirs(ran_dir, mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(ran_dir, key), os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                if durable:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if durable:
+                dir_fd = os.open(ran_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except OSError:
+            logger.warning(
+                "Could not mark run %s as run on disk — a restart forgets it",
+                run_id,
+                exc_info=True,
+            )
 
     def save(self, entry: Entry) -> None:
         """Persist what an entry still owes, or remove it once it owes
@@ -204,6 +264,13 @@ class ReportOutbox:
             entry = kept.pop(0)
             total -= entry.size
             self._drop(entry, "outbox full")
+        marks = sorted(self._ran.items(), key=lambda kv: kv[1])
+        old = [k for k, at in marks if now - at > RAN_MAX_AGE_SECONDS]
+        old += [k for k, _ in marks[: max(0, len(marks) - RAN_MAX_ENTRIES)]]
+        for key in dict.fromkeys(old):
+            self._ran.pop(key, None)
+            if self._dir is not None:
+                _unlink_quietly(os.path.join(self._dir + _RAN_SUFFIX, key))
 
     def _drop(self, entry: Entry, reason: str) -> None:
         self.remove(entry)
@@ -308,12 +375,29 @@ class ReportOutbox:
                 continue
             entry.size = len(raw)
             self._entries[entry.key] = entry
+            self._ran.setdefault(entry.key, entry.saved_at)
         if self._entries:
             logger.warning(
                 "%d final run report(s) from before the restart not delivered "
                 "yet — sending them again",
                 len(self._entries),
             )
+        self.prune()
+
+    def _load_ran(self) -> None:
+        assert self._dir is not None
+        ran_dir = self._dir + _RAN_SUFFIX
+        try:
+            names = os.listdir(ran_dir)
+        except OSError:
+            names = []
+        for name in names:
+            try:
+                self._ran.setdefault(
+                    name, os.stat(os.path.join(ran_dir, name)).st_mtime
+                )
+            except OSError:
+                pass
         self.prune()
 
 

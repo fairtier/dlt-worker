@@ -1,6 +1,6 @@
 [project]
 name = "dlt-worker"
-version = "0.37.2"
+version = "0.38.0"
 description = "Worker that runs dlt pipelines from file-based definitions (or the FairTier API) on a schedule"
 readme = "README.md"
 license = "Apache-2.0"
@@ -55,6 +55,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "db: needs a Postgres migrated with workspace-api's schema at TEST_DATABASE_URL (scripts/apply-workspace-api-migrations.sh); skipped without it, unless REQUIRE_TEST_DATABASE is set",
+]
 
 [tool.ruff]
 target-version = "py312"

@@ -59,8 +59,9 @@ jobs:
         run: uv run ty check
 
       # The shared credential-binding fixture and the pipeline schema must
-      # match workspace-api at the pin in .workspace-api-version: re-fetch and
-      # fail on any difference.
+      # match workspace-api at the pin in .workspace-api-version (the DB job
+      # builds its schema from the same pin): re-fetch and fail on any
+      # difference.
       - name: workspace-api fixture and schema match the pin
         run: |
           scripts/vendor-workspace-api.sh
@@ -87,6 +88,45 @@ jobs:
         with:
           name: coverage-json
           path: coverage.json
+
+  # The worker's SQL against a real Postgres: the Test job's mocks show what
+  # a statement sends, not what it does to a row. The schema is
+  # workspace-api's own migrations at the release in .workspace-api-version
+  # (scripts/apply-workspace-api-migrations.sh); `pytest -m db` runs the
+  # tests marked db, which REQUIRE_TEST_DATABASE stops from skipping.
+  db:
+    name: DB
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: workspace
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/workspace
+      REQUIRE_TEST_DATABASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: workspace-api schema at the pin
+        run: scripts/apply-workspace-api-migrations.sh "$TEST_DATABASE_URL"
+
+      - name: DB tests
+        run: uv run pytest -v -m db
 
   # Separate job so the job that executes the test suite (arbitrary
   # project code) never carries write permissions. The badge is built and

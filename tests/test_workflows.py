@@ -9,6 +9,7 @@ and that nothing runs twice in one tick.
 from __future__ import annotations
 
 import copy
+import logging
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -18,7 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main, report_outbox, workspace_db
+from dlt_worker import config, main, report_outbox, telemetry, workspace_db
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -1209,3 +1210,263 @@ class TestFinalizeOrphanedWorkflowRuns:
         client = MagicMock()
         main._finalize_orphaned_workflow_runs(client)
         client.report_workflow_run.assert_not_called()
+
+
+class TestServedWorkflowRunsOnce:
+    """A workflow run id executes at most once per worker, as a pipeline's
+    or a transformation's does (main._served_workflow): a served Run-now id
+    whose final report the outbox still holds, or whose row has finished in
+    the workspace database, is not run again — its report is sent again; a
+    row still running, or a database that cannot be asked, waits."""
+
+    RUN = "pend-1"
+
+    @pytest.fixture(autouse=True)
+    def _setup(self) -> Iterator[None]:
+        main._shutdown = False
+        main._workflow_started_at.clear()
+        main._redelivery_logged.clear()
+        self.recorder = mock_recorder()
+        main._recorder = self.recorder
+        self.execute = patch("dlt_worker.main._execute_workflow").start()
+        yield
+        patch.stopall()
+        main._recorder = None
+        main._workflow_started_at.clear()
+        main._redelivery_logged.clear()
+
+    def _run(self, rec: _Recorder) -> None:
+        main._run_due_workflows(rec.client, main._Tick(), [])
+
+    def _served(self, **overrides: Any) -> WorkflowConfig:
+        return _wf(trigger_now=True, pending_run_id=self.RUN, **overrides)
+
+    @staticmethod
+    def _final(run_id: str = RUN, status: str = "success") -> WorkflowRunReport:
+        report = _wf_report()
+        report.run_id, report.status, report.trigger = run_id, status, "manual"
+        return report
+
+    def test_kept_report_past_the_hold_back_bound_is_sent_not_rerun(self) -> None:
+        """The old hole: after _WORKFLOW_REPORT_MAX_ATTEMPTS the workflow was
+        no longer held back, and the same served id ran again, reloading its
+        steps. Now the id is checked first: its kept report goes out."""
+        kept = self._final()
+        _keep(kept, attempts=main._WORKFLOW_REPORT_MAX_ATTEMPTS)
+        assert not main._held_back(self._served())
+        rec = _Recorder([self._served()])
+        rec.accept = ReportResult.TRANSIENT
+
+        with patch("dlt_worker.main.telemetry.add_event") as event:
+            self._run(rec)
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        self.recorder.finished_workflow_run.assert_not_called()
+        assert rec.sent == [kept, kept]
+        assert event.call_args_list[0].args == (
+            "run.already_finished",
+            {
+                telemetry.ATTR_RUN_ID: self.RUN,
+                "dlt_worker.redelivered_from": "outbox",
+            },
+        )
+        entry = main._outbox.get(report_outbox.WORKFLOW, self.RUN)
+        assert entry is not None and entry.attempts == 12
+
+        rec.accept = ReportResult.DELIVERED
+        self._run(rec)
+        assert len(main._outbox) == 0
+        self.execute.assert_not_called()
+
+    def test_finished_row_is_sent_again_not_rerun(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stored = self._final(status="failed")
+        self.recorder.finished_workflow_run.return_value = stored
+        rec = _Recorder([self._served()])
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        self.recorder.finished_workflow_run.assert_called_once_with(self.RUN)
+        assert rec.sent == [stored]
+        assert "Workflow run pend-1 has already finished" in caplog.text
+        assert len(main._outbox) == 0
+
+    def test_running_row_is_held_back(self, caplog: pytest.LogCaptureFixture) -> None:
+        self.recorder.finished_workflow_run.return_value = (
+            workspace_db.RunLookup.STARTED
+        )
+        rec = _Recorder([self._served()])
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dlt_worker.main"),
+            patch("dlt_worker.main.telemetry.add_event") as event,
+        ):
+            self._run(rec)
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        assert rec.sent == []
+        assert caplog.text.count("never recorded its end") == 1
+        assert "stuck-run sweep" in caplog.text
+        assert "run.already_started" in [c.args[0] for c in event.call_args_list]
+
+    def test_unreadable_database_waits_a_tick(self) -> None:
+        self.recorder.finished_workflow_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+        rec = _Recorder([self._served()])
+
+        with patch("dlt_worker.main.telemetry.add_event") as event:
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        assert rec.sent == []
+        assert "run.finished_check_failed" in [c.args[0] for c in event.call_args_list]
+
+    def test_unreadable_database_is_given_up_after_the_bound(self) -> None:
+        self.recorder.finished_workflow_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+        rec = _Recorder([self._served()])
+
+        for _ in range(main._SERVED_RUN_MAX_ATTEMPTS + 2):
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        [sent] = rec.sent
+        assert (sent.run_id, sent.workflow_id, sent.status, sent.trigger) == (
+            self.RUN,
+            "w1",
+            "failed",
+            "manual",
+        )
+        assert [s.status for s in sent.step_runs] == ["skipped", "skipped"]
+        assert "could not say whether" in sent.error_message
+
+    def test_refused_resend_is_given_up_after_the_bound(self) -> None:
+        stored = self._final()
+        self.recorder.finished_workflow_run.return_value = stored
+        rec = _Recorder([self._served()])
+        rec.client.report_workflow_run.side_effect = None
+
+        sent: list[WorkflowRunReport] = []
+
+        def report(r: WorkflowRunReport) -> ReportResult:
+            sent.append(copy.deepcopy(r))
+            return ReportResult.REJECTED if r is stored else ReportResult.DELIVERED
+
+        rec.client.report_workflow_run.side_effect = report
+
+        for _ in range(main._SERVED_RUN_MAX_ATTEMPTS + 2):
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in sent] == ["success"] * 10 + ["failed"]
+
+    def test_unfinished_row_runs_under_its_id(self) -> None:
+        rec = _Recorder([self._served()])
+
+        self._run(rec)
+
+        self.execute.assert_called_once()
+        wf, trigger = self.execute.call_args.args[:2]
+        assert (wf.pending_run_id, trigger) == (self.RUN, "manual")
+
+    def test_finished_id_also_due_by_cron_runs_fresh(self) -> None:
+        """The stale Run-now is satisfied by its report; the cron slot due
+        as well is a run of its own, under a new id."""
+        stored = self._final()
+        self.recorder.finished_workflow_run.return_value = stored
+        rec = _Recorder([self._served(schedule="0 3 * * *")])  # never run: due
+
+        self._run(rec)
+
+        assert rec.sent == [stored]
+        self.execute.assert_called_once()
+        wf, trigger = self.execute.call_args.args[:2]
+        assert (wf.pending_run_id, wf.trigger_now, trigger) == ("", False, "schedule")
+
+    def test_without_a_database_only_the_outbox_answers(self) -> None:
+        main._recorder = None
+        rec = _Recorder([self._served()])
+
+        self._run(rec)
+
+        self.execute.assert_called_once()
+
+    def test_refused_kept_report_on_a_box_is_given_up_not_rerun(self) -> None:
+        """A box: the database is the API's own and shows the served id
+        pending, so only the outbox knows the run happened. Its kept report
+        refused for good leaves the outbox; the id's marker still says it
+        ran, so it is given up — reported failed once — never run again."""
+        _keep(self._final(), attempts=main._WORKFLOW_REPORT_MAX_ATTEMPTS)
+        rec = _Recorder([self._served()])
+        rec.accept = ReportResult.REJECTED
+
+        self._run(rec)
+        assert main._outbox.get(report_outbox.WORKFLOW, self.RUN) is None
+        rec.accept = ReportResult.DELIVERED
+        for _ in range(3):
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["success", "failed"]
+        assert "already started it" in rec.sent[-1].error_message
+
+    def test_refused_flush_is_remembered_across_a_restart(self, tmp_path: Path) -> None:
+        """The flush drops the refused report; a restarted worker (a new
+        outbox on the same volume) still does not run the id."""
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        _keep(self._final(), attempts=1)
+        client = MagicMock()
+        client.report_workflow_run.return_value = ReportResult.REJECTED
+        main._flush_outbox(client)
+        assert len(main._outbox) == 0
+
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        rec = _Recorder([self._served()])
+        self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["failed"]
+
+    def test_killed_mid_run_with_every_report_missed_is_never_rerun(
+        self, tmp_path: Path
+    ) -> None:
+        """The start mark is the only record of a workflow killed mid-run
+        whose reports all missed (the row stays pending on a box): a
+        restarted worker gives the served id up instead of loading its
+        steps again."""
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        main._outbox.mark_ran(report_outbox.WORKFLOW, self.RUN)
+
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        rec = _Recorder([self._served()])
+        self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["failed"]
+
+
+def test_a_served_workflow_run_is_marked_before_its_first_step() -> None:
+    main._shutdown = False
+    seen: list[bool] = []
+    with patch(
+        "dlt_worker.main._run_workflow_step",
+        side_effect=lambda *a: seen.append(
+            main._outbox.ran(report_outbox.WORKFLOW, "pend-1")
+        ),
+    ):
+        rec = _Recorder([])
+        main._execute_workflow(
+            _wf(trigger_now=True, pending_run_id="pend-1"),
+            "manual",
+            main._Tick(),
+            {},
+            rec.client,
+        )
+    assert seen and seen[0] is True
