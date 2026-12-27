@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main, report_outbox
+from dlt_worker import config, main, report_outbox, workspace_db
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -1834,6 +1834,70 @@ class TestLocalFirstRecording:
         run_id, report = rec.record_transformation_run_end.call_args[0]
         assert run_id == "run-7"
         assert report.status == "success"
+
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_pipeline_start_over_a_finished_row_is_logged_and_runs(
+        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A start the database refuses because the row has finished (a
+        retried or late start) is not an error: logged, and the run goes
+        ahead to its final report, as workspace-api treats a late running
+        report."""
+        cfg = _make_config(trigger_now=True, pending_run_id="run-42")
+        mock_run.return_value = _success_report(cfg)
+        self.recorder.record_pipeline_run_start.return_value = (
+            workspace_db.StartResult.FINISHED
+        )
+        client = MagicMock()
+        client.report_pipeline_run.return_value = True
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            report, run_id = main._execute_pipeline(cfg, datetime.now(UTC), client)
+
+        assert run_id == "run-42"
+        assert report is not None and report.status == "success"
+        mock_run.assert_called_once()
+        self.recorder.record_pipeline_run_end.assert_called_once()
+        assert "run-42 has already finished" in caplog.text
+
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_recorded_start_logs_nothing(
+        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cfg = _make_config(trigger_now=True, pending_run_id="run-42")
+        mock_run.return_value = _success_report(cfg)
+        self.recorder.record_pipeline_run_start.return_value = (
+            workspace_db.StartResult.RECORDED
+        )
+        client = MagicMock()
+        client.report_pipeline_run.return_value = True
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            main._execute_pipeline(cfg, datetime.now(UTC), client)
+
+        assert "already finished" not in caplog.text
+
+    @patch("dlt_worker.main.run_transformation_isolated")
+    def test_transformation_start_over_a_finished_row_is_logged_and_runs(
+        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        client = MagicMock()
+        client.report_transformation_run.return_value = True
+        mock_run.return_value = _transformation_report()
+        self.recorder.record_transformation_run_start.return_value = (
+            workspace_db.StartResult.FINISHED
+        )
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            report = main._execute_transformation(
+                cfg, datetime.now(UTC), client, "manual"
+            )
+
+        assert report.status == "success"
+        mock_run.assert_called_once()
+        self.recorder.record_transformation_run_end.assert_called_once()
+        assert "Transformation run run-7 has already finished" in caplog.text
 
 
 class _Clock:

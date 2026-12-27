@@ -23,6 +23,7 @@ unset = feature off entirely.
 
 from __future__ import annotations
 
+import enum
 import logging
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
@@ -62,6 +63,35 @@ def _log_missing_column_once(operation: str) -> None:
         " until the workspace-api migration lands",
         operation,
     )
+
+
+# A run row that has finished, as workspace-api judges it (its
+# postgres.finishedRun): success or failed. The worker's start writes — the
+# only writes that set a run to running — never land on such a row, so a
+# retried or late start cannot reopen a finished run, as a late "running"
+# report to the API cannot (workspace-api 0.86.0). An end write still lands
+# over one, as a final report does there: the real outcome corrects a sweep's
+# "worker restarted mid-run" guess. Appended to a column reference
+# (``pipeline_runs.`` + this).
+_FINISHED: LiteralString = "status IN ('success', 'failed')"
+
+
+class StartResult(enum.Enum):
+    """How a run's start write ended."""
+
+    RECORDED = "recorded"
+    # The row is there and has finished: nothing was written.
+    FINISHED = "finished"
+    # A database error (logged and swallowed, like every write).
+    FAILED = "failed"
+
+
+def _start_result(rowcount: int | None) -> StartResult:
+    if rowcount is None:
+        return StartResult.FAILED
+    # The upsert inserts or updates exactly one row unless its conflict WHERE
+    # refused the update: the row exists and has finished.
+    return StartResult.RECORDED if rowcount else StartResult.FINISHED
 
 
 def from_env() -> WorkspaceRecorder | None:
@@ -224,9 +254,11 @@ class WorkspaceRecorder:
 
     def record_pipeline_run_start(
         self, run_id: str, pipeline_id: str, started_at: datetime
-    ) -> None:
+    ) -> StartResult:
         # Upsert: a Run-now id retried after a crash reuses its row — reset
-        # the outcome columns so the row reads as a fresh attempt.
+        # the outcome columns so the row reads as a fresh attempt. Only while
+        # the row has not finished (_NOT_FINISHED): a retried or late start of
+        # a run already success/failed changes nothing (StartResult.FINISHED).
         #
         # Reset to the column DEFAULT, not NULL: rows_loaded and
         # error_message are NOT NULL in both schemas, so writing NULL fails
@@ -235,7 +267,7 @@ class WorkspaceRecorder:
         # nullable and genuinely means "not finished", so it stays NULL.
         # warnings too: a retried row must not show the last attempt's
         # warnings while it runs (or, if the end write is lost, after).
-        self._execute(
+        rowcount = self._execute(
             """
             INSERT INTO pipeline_runs (id, pipeline_id, status, started_at)
             VALUES (%s, %s, 'running', %s)
@@ -246,7 +278,8 @@ class WorkspaceRecorder:
                 rows_loaded = DEFAULT,
                 error_message = DEFAULT,
                 warnings = DEFAULT
-            """,
+             WHERE NOT pipeline_runs."""
+            + _FINISHED,
             (run_id, pipeline_id, started_at),
             desc=f"pipeline run start {run_id}",
             operation="pipeline_run_start",
@@ -260,10 +293,12 @@ class WorkspaceRecorder:
                     completed_at = NULL,
                     rows_loaded = DEFAULT,
                     error_message = DEFAULT
-                """,
+                 WHERE NOT pipeline_runs."""
+                + _FINISHED,
                 (run_id, pipeline_id, started_at),
             ),
         )
+        return _start_result(rowcount)
 
     def record_pipeline_run_end(
         self, run_id: str, report: PipelineRunReport
@@ -316,8 +351,9 @@ class WorkspaceRecorder:
 
     def record_transformation_run_start(
         self, run_id: str, transformation_id: str, started_at: datetime
-    ) -> None:
-        self._execute(
+    ) -> StartResult:
+        # As record_pipeline_run_start: a finished row is never reopened.
+        rowcount = self._execute(
             """
             INSERT INTO transformation_runs
                 (id, transformation_id, status, started_at)
@@ -333,11 +369,13 @@ class WorkspaceRecorder:
                 tests_failed = DEFAULT,
                 model_results = DEFAULT,
                 error_message = DEFAULT
-            """,
+             WHERE NOT transformation_runs."""
+            + _FINISHED,
             (run_id, transformation_id, started_at),
             desc=f"transformation run start {run_id}",
             operation="transformation_run_start",
         )
+        return _start_result(rowcount)
 
     def record_transformation_run_end(
         self, run_id: str, report: TransformationRunReport

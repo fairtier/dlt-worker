@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from croniter import croniter
+from opentelemetry.trace import Span
 
 from dlt_worker import config, iceberg_stream, report_outbox, telemetry, workspace_db
 from dlt_worker.api_client import (
@@ -463,6 +464,28 @@ def _poll_and_run(client: APIClient) -> None:
     _run_due_transformations(client, tick.succeeded, transformations, tick)
 
 
+def _note_finished_start(
+    result: workspace_db.StartResult, kind: str, run_id: str, span: Span
+) -> None:
+    """Log a start write the workspace database refused because the run's row
+    has already finished (workspace_db._FINISHED).
+
+    Not an error: the row keeps its outcome, as workspace-api keeps it for a
+    late "running" report, and the run goes ahead. Its final report lands as
+    any final report does, over the finished row.
+    """
+    if result is not workspace_db.StartResult.FINISHED:
+        return
+    span.add_event("workspace_db.run_already_finished")
+    logger.warning(
+        "%s run %s has already finished in the workspace database; its"
+        " running mark is not written over it (the run goes ahead, and its"
+        " final report replaces the recorded outcome)",
+        kind.capitalize(),
+        run_id,
+    )
+
+
 def _execute_pipeline(
     cfg: PipelineConfig,
     now: datetime,
@@ -510,7 +533,10 @@ def _execute_pipeline(
         },
     ) as span:
         if _recorder:
-            _recorder.record_pipeline_run_start(local_run_id, cfg.id, run_started_at)
+            started_row = _recorder.record_pipeline_run_start(
+                local_run_id, cfg.id, run_started_at
+            )
+            _note_finished_start(started_row, "pipeline", local_run_id, span)
         if on_start is not None:
             on_start(local_run_id)
 
@@ -1090,9 +1116,10 @@ def _execute_transformation(
         },
     ) as span:
         if _recorder:
-            _recorder.record_transformation_run_start(
+            started_row = _recorder.record_transformation_run_start(
                 local_run_id, cfg.id, run_started_at
             )
+            _note_finished_start(started_row, "transformation", local_run_id, span)
         if on_start is not None:
             on_start(local_run_id)
 
