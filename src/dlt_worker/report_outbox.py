@@ -144,6 +144,10 @@ class ReportOutbox:
     def run_ids(self) -> set[str]:
         return {e.run_id for e in self._entries.values()}
 
+    def get(self, kind: str, run_id: str) -> Entry | None:
+        """The undelivered final report of this run, if the outbox holds it."""
+        return self._entries.get(f"{kind}-{run_id}")
+
     def workflow_entry(self, workflow_id: str) -> Entry | None:
         """The newest undelivered final report of a run of this workflow."""
         for entry in reversed(self.entries()):
