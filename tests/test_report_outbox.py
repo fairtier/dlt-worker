@@ -277,3 +277,42 @@ def test_workflow_entry_finds_a_workflows_kept_report() -> None:
     assert entry is not None
     assert entry.run_id == "w"
     assert outbox.workflow_entry("w2") is None
+
+
+class TestRanMarkers:
+    """A kept report leaves a marker that outlives it: the worker's record
+    that the id ran here (main._finished_here)."""
+
+    def _entry(self, run_id: str = "r-1") -> report_outbox.Entry:
+        report = WorkflowRunReport(
+            run_id=run_id,
+            workflow_id="w1",
+            status="success",
+            trigger="manual",
+            started_at="",
+        )
+        return report_outbox.Entry(
+            report_outbox.WORKFLOW, report, local=False, central=True
+        )
+
+    def test_marker_outlives_the_report_and_a_restart(self, tmp_path: Path) -> None:
+        box = report_outbox.ReportOutbox(str(tmp_path))
+        entry = self._entry()
+        box.put(entry)
+        box.remove(entry)
+
+        again = report_outbox.ReportOutbox(str(tmp_path))
+        assert len(again) == 0
+        assert again.ran(report_outbox.WORKFLOW, "r-1")
+        assert not again.ran(report_outbox.PIPELINE, "r-1")
+
+    def test_marker_is_pruned_after_its_age(self, tmp_path: Path) -> None:
+        box = report_outbox.ReportOutbox(str(tmp_path))
+        entry = self._entry()
+        box.put(entry)
+        box.remove(entry)
+
+        box.prune(now=time.time() + report_outbox.RAN_MAX_AGE_SECONDS + 1)
+
+        assert not box.ran(report_outbox.WORKFLOW, "r-1")
+        assert os.listdir(str(tmp_path) + "-ran") == []

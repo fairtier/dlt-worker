@@ -648,14 +648,17 @@ def _finished_here(
         _redeliver(kind, run_id, kept.report, "outbox", client, failure)
         return True
     if _recorder is None:
-        if wait is not None and wait.rejected:
-            # Its report was sent again and refused, and dropped from the
-            # outbox: nothing left to rebuild it from, and it has run.
-            _give_up(kind, run_id, failure, _REJECTED_REASON % wait.rejected, client)
-            return True
-        return False
-    found = lookup(_recorder)
+        found: _Lookup = workspace_db.RunLookup.NOT_FINISHED
+    else:
+        found = lookup(_recorder)
     if found is workspace_db.RunLookup.NOT_FINISHED:
+        if _outbox.ran(kind, run_id):
+            # Its final report was kept here once and is gone (delivered,
+            # refused for good, or dropped by the outbox's bounds), and no
+            # row says how it ended: a workflow run on a box (the API serves
+            # only pending rows), or no database. It ran: never again.
+            _give_up(kind, run_id, failure, _GONE_REASON, client)
+            return True
         _served_waits.pop(f"{kind}-{run_id}", None)
         return False
     if found is workspace_db.RunLookup.STARTED:
@@ -712,6 +715,10 @@ def _finished_meanwhile(kind: str, run_id: str) -> None:
 _UNREADABLE_REASON = (
     "not run: the workspace database could not say whether this run had"
     " already run on this worker (asked %d times) — start it again"
+)
+_GONE_REASON = (
+    "not run again: it already ran on this worker, and its final report is"
+    " no longer kept (refused by workspace-api, or dropped from the outbox)"
 )
 _REJECTED_REASON = (
     "not run again: it had already finished on this worker, but workspace-api"

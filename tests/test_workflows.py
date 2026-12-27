@@ -1397,3 +1397,39 @@ class TestServedWorkflowRunsOnce:
         self._run(rec)
 
         self.execute.assert_called_once()
+
+    def test_refused_kept_report_on_a_box_is_given_up_not_rerun(self) -> None:
+        """A box: the database is the API's own and shows the served id
+        pending, so only the outbox knows the run happened. Its kept report
+        refused for good leaves the outbox; the id's marker still says it
+        ran, so it is given up — reported failed once — never run again."""
+        _keep(self._final(), attempts=main._WORKFLOW_REPORT_MAX_ATTEMPTS)
+        rec = _Recorder([self._served()])
+        rec.accept = ReportResult.REJECTED
+
+        self._run(rec)
+        assert main._outbox.get(report_outbox.WORKFLOW, self.RUN) is None
+        rec.accept = ReportResult.DELIVERED
+        for _ in range(3):
+            self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["success", "failed"]
+        assert "no longer kept" in rec.sent[-1].error_message
+
+    def test_refused_flush_is_remembered_across_a_restart(self, tmp_path: Path) -> None:
+        """The flush drops the refused report; a restarted worker (a new
+        outbox on the same volume) still does not run the id."""
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        _keep(self._final(), attempts=1)
+        client = MagicMock()
+        client.report_workflow_run.return_value = ReportResult.REJECTED
+        main._flush_outbox(client)
+        assert len(main._outbox) == 0
+
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        rec = _Recorder([self._served()])
+        self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["failed"]

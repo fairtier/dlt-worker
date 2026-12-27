@@ -35,5 +35,5 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         )
     skip = pytest.mark.skip(reason="TEST_DATABASE_URL is not set")
     for item in items:
-        if "db" in item.keywords:
+        if item.get_closest_marker("db") is not None:
             item.add_marker(skip)
