@@ -67,14 +67,16 @@ def _log_missing_column_once(operation: str) -> None:
 
 
 # A run row that has finished, as workspace-api judges it (its
-# postgres.finishedRun): success or failed. The worker's start writes — the
+# postgres.finishedRun): success, failed or cancelled (a step run its
+# workflow run's cancel stopped, workspace-api migration 000031; neither
+# runs table has a status CHECK). The worker's start writes — the
 # only writes that set a run to running — never land on such a row, so a
 # retried or late start cannot reopen a finished run, as a late "running"
 # report to the API cannot (workspace-api 0.86.0). An end write still lands
 # over one, as a final report does there: the real outcome corrects a sweep's
 # "worker restarted mid-run" guess. Appended to a column reference
 # (``pipeline_runs.`` + this).
-_FINISHED: LiteralString = "status IN ('success', 'failed')"
+_FINISHED: LiteralString = "status IN ('success', 'failed', 'cancelled')"
 
 
 class StartResult(enum.Enum):
@@ -634,6 +636,7 @@ class WorkspaceRecorder:
         return self._fail_running(
             exclude,
             older_than=None,
+            cancelled=self._cancelled_step_runs(exclude),
             failure_log=(
                 "Workspace DB: could not fail the runs a previous worker left "
                 "running — the periodic stale-run sweep will, after 2 hours"
@@ -648,34 +651,52 @@ class WorkspaceRecorder:
         older_than: str | None,
         failure_log: str,
         done_log: str,
+        cancelled: Collection[str] = (),
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
         """Fail the ``running`` rows (started before ``older_than`` ago, when
-        given; never those in ``exclude``) and return them as reports."""
+        given; never those in ``exclude``) and return them as reports.
+
+        The rows in ``cancelled`` (``_cancelled_step_runs``) are ended
+        ``cancelled`` instead: the step they ran for was being cancelled, so
+        the run and its step agree, and nothing announces it."""
         skip = sorted(exclude)
-        params = (older_than, older_than, skip)
+        stop = sorted(cancelled)
+        params = (
+            stop,
+            stop,
+            _ORPHANED_CANCELLED,
+            _ORPHANED,
+            older_than,
+            older_than,
+            skip,
+        )
         try:
             with self._connect() as conn:
                 pipeline_rows = conn.execute(
                     """
                     UPDATE pipeline_runs
-                       SET status = 'failed',
+                       SET status = CASE WHEN id::text = ANY(%s::text[])
+                                         THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
-                           error_message = 'worker restarted mid-run'
+                           error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
                             OR started_at < now() - %s::interval)
                        AND id::text <> ALL(%s::text[])
                     RETURNING id::text, pipeline_id::text, started_at,
-                              completed_at, rows_loaded
+                              completed_at, rows_loaded, status, error_message
                     """,
                     params,
                 ).fetchall()
                 transformation_rows = conn.execute(
                     """
                     UPDATE transformation_runs
-                       SET status = 'failed',
+                       SET status = CASE WHEN id::text = ANY(%s::text[])
+                                         THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
-                           error_message = 'worker restarted mid-run'
+                           error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
                             OR started_at < now() - %s::interval)
@@ -683,7 +704,7 @@ class WorkspaceRecorder:
                     RETURNING id::text, transformation_id::text, started_at,
                               completed_at, commit_sha, models_total,
                               models_failed, tests_total, tests_failed,
-                              model_results::text
+                              model_results::text, status, error_message
                     """,
                     params,
                 ).fetchall()
@@ -693,21 +714,27 @@ class WorkspaceRecorder:
         pipelines = [
             PipelineRunReport(
                 pipeline_id=pipeline_id,
-                status="failed",
+                status=status,
                 started_at=_iso(started_at),
                 completed_at=_iso(completed_at),
                 rows_loaded=rows_loaded,
-                error_message=_ORPHANED,
+                error_message=error,
                 run_id=run_id,
             )
-            for run_id, pipeline_id, started_at, completed_at, rows_loaded in (
-                pipeline_rows
-            )
+            for (
+                run_id,
+                pipeline_id,
+                started_at,
+                completed_at,
+                rows_loaded,
+                status,
+                error,
+            ) in pipeline_rows
         ]
         transformations = [
             TransformationRunReport(
                 transformation_id=row[1],
-                status="failed",
+                status=row[10],
                 started_at=_iso(row[2]),
                 completed_at=_iso(row[3]),
                 commit_sha=row[4],
@@ -716,7 +743,7 @@ class WorkspaceRecorder:
                 tests_total=row[7],
                 tests_failed=row[8],
                 model_results=row[9],
-                error_message=_ORPHANED,
+                error_message=row[11],
                 run_id=row[0],
             )
             for row in transformation_rows
@@ -753,6 +780,48 @@ class WorkspaceRecorder:
             return False
         return bool(row and row[0])
 
+    def _cancelled_step_runs(self, exclude: Collection[str]) -> set[str]:
+        """The pipeline and transformation runs that a ``running`` workflow
+        run's ``running`` step made, where a cancel of that workflow run was
+        asked for (``workflow_runs.cancel_requested_at``, workspace-api
+        migration 000031) — but runs of a workflow run in ``exclude``.
+
+        For the startup claim: the worker that ran them stopped before it
+        acted on the cancel, and ``orphaned_workflow_runs`` reports their
+        steps cancelled, so their runs end cancelled too. None without the
+        workflow tables or the column (read through ``to_jsonb``, so an
+        older schema simply has no cancel), or on a database error (logged:
+        they are then failed, as before cancel existed).
+        """
+        if not self._workflow_tables_present():
+            return set()
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT COALESCE(s.pipeline_run_id::text,
+                                    s.transformation_run_id::text)
+                      FROM workflow_step_runs s
+                      JOIN workflow_runs r ON r.id = s.workflow_run_id
+                     WHERE r.status = 'running'
+                       AND s.status = 'running'
+                       AND COALESCE(to_jsonb(r) ->> 'cancel_requested_at', '')
+                           <> ''
+                       AND r.id::text <> ALL(%s::text[])
+                       AND COALESCE(s.pipeline_run_id, s.transformation_run_id)
+                           IS NOT NULL
+                    """,
+                    (sorted(exclude),),
+                ).fetchall()
+        except Exception:
+            logger.warning(
+                "Workspace DB: could not read the workflow runs being cancelled"
+                " — failing their steps' runs as orphans",
+                exc_info=True,
+            )
+            return set()
+        return {row[0] for row in rows}
+
     def orphaned_workflow_runs(
         self, exclude: Collection[str] = ()
     ) -> list[WorkflowRunReport]:
@@ -772,6 +841,12 @@ class WorkspaceRecorder:
         that never ran are skipped, finished ones are reported as they
         were. No workflow tables, or no database: none (the API's own
         stuck-run sweep covers those deployments).
+
+        A run whose cancel was asked for (``cancel_requested_at``, read
+        through ``to_jsonb`` so a schema before workspace-api migration 000031
+        has none) is reported ``cancelled`` instead: the running step
+        ``cancelled``, the rest as above. The worker stopped before it acted
+        on the cancel, and stopped is what was asked for.
         """
         if not self._workflow_tables_present():
             return []
@@ -779,7 +854,9 @@ class WorkspaceRecorder:
             with self._connect() as conn:
                 runs = conn.execute(
                     """
-                    SELECT id::text, workflow_id::text, trigger, started_at
+                    SELECT id::text, workflow_id::text, trigger, started_at,
+                           COALESCE(to_jsonb(workflow_runs)
+                                    ->> 'cancel_requested_at', '') <> ''
                       FROM workflow_runs
                      WHERE status = 'running'
                        AND id::text <> ALL(%s::text[])
@@ -870,6 +947,11 @@ class WorkspaceRecorder:
 
 
 _ORPHANED = "worker restarted mid-run"
+# A step run's own run, ended by the startup claim while its workflow run
+# was being cancelled.
+_ORPHANED_CANCELLED = (
+    "cancelled: its workflow run was cancelled (the worker restarted while it ran)"
+)
 
 
 def _iso(value: datetime | None) -> str:
@@ -901,17 +983,20 @@ def _run_warnings(raw: Any) -> list[RunWarning]:
 
 
 # A workflow_step_runs row as _step_report reads it.
+# ``attempt`` (workspace-api migration 000031) through to_jsonb, so a schema
+# before it reads as 0, "not counted".
 _STEP_COLUMNS: LiteralString = (
     "position, kind, ref_id::text, name, status,"
     " COALESCE(pipeline_run_id::text, ''),"
     " COALESCE(transformation_run_id::text, ''),"
-    " started_at, completed_at, error_message"
+    " started_at, completed_at, error_message,"
+    " COALESCE((to_jsonb(workflow_step_runs) ->> 'attempt')::int, 0)"
 )
 
 
 def _step_report(row: tuple[Any, ...]) -> WorkflowStepRunReport:
     """A step row (``_STEP_COLUMNS``) as the step's report."""
-    position, kind, ref_id, name, status, p_run, t_run, s_at, c_at, err = row
+    position, kind, ref_id, name, status, p_run, t_run, s_at, c_at, err, att = row
     return WorkflowStepRunReport(
         position=position,
         kind=kind,
@@ -923,38 +1008,54 @@ def _step_report(row: tuple[Any, ...]) -> WorkflowStepRunReport:
         started_at=_iso(s_at),
         completed_at=_iso(c_at),
         error_message=err,
+        attempt=att,
     )
 
 
 def _orphan_failure(
     run: tuple[Any, ...], steps: list[tuple[Any, ...]], now: datetime
 ) -> WorkflowRunReport:
-    """The failure report of one orphaned workflow run (rows as selected in
-    ``orphaned_workflow_runs``)."""
-    run_id, workflow_id, trigger, started_at = run
+    """The final report of one orphaned workflow run (rows as selected in
+    ``orphaned_workflow_runs``): failed, or cancelled when a cancel of it was
+    asked for."""
+    run_id, workflow_id, trigger, started_at, cancel = run
     step_runs: list[WorkflowStepRunReport] = []
     interrupted: WorkflowStepRunReport | None = None
     for row in steps:
         step = _step_report(row[1:])
         if step.status == "running":
-            step.status = "failed"
             step.completed_at = now.isoformat()
-            step.error_message = f"{_ORPHANED} (the worker stopped while this step ran)"
+            if cancel:
+                step.status = "cancelled"
+                step.error_message = _ORPHANED_CANCELLED
+            else:
+                step.status = "failed"
+                step.error_message = (
+                    f"{_ORPHANED} (the worker stopped while this step ran)"
+                )
             interrupted = interrupted or step
         elif step.status == "pending":
             step.status = "skipped"
         step_runs.append(step)
-    if interrupted is not None:
+    where = (
+        f"step {interrupted.position + 1} ({interrupted.kind} {interrupted.name!r})"
+        if interrupted is not None
+        else ""
+    )
+    if cancel:
         message = (
-            f"step {interrupted.position + 1} ({interrupted.kind} "
-            f"{interrupted.name!r}) failed: {_ORPHANED}"
+            f"cancelled while {where} ran (the worker restarted)"
+            if interrupted is not None
+            else "cancelled between steps (the worker restarted)"
         )
+    elif interrupted is not None:
+        message = f"{where} failed: {_ORPHANED}"
     else:
         message = f"{_ORPHANED}, between steps"
     return WorkflowRunReport(
         run_id=run_id,
         workflow_id=workflow_id,
-        status="failed",
+        status="cancelled" if cancel else "failed",
         trigger=trigger,
         started_at=_iso(started_at),
         completed_at=now.isoformat(),

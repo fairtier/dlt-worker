@@ -166,7 +166,7 @@ def _p_report(db: _DB, run_id: str, status: str = "success") -> PipelineRunRepor
 # --- the start guard ---
 
 
-@pytest.mark.parametrize("status", ["success", "failed"])
+@pytest.mark.parametrize("status", ["success", "failed", "cancelled"])
 def test_start_write_never_reopens_a_finished_row(
     db: _DB, recorder: WorkspaceRecorder, status: str
 ) -> None:
@@ -206,7 +206,7 @@ def test_start_write_inserts_a_new_row(db: _DB, recorder: WorkspaceRecorder) -> 
     assert db.pipeline_row(run_id)[0] == "running"
 
 
-@pytest.mark.parametrize("status", ["success", "failed"])
+@pytest.mark.parametrize("status", ["success", "failed", "cancelled"])
 def test_transformation_start_never_reopens_a_finished_row(
     db: _DB, recorder: WorkspaceRecorder, status: str
 ) -> None:
@@ -375,6 +375,34 @@ def test_finished_pipeline_run_is_rebuilt_from_its_row(
     assert recorder.finished_pipeline_run(run_id, "orders_dlt") == sent
 
 
+def test_a_cancelled_run_is_recorded_and_read_back_as_finished(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    """A step run its workflow run's cancel stopped: the runs tables have no
+    status CHECK, and "cancelled" is a finished row like the others."""
+    run_id = str(uuid.uuid4())
+    recorder.record_pipeline_run_start(run_id, db.pipeline, T0)
+    sent = _p_report(db, run_id, "cancelled")
+    assert recorder.record_pipeline_run_end(run_id, sent) is ReportResult.DELIVERED
+    assert recorder.finished_pipeline_run(run_id) == sent
+
+    t_id = str(uuid.uuid4())
+    recorder.record_transformation_run_start(t_id, db.transformation, T0)
+    t_sent = TransformationRunReport(
+        transformation_id=db.transformation,
+        status="cancelled",
+        started_at=_iso(T0),
+        completed_at=_iso(T1),
+        error_message="cancelled: its workflow run was cancelled",
+        run_id=t_id,
+        model_results="[]",
+    )
+    assert recorder.record_transformation_run_end(t_id, t_sent) is (
+        ReportResult.DELIVERED
+    )
+    assert recorder.finished_transformation_run(t_id) == t_sent
+
+
 def test_finished_pipeline_run_without_the_warnings_column(
     db: _DB, recorder: WorkspaceRecorder, without_warnings: None
 ) -> None:
@@ -494,8 +522,16 @@ def test_startup_claim_fails_every_running_row_but_the_kept(
 # --- the workflow run check ---
 
 
-def _workflow_run(db: _DB, status: str, steps: list[tuple[str, str]]) -> str:
-    """A workflow run with one step row per (kind, status)."""
+def _workflow_run(
+    db: _DB,
+    status: str,
+    steps: list[tuple[str, str]],
+    *,
+    cancel_requested: bool = False,
+    links: list[str | None] | None = None,
+) -> str:
+    """A workflow run with one step row per (kind, status); ``links`` names
+    the run each step made (a fresh id per started step when absent)."""
     run_id = str(uuid.uuid4())
     db.sql(
         "INSERT INTO workflow_runs (id, workflow_id, status, trigger, started_at,"
@@ -505,13 +541,21 @@ def _workflow_run(db: _DB, status: str, steps: list[tuple[str, str]]) -> str:
             db.workflow,
             status,
             T0 if status != "pending" else None,
-            T1 if status in ("success", "failed") else None,
+            T1 if status in ("success", "failed", "cancelled") else None,
             "step 2 failed" if status == "failed" else "",
         ),
     )
+    if cancel_requested:
+        db.sql(
+            "UPDATE workflow_runs SET cancel_requested_at = %s WHERE id = %s",
+            (T1, run_id),
+        )
     for position, (kind, step_status) in enumerate(steps):
         ref = db.pipeline if kind == "pipeline" else db.transformation
-        linked = str(uuid.uuid4()) if step_status != "pending" else None
+        if links is not None:
+            linked = links[position]
+        else:
+            linked = str(uuid.uuid4()) if step_status != "pending" else None
         db.sql(
             "INSERT INTO workflow_step_runs (workflow_run_id, position, kind,"
             " ref_id, name, status, pipeline_run_id, transformation_run_id,"
@@ -527,7 +571,7 @@ def _workflow_run(db: _DB, status: str, steps: list[tuple[str, str]]) -> str:
                 linked if kind == "pipeline" else None,
                 linked if kind == "transformation" else None,
                 T0 if step_status != "pending" else None,
-                T1 if step_status in ("success", "failed") else None,
+                T1 if step_status in ("success", "failed", "cancelled") else None,
                 "boom" if step_status == "failed" else "",
             ),
         )
@@ -636,3 +680,143 @@ def test_orphaned_workflow_runs_are_failed_from_their_rows(
 
     assert (report.run_id, report.status) == (running, "failed")
     assert [s.status for s in report.step_runs] == ["success", "failed"]
+
+
+# --- cancel (workspace-api migration 000031) ---
+
+
+def test_a_cancelled_workflow_run_is_finished_with_its_attempts(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    run_id = _workflow_run(
+        db,
+        "cancelled",
+        [
+            ("pipeline", "success"),
+            ("transformation", "cancelled"),
+            ("pipeline", "skipped"),
+        ],
+    )
+    db.sql(
+        "UPDATE workflow_step_runs SET attempt = position + 1"
+        " WHERE workflow_run_id = %s AND position < 2",
+        (run_id,),
+    )
+
+    found = recorder.finished_workflow_run(run_id)
+
+    assert isinstance(found, WorkflowRunReport)
+    assert found.status == "cancelled"
+    assert [s.status for s in found.step_runs] == ["success", "cancelled", "skipped"]
+    assert [s.attempt for s in found.step_runs] == [1, 2, 0]
+
+
+def test_an_orphan_being_cancelled_is_reported_cancelled(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    cancelling = _workflow_run(
+        db,
+        "running",
+        [
+            ("pipeline", "success"),
+            ("transformation", "running"),
+            ("pipeline", "pending"),
+        ],
+        cancel_requested=True,
+    )
+    failing = _workflow_run(db, "running", [("pipeline", "running")])
+
+    reports = {r.run_id: r for r in recorder.orphaned_workflow_runs()}
+
+    cancelled = reports[cancelling]
+    assert cancelled.status == "cancelled"
+    assert cancelled.error_message == (
+        "cancelled while step 2 (transformation 'trans') ran (the worker restarted)"
+    )
+    assert [s.status for s in cancelled.step_runs] == [
+        "success",
+        "cancelled",
+        "skipped",
+    ]
+    assert reports[failing].status == "failed"
+    assert [s.status for s in reports[failing].step_runs] == ["failed"]
+
+
+def test_the_startup_claim_cancels_the_run_of_a_step_being_cancelled(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    """The interrupted step's own run ends as its step does: cancelled where
+    the workflow run was being cancelled, failed elsewhere."""
+    stopped = db.transformation_run("running")
+    orphan = db.pipeline_run("running")
+    kept = db.pipeline_run("running")
+    _workflow_run(
+        db,
+        "running",
+        [("pipeline", "success"), ("transformation", "running")],
+        cancel_requested=True,
+        links=[str(uuid.uuid4()), stopped],
+    )
+    _workflow_run(db, "running", [("pipeline", "running")], links=[orphan])
+
+    pipelines, transformations = recorder.claim_orphaned_runs(exclude={kept})
+
+    assert [(r.run_id, r.status) for r in transformations] == [(stopped, "cancelled")]
+    assert transformations[0].error_message == workspace_db._ORPHANED_CANCELLED
+    assert [(r.run_id, r.status) for r in pipelines] == [(orphan, "failed")]
+    assert db.sql(
+        "SELECT status, error_message FROM transformation_runs WHERE id = %s",
+        (stopped,),
+    ) == [("cancelled", workspace_db._ORPHANED_CANCELLED)]
+    assert db.pipeline_row(orphan)[0] == "failed"
+    assert db.pipeline_row(kept)[0] == "running"
+
+
+def test_a_kept_workflow_run_cancels_nothing(
+    db: _DB, recorder: WorkspaceRecorder
+) -> None:
+    """A workflow run whose real final report the worker holds is no orphan:
+    its step's run is not judged by its cancel either."""
+    stopped = db.pipeline_run("running")
+    wf_run = _workflow_run(
+        db, "running", [("pipeline", "running")], cancel_requested=True, links=[stopped]
+    )
+
+    pipelines, _ = recorder.claim_orphaned_runs(exclude={wf_run})
+
+    assert [(r.run_id, r.status) for r in pipelines] == [(stopped, "failed")]
+
+
+@pytest.fixture
+def before_cancel(db: _DB) -> Iterator[None]:
+    """A database whose workspace-api migration 000031 has not landed."""
+    db.sql("ALTER TABLE workflow_runs DROP COLUMN cancel_requested_at")
+    db.sql("ALTER TABLE workflow_step_runs DROP COLUMN attempt")
+    try:
+        yield
+    finally:
+        db.sql(
+            "ALTER TABLE workflow_runs"
+            " ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ"
+        )
+        db.sql(
+            "ALTER TABLE workflow_step_runs ADD COLUMN IF NOT EXISTS attempt"
+            " INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0)"
+        )
+
+
+def test_orphans_and_lookups_before_the_cancel_migration(
+    db: _DB, recorder: WorkspaceRecorder, before_cancel: None
+) -> None:
+    orphan = db.pipeline_run("running")
+    running = _workflow_run(db, "running", [("pipeline", "running")], links=[orphan])
+    done = _workflow_run(db, "success", [("pipeline", "success")])
+
+    pipelines, _ = recorder.claim_orphaned_runs()
+    [report] = recorder.orphaned_workflow_runs()
+    found = recorder.finished_workflow_run(done)
+
+    assert [(r.run_id, r.status) for r in pipelines] == [(orphan, "failed")]
+    assert (report.run_id, report.status) == (running, "failed")
+    assert isinstance(found, WorkflowRunReport)
+    assert [s.attempt for s in found.step_runs] == [0]

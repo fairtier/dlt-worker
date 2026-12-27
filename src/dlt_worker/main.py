@@ -7,12 +7,17 @@ SIGTERM/SIGINT for graceful shutdown (important in Kubernetes).
 
 from __future__ import annotations
 
+import contextvars
+import copy
+import enum
 import logging
 import re
 import signal
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -36,6 +41,7 @@ from dlt_worker.api_client import (
     TransformationConfig,
     TransformationRunReport,
     WorkflowConfig,
+    WorkflowReportAnswer,
     WorkflowRunReport,
     WorkflowStepConfig,
     WorkflowStepRunReport,
@@ -44,6 +50,7 @@ from dlt_worker.health import start_health_server
 from dlt_worker.pipeline_files import load_pipeline_configs
 from dlt_worker.report_outbox import Entry, ReportOutbox
 from dlt_worker.run_isolation import (
+    CANCELLED_MESSAGE,
     run_pipeline_isolated,
     run_source_test_isolated,
     run_transformation_isolated,
@@ -838,6 +845,7 @@ def _execute_pipeline(
     client: APIClient,
     trigger: str | None = None,
     on_start: Callable[[str], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> _PipelineRun:
     """Run one due pipeline; returns its final report and run id.
 
@@ -849,6 +857,9 @@ def _execute_pipeline(
     ``on_start`` is called with the run id once the run is recorded (the
     local row, when local-first) and before it executes — a workflow step
     reports its link to the run there, so a crash mid-run keeps it.
+    ``cancel`` (a workflow step's) stops the run once set: it then ends
+    ``cancelled``, recorded and reported as any final report is, and is no
+    failure for the backoff.
 
     ``now`` is the tick's time — for a workflow step too, not the step's
     start: the schedule baseline (it backs
@@ -917,15 +928,17 @@ def _execute_pipeline(
                     cfg.pending_run_id,
                 )
 
-        report = _run_with_retry(cfg, local_run_id, client, run_started_at)
+        report = _run_with_retry(
+            cfg, local_run_id, client, run_started_at, cancel=cancel
+        )
         if report is not None:
             if report.status == "success":
                 _last_failure_at.pop(_failure_key(cfg), None)
-            else:
+            elif report.status != "cancelled":
                 _last_failure_at[_failure_key(cfg)] = now
             span.set_attribute(telemetry.ATTR_STATUS, report.status)
             span.set_attribute(telemetry.ATTR_ROWS, report.rows_loaded)
-            if report.status != "success":
+            if report.status not in ("success", "cancelled"):
                 # error_message is scrubbed at the source (pipeline_runner)
                 # — nothing credential-shaped reaches the span.
                 span.set_status(telemetry.error_status(report.error_message))
@@ -1459,7 +1472,13 @@ def _run_due_transformations(
         return
 
     now = _utcnow()
-    ran: set[str] = set(tick.transformation_runs) if tick is not None else set()
+    # A run a workflow's cancel stopped is not this config's run: it is
+    # judged on its own, as another step would run it afresh (_reusable).
+    ran: set[str] = (
+        {i for i, o in tick.transformation_runs.items() if o.status != "cancelled"}
+        if tick is not None
+        else set()
+    )
 
     for cfg in configs:
         if _shutdown:
@@ -1518,11 +1537,12 @@ def _execute_transformation(
     client: APIClient,
     trigger: str,
     on_start: Callable[[str], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> TransformationRunReport | None:
     """Run one transformation, record it locally first, report it centrally.
 
     The one code path for a standalone run and a workflow step alike.
-    ``on_start`` as for ``_execute_pipeline``, and as there callers ask
+    ``on_start`` and ``cancel`` as for ``_execute_pipeline``, and as there callers ask
     _served_run first; a run the start write finds finished all the same
     (_finished_meanwhile) is not run, and None is returned.
 
@@ -1559,7 +1579,14 @@ def _execute_transformation(
         if on_start is not None:
             on_start(local_run_id)
 
-        report = run_transformation_isolated(cfg)
+        report = run_transformation_isolated(cfg, cancel=cancel)
+        if (
+            report.status not in ("success", "cancelled")
+            and cancel is not None
+            and cancel.is_set()
+        ):
+            # A failure that beat the cancel to the supervisor: stopped.
+            _cancel_failure(report, "it failed as it was cancelled")
         # Same single-identity rule as pipelines: the report is an
         # upsert on the id the run was recorded under, so a scheduled
         # run cannot end up as two rows.
@@ -1567,7 +1594,7 @@ def _execute_transformation(
         report.started_at = run_started_at.isoformat()
         if report.status == "success":
             _last_failure_at.pop(_failure_key(cfg), None)
-        else:
+        elif report.status != "cancelled":
             _last_failure_at[_failure_key(cfg)] = now
 
         span.set_attribute(telemetry.ATTR_STATUS, report.status)
@@ -1576,7 +1603,7 @@ def _execute_transformation(
         span.set_attribute("dlt_worker.dbt.models_failed", report.models_failed)
         span.set_attribute("dlt_worker.dbt.tests_total", report.tests_total)
         span.set_attribute("dlt_worker.dbt.tests_failed", report.tests_failed)
-        if report.status != "success":
+        if report.status not in ("success", "cancelled"):
             # Sanitized at the source (transformation_runner) — no
             # git token can reach the span.
             span.set_status(telemetry.error_status(report.error_message))
@@ -1710,7 +1737,9 @@ def _report_claimed(
 
 
 def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
-    """At startup: fail the workflow runs a killed worker left ``running``.
+    """At startup: end the workflow runs a killed worker left ``running`` —
+    ``failed``, or ``cancelled`` when a cancel of the run was asked for
+    (``WorkspaceRecorder.orphaned_workflow_runs``).
 
     Through ``ReportWorkflowRun``, not SQL, so the API's transition into
     ``failed`` raises the one failure notification (and a run the API's own
@@ -1730,10 +1759,11 @@ def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
         _, result = _deliver_final(entry, client, attempts=1)
         if result is ReportResult.DELIVERED:
             logger.warning(
-                "Failed workflow run %s (workflow %s), left running by a "
+                "Reported workflow run %s (workflow %s) %s: left running by a "
                 "previous worker",
                 report.run_id,
                 report.workflow_id,
+                report.status,
             )
 
 
@@ -1803,16 +1833,22 @@ def _iso_now() -> str:
     return _utcnow().isoformat()
 
 
-def _send_workflow_report(client: APIClient, report: WorkflowRunReport) -> ReportResult:
+def _send_workflow_report(
+    client: APIClient, report: WorkflowRunReport
+) -> WorkflowReportAnswer:
     """One best-effort attempt. A miss is not retried here: the next
     transition re-sends the whole run, and the final one is kept in the
-    outbox until it lands."""
-    result = client.report_workflow_run(report)
-    if not result:
+    outbox until it lands. The answer says, besides, whether the run is to
+    be stopped (``cancel_requested``)."""
+    answer = client.report_workflow_run(report)
+    if not isinstance(answer, WorkflowReportAnswer):
+        # A bare ReportResult (or a bool): no word on a cancel.
+        answer = WorkflowReportAnswer(_as_result(answer))
+    if not answer:
         telemetry.add_event(
             "workflow.report_failed", {telemetry.ATTR_RUN_ID: report.run_id}
         )
-    return result
+    return answer
 
 
 def _report_rejected(report: WorkflowRunReport) -> None:
@@ -1832,6 +1868,101 @@ def _report_rejected(report: WorkflowRunReport) -> None:
     )
 
 
+class _WorkflowReporter:
+    """Sends a workflow run's reports, and learns from their answers whether
+    the run is to be stopped (``cancel``, set once any answer says so).
+
+    The main thread mutates the one report object between transitions and
+    sends it with ``send``, which keeps a copy of what it sent. While a step
+    runs (``watching``) a background thread sends that copy again every
+    WORKFLOW_CANCEL_POLL_SECONDS — the run's current report, so the server
+    takes nothing it has not already had — only to ask the question. Every
+    send holds one lock, so the two threads never send at once and the
+    background one never sends a report older than the main thread's last.
+    """
+
+    def __init__(self, client: APIClient, report: WorkflowRunReport) -> None:
+        self._client = client
+        self._report = report
+        self._lock = threading.Lock()
+        self._latest: WorkflowRunReport | None = None
+        self.cancel = threading.Event()
+
+    def send(self) -> ReportResult:
+        """Report the run as it is now (main thread only)."""
+        snapshot = copy.deepcopy(self._report)
+        with self._lock:
+            self._latest = snapshot
+            answer = _send_workflow_report(self._client, snapshot)
+        self._note(answer)
+        return answer.result
+
+    def _resend(self, client: APIClient) -> None:
+        with self._lock:
+            if self._latest is None:
+                return
+            answer = _send_workflow_report(client, self._latest)
+        self._note(answer)
+
+    def _note(self, answer: WorkflowReportAnswer) -> None:
+        if answer.cancel_requested and not self.cancel.is_set():
+            logger.warning(
+                "Workflow run %s: the FairTier API asks to cancel it — stopping",
+                self._report.run_id,
+            )
+            self.cancel.set()
+
+    @contextmanager
+    def watching(self) -> Generator[None]:
+        """Ask for a cancel in the background while the block runs (a step,
+        its retries' waits included). Off with WORKFLOW_CANCEL_POLL_SECONDS=0:
+        a cancel is then only learnt from the reports between steps."""
+        interval = config.WORKFLOW_CANCEL_POLL_SECONDS
+        if interval <= 0:
+            yield
+            return
+        stop = threading.Event()
+        # Its own HTTP session and token cache, and the step's trace context:
+        # its sends are spans of the step, not traces of their own.
+        client = self._client.for_thread()
+        ctx = contextvars.copy_context()
+
+        def poll() -> None:
+            while not stop.wait(interval) and not self.cancel.is_set():
+                try:
+                    ctx.run(self._resend, client)
+                except Exception:
+                    logger.warning(
+                        "Workflow run %s: asking whether it was cancelled failed",
+                        self._report.run_id,
+                        exc_info=True,
+                    )
+
+        thread = threading.Thread(target=poll, name="workflow-cancel-poll", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+
+class _StepRun(enum.Enum):
+    """What one attempt of a step did with its target."""
+
+    # Failed without running anything (disabled, missing, no credentials):
+    # not retried, the same check would fail the same way.
+    NOT_RUN = "not_run"
+    # Took the run its target already made this tick.
+    REUSED = "reused"
+    # Ran the target.
+    EXECUTED = "executed"
+
+
+def _step_label(step: WorkflowStepConfig | WorkflowStepRunReport) -> str:
+    return f"step {step.position + 1} ({step.kind} {step.name!r})"
+
+
 def _execute_workflow(
     wf: WorkflowConfig,
     trigger: str,
@@ -1844,6 +1975,14 @@ def _execute_workflow(
     Callers ask _served_workflow first, so a served id that has already run
     here (its final report in the outbox, or its row finished in the
     workspace database) never gets this far.
+
+    Every report's answer may ask to cancel the run (_WorkflowReporter): the
+    start report's and each step's end report's stop it before the next
+    step, the ones sent while a step runs stop that step's run (its process
+    group is killed, run_isolation). The step that was running then ends
+    ``cancelled``, every later one ``skipped``, the run ``cancelled``.
+    A failed step stops the run unless its ``on_failure`` is "continue";
+    either way the run ends ``failed`` when any step failed.
     """
     # The pending id is the run the person queued; reporting it as running
     # is also what clears trigger_now server-side.
@@ -1871,6 +2010,7 @@ def _execute_workflow(
             for s in wf.steps
         ],
     )
+    reporter = _WorkflowReporter(client, report)
 
     with telemetry.tracer.start_as_current_span(
         "dlt_worker.workflow.run",
@@ -1881,18 +2021,17 @@ def _execute_workflow(
             telemetry.ATTR_RUN_ID: run_id,
         },
     ) as span:
-        _send_workflow_report(client, report)
+        reporter.send()
 
-        def announce() -> None:
-            _send_workflow_report(client, report)
-
+        cancelled = ""  # where the cancel stopped the run
+        shut_down = ""
+        failed: list[WorkflowStepRunReport] = []
         for step, step_run in zip(wf.steps, report.step_runs, strict=True):
+            if reporter.cancel.is_set():
+                cancelled = f"cancelled before {_step_label(step)} ran"
+                break
             if _shutdown:
-                report.status = "failed"
-                report.error_message = (
-                    f"worker shut down before step {step.position + 1} "
-                    f"({step.kind} {step.name!r}) ran"
-                )
+                shut_down = f"worker shut down before {_step_label(step)} ran"
                 break
 
             # The "running" report goes out from the step, once it knows
@@ -1911,9 +2050,15 @@ def _execute_workflow(
                 },
             ) as step_span:
                 try:
-                    _run_workflow_step(
-                        step, step_run, tick, transformations_by_id, client, announce
-                    )
+                    with reporter.watching():
+                        _run_step_attempts(
+                            step,
+                            step_run,
+                            tick,
+                            transformations_by_id,
+                            client,
+                            reporter,
+                        )
                 except Exception as exc:
                     # Type only, never the message (it can quote anything).
                     step_run.status = "failed"
@@ -1922,30 +2067,53 @@ def _execute_workflow(
                         "Workflow %s: step %d crashed", wf.name, step.position + 1
                     )
                 step_span.set_attribute(telemetry.ATTR_STATUS, step_run.status)
-                if step_run.status != "success":
+                step_span.set_attribute(telemetry.ATTR_ATTEMPT, step_run.attempt)
+                if step_run.status not in ("success", "cancelled"):
                     step_span.set_status(telemetry.error_status(step_run.error_message))
             step_run.completed_at = step_run.completed_at or _iso_now()
 
-            if step_run.status != "success":
-                report.status = "failed"
-                report.error_message = (
-                    f"step {step.position + 1} ({step.kind} {step.name!r}) "
-                    f"failed: {step_run.error_message or 'no error message'}"
-                )
+            if step_run.status == "cancelled":
+                cancelled = f"cancelled while {_step_label(step)} ran"
                 break
-            _send_workflow_report(client, report)
+            if step_run.status != "success":
+                failed.append(step_run)
+                if step.on_failure != "continue":
+                    break
+            reporter.send()
+
+        if cancelled:
+            report.status = "cancelled"
+            report.error_message = cancelled
+            span.add_event(
+                "workflow.cancelled",
+                {telemetry.ATTR_RUN_ID: run_id, "dlt_worker.reason": cancelled},
+            )
+        elif shut_down:
+            report.status = "failed"
+            report.error_message = shut_down
+        elif failed:
+            first = failed[0]
+            report.status = "failed"
+            report.error_message = (
+                f"{_step_label(first)} failed: "
+                f"{first.error_message or 'no error message'}"
+            )
+            if len(failed) > 1:
+                report.error_message += (
+                    f" (and {len(failed) - 1} more step(s) failed after it)"
+                )
         else:
             report.status = "success"
 
-        # Whatever did not get to run is skipped — the first failure (or a
-        # shutdown) stops the workflow.
+        # Whatever did not get to run is skipped — a stopping failure, a
+        # cancel or a shutdown ends the workflow.
         for step_run in report.step_runs:
             if step_run.status == "pending":
                 step_run.status = "skipped"
         report.completed_at = _iso_now()
 
         span.set_attribute(telemetry.ATTR_STATUS, report.status)
-        if report.status != "success":
+        if report.status == "failed":
             span.set_status(telemetry.error_status(report.error_message))
         attrs = {
             telemetry.ATTR_WORKFLOW_NAME: wf.name,
@@ -1965,9 +2133,125 @@ def _execute_workflow(
     return report
 
 
+def _run_step_attempts(
+    step: WorkflowStepConfig,
+    step_run: WorkflowStepRunReport,
+    tick: _Tick,
+    transformations_by_id: dict[str, TransformationConfig],
+    client: APIClient,
+    reporter: _WorkflowReporter,
+) -> None:
+    """Run one step, with its retries, and leave its outcome on ``step_run``.
+
+    Attempt 1 is the step's first run of its target (or the run it reused).
+    An attempt that ran something and failed is followed by another, under a
+    fresh run id, while there are retries left (``step.retries``), after
+    ``retry_delay_seconds`` doubled for each attempt before it; the step is
+    reported ``running`` again with that run and its attempt. A step that
+    failed without running anything is not retried. A cancel during the wait
+    ends the step ``cancelled``, a shutdown leaves it failed.
+    """
+
+    def announce() -> None:
+        reporter.send()
+
+    step_run.attempt = 1
+    ran = _run_workflow_step(
+        step, step_run, tick, transformations_by_id, client, announce, reporter.cancel
+    )
+    _cancelled_meanwhile(step_run, reporter.cancel)
+    while (
+        step_run.status == "failed"
+        and ran is not _StepRun.NOT_RUN
+        and step_run.attempt <= step.retries
+    ):
+        delay = step.retry_delay_seconds * 2 ** (step_run.attempt - 1)
+        telemetry.add_event(
+            "workflow.step_retry",
+            {
+                telemetry.ATTR_STEP_POSITION: step.position,
+                telemetry.ATTR_ATTEMPT: step_run.attempt,
+                "dlt_worker.run.retry_delay_seconds": delay,
+            },
+        )
+        logger.warning(
+            "Workflow step %d (%s %s) failed (attempt %d of %d), retrying in %ds: %s",
+            step.position + 1,
+            step.kind,
+            step.name,
+            step_run.attempt,
+            step.retries + 1,
+            delay,
+            step_run.error_message,
+        )
+        if not _wait_to_retry(delay, reporter.cancel):
+            if reporter.cancel.is_set():
+                step_run.status = "cancelled"
+                step_run.error_message = (
+                    f"cancelled while waiting to retry (attempt {step_run.attempt}"
+                    f" failed: {step_run.error_message or 'no error message'})"
+                )
+                step_run.completed_at = _iso_now()
+            return
+        attempt = step_run.attempt
+        run_ids = (step_run.pipeline_run_id, step_run.transformation_run_id)
+        step_run.attempt += 1
+        step_run.status = "running"
+        step_run.error_message = ""
+        step_run.completed_at = ""
+        ran = _run_workflow_step(
+            step,
+            step_run,
+            tick,
+            transformations_by_id,
+            client,
+            announce,
+            reporter.cancel,
+            fresh=True,
+        )
+        if ran is _StepRun.NOT_RUN:
+            # Nothing ran this time (the target was disabled meanwhile): the
+            # step stays on the attempt that did, and that attempt's run.
+            step_run.attempt = attempt
+            step_run.pipeline_run_id, step_run.transformation_run_id = run_ids
+        _cancelled_meanwhile(step_run, reporter.cancel)
+
+
+def _cancelled_meanwhile(
+    step_run: WorkflowStepRunReport, cancel: threading.Event
+) -> None:
+    """A step that failed while its run was being cancelled was stopped, not
+    failed: whatever its attempt did, the person asked for the run to end."""
+    if step_run.status == "failed" and cancel.is_set():
+        step_run.status = "cancelled"
+        step_run.error_message = (
+            f"cancelled (it failed as it was cancelled:"
+            f" {step_run.error_message or 'no error message'})"
+        )
+
+
+def _wait_to_retry(seconds: int, cancel: threading.Event) -> bool:
+    """Wait before a step's retry: True once waited, False when a cancel or
+    a shutdown came first."""
+    for _ in range(seconds):
+        if _shutdown or cancel.is_set():
+            return False
+        time.sleep(1)
+    return not (_shutdown or cancel.is_set())
+
+
 def _fail_step(step_run: WorkflowStepRunReport, message: str) -> None:
     step_run.status = "failed"
     step_run.error_message = message
+
+
+def _end_step(step_run: WorkflowStepRunReport, status: str, message: str) -> None:
+    """A step's outcome from its run's final report."""
+    if status in ("success", "cancelled"):
+        step_run.status = status
+        step_run.error_message = "" if status == "success" else message
+    else:
+        _fail_step(step_run, message)
 
 
 def _reuse_outcome(
@@ -1977,7 +2261,10 @@ def _reuse_outcome(
 
     The target ran minutes ago by its own schedule, trigger or another
     workflow; running it again would load (or build) the same thing twice.
-    A failure is taken over too — that run already exhausted its retries.
+    A failure is taken over too — that run already exhausted its own
+    retries; the step's own retries (``WorkflowStep.retries``) then run the
+    target afresh. A run another workflow's cancel stopped is not taken
+    (_reusable): nobody cancelled this one.
     """
     telemetry.add_event(
         "workflow.step_reused_run",
@@ -2008,6 +2295,14 @@ def _reuse_outcome(
     step_run.completed_at = prior.completed_at
 
 
+def _reusable(prior: _RunOutcome | None, fresh: bool) -> _RunOutcome | None:
+    """The run a step takes instead of running its target: none for a retry
+    (``fresh``), nor one that a cancel stopped."""
+    if fresh or prior is None or prior.status == "cancelled":
+        return None
+    return prior
+
+
 def _run_workflow_step(
     step: WorkflowStepConfig,
     step_run: WorkflowStepRunReport,
@@ -2015,21 +2310,35 @@ def _run_workflow_step(
     transformations_by_id: dict[str, TransformationConfig],
     client: APIClient,
     announce: Callable[[], None],
-) -> None:
-    """Run one step and leave its outcome on ``step_run``.
+    cancel: threading.Event | None = None,
+    *,
+    fresh: bool = False,
+) -> _StepRun:
+    """Run one attempt of a step and leave its outcome on ``step_run``.
 
     ``announce`` reports the workflow run with this step ``running``; a
     step that executes a run calls it once that run has its id (and its
-    local row), after setting the id on ``step_run``.
+    local row), after setting the id on ``step_run``. ``cancel`` stops the
+    run it makes. ``fresh`` (a retry) runs the target under a new id, never
+    taking a run it already made this tick.
     """
     if step.kind == "pipeline":
-        _run_pipeline_step(step, step_run, tick, client, announce)
-    elif step.kind == "transformation":
-        _run_transformation_step(
-            step, step_run, tick, transformations_by_id, client, announce
+        return _run_pipeline_step(
+            step, step_run, tick, client, announce, cancel, fresh=fresh
         )
-    else:
-        _fail_step(step_run, f"unknown step kind {step.kind!r}")
+    if step.kind == "transformation":
+        return _run_transformation_step(
+            step,
+            step_run,
+            tick,
+            transformations_by_id,
+            client,
+            announce,
+            cancel,
+            fresh=fresh,
+        )
+    _fail_step(step_run, f"unknown step kind {step.kind!r}")
+    return _StepRun.NOT_RUN
 
 
 def _run_pipeline_step(
@@ -2038,7 +2347,10 @@ def _run_pipeline_step(
     tick: _Tick,
     client: APIClient,
     announce: Callable[[], None],
-) -> None:
+    cancel: threading.Event | None = None,
+    *,
+    fresh: bool = False,
+) -> _StepRun:
     # Not step.ref_enabled: for a pipeline the definition file's `enabled`
     # wins, as for every other pipeline field in files mode — the
     # database-derived ref_enabled can lag the checkout (worker contract).
@@ -2053,25 +2365,33 @@ def _run_pipeline_step(
     )
     if found is not None and not found.enabled:
         _fail_step(step_run, "pipeline is disabled (in its definition file)")
-        return
-    prior = tick.pipeline_runs.get(step.ref_id)
+        return _StepRun.NOT_RUN
+    prior = _reusable(tick.pipeline_runs.get(step.ref_id), fresh)
     if prior is not None:
         _reuse_outcome(step, step_run, prior)
-        return
+        return _StepRun.REUSED
     if found is None:
         _fail_step(
             step_run,
             "pipeline not found: no definition in the pipelines checkout "
             "(not mirrored yet, deleted, or its file does not load)",
         )
-        return
+        return _StepRun.NOT_RUN
     # A copy: this tick's config object carries the pipeline's own trigger
     # fields, and a step is not the pipeline's Run-now.
     cfg = replace(found, trigger_now=False, pending_run_id="")
     reason = _resolve_credentials(cfg, tick.polled)
     if reason is not None:
         _fail_step(step_run, f"pipeline cannot run: {_CREDENTIAL_SKIP_REASONS[reason]}")
-        return
+        return _StepRun.NOT_RUN
+    if fresh:
+        # A retry re-reads the definition and credentials first, as the
+        # pipeline's own retries do (_refresh_config): a fix saved while the
+        # step was failing is what makes the next attempt a different one.
+        _refresh_config(cfg, client)
+        if not cfg.enabled:
+            _fail_step(step_run, "pipeline is disabled (in its definition file)")
+            return _StepRun.NOT_RUN
 
     # tick.now, not the step's start: it is the pipeline's schedule
     # baseline (see _record_pipeline_outcome). The run stamps its own start.
@@ -2080,17 +2400,17 @@ def _run_pipeline_step(
         announce()
 
     report, run_id, executed = _execute_pipeline(
-        cfg, tick.now, client, trigger="workflow", on_start=started
+        cfg, tick.now, client, trigger="workflow", on_start=started, cancel=cancel
     )
     if executed:
         _record_pipeline_outcome(cfg, report, run_id, tick)
     step_run.pipeline_run_id = run_id
-    if report is not None and report.status == "success":
-        step_run.status = "success"
-    else:
-        _fail_step(step_run, report.error_message if report is not None else "")
     if report is not None:
+        _end_step(step_run, report.status, report.error_message)
         step_run.completed_at = report.completed_at
+    else:
+        _fail_step(step_run, "")
+    return _StepRun.EXECUTED if executed else _StepRun.NOT_RUN
 
 
 def _run_transformation_step(
@@ -2100,37 +2420,45 @@ def _run_transformation_step(
     transformations_by_id: dict[str, TransformationConfig],
     client: APIClient,
     announce: Callable[[], None],
-) -> None:
+    cancel: threading.Event | None = None,
+    *,
+    fresh: bool = False,
+) -> _StepRun:
     if not step.ref_enabled:
         _fail_step(step_run, "transformation is disabled")
-        return
-    prior = tick.transformation_runs.get(step.ref_id)
+        return _StepRun.NOT_RUN
+    prior = _reusable(tick.transformation_runs.get(step.ref_id), fresh)
     if prior is not None:
         _reuse_outcome(step, step_run, prior)
-        return
+        return _StepRun.REUSED
     cfg = transformations_by_id.get(step.ref_id)
     if cfg is None:
         _fail_step(
             step_run,
             "transformation not found in this tick's transformation configs",
         )
-        return
+        return _StepRun.NOT_RUN
 
     # The config as served, pending_run_id included: if the transformation
     # also has a Run-now queued, this run is that run — one run satisfies
-    # both, and the transformation phase after this one skips it.
+    # both, and the transformation phase after this one skips it. Not for a
+    # retry: that id is taken by the attempt before.
     # tick.now is only the failure-backoff baseline; the run stamps its own
     # start (_execute_transformation).
     def started(run_id: str) -> None:
         step_run.transformation_run_id = run_id
         announce()
 
-    # A queued Run-now that already ran here is satisfied by sending its
-    # report again; the step is still a run of its own, under a fresh id.
-    served = _served_run(report_outbox.TRANSFORMATION, cfg, client, also_due=True)
-    assert served is not None  # never None with also_due
+    if fresh:
+        served = replace(cfg, trigger_now=False, pending_run_id="")
+    else:
+        # A queued Run-now that already ran here is satisfied by sending its
+        # report again; the step is still a run of its own, under a fresh id.
+        found = _served_run(report_outbox.TRANSFORMATION, cfg, client, also_due=True)
+        assert found is not None  # never None with also_due
+        served = found
     report = _execute_transformation(
-        served, tick.now, client, "workflow", on_start=started
+        served, tick.now, client, "workflow", on_start=started, cancel=cancel
     )
     if report is None:
         # Its served id finished between the check and the start write
@@ -2141,15 +2469,14 @@ def _run_transformation_step(
             client,
             "workflow",
             on_start=started,
+            cancel=cancel,
         )
         assert report is not None  # a fresh id: never finished
     tick.transformation_runs[cfg.id] = _transformation_outcome(report)
     step_run.transformation_run_id = report.run_id
-    if report.status == "success":
-        step_run.status = "success"
-    else:
-        _fail_step(step_run, report.error_message)
+    _end_step(step_run, report.status, report.error_message)
     step_run.completed_at = report.completed_at
+    return _StepRun.EXECUTED
 
 
 # Fields a retry's config re-read must NOT take from the checkout: the
@@ -2307,6 +2634,8 @@ def _run_with_retry(
     local_run_id: str,
     client: APIClient,
     run_started_at: datetime | None = None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> PipelineRunReport | None:
     """Run a pipeline with exponential-backoff retries on failure.
 
@@ -2318,6 +2647,11 @@ def _run_with_retry(
     report: the run row is one identity across attempts, and the local end
     write keeps the start row's started_at only while the report has none, so
     the report has to carry the run's start for the two stores to agree.
+
+    ``cancel`` (a workflow step's) stops it: a run it stopped is never tried
+    again, and a failed attempt once it is set, or the backoff after one when
+    it is set meanwhile, ends the run ``cancelled`` too, with that failure in
+    its message.
 
     Returns the final run report."""
     max_attempts = config.PIPELINE_MAX_RETRIES + 1
@@ -2331,9 +2665,9 @@ def _run_with_retry(
                 telemetry.ATTR_ATTEMPT: attempt + 1,
             },
         ) as attempt_span:
-            report = run_pipeline_isolated(cfg)
+            report = run_pipeline_isolated(cfg, cancel=cancel)
             attempt_span.set_attribute(telemetry.ATTR_STATUS, report.status)
-            if report.status != "success":
+            if report.status not in ("success", "cancelled"):
                 attempt_span.set_status(telemetry.error_status(report.error_message))
         telemetry.pipeline_attempts.add(
             1,
@@ -2354,8 +2688,18 @@ def _run_with_retry(
         if run_started_at is not None:
             report.started_at = run_started_at.isoformat()
 
-        if report.status == "success" or attempt == max_attempts - 1:
-            # Success, or final attempt — record and return.
+        if (
+            report.status not in ("success", "cancelled")
+            and cancel is not None
+            and cancel.is_set()
+        ):
+            # Failed with its workflow run cancelled meanwhile (an in-process
+            # run, or a failure that beat the cancel to the supervisor): the
+            # run was stopped, not failed — whatever attempt it was.
+            _cancel_failed_attempt(report, attempt)
+        if report.status in ("success", "cancelled") or attempt == max_attempts - 1:
+            # Success, stopped by a cancel, or final attempt — record and
+            # return.
             _finalize_pipeline_run(report, local_run_id, client)
             return report
 
@@ -2382,6 +2726,10 @@ def _run_with_retry(
                 # Shutting down — record the last failure and bail out.
                 _finalize_pipeline_run(report, local_run_id, client)
                 return report
+            if cancel is not None and cancel.is_set():
+                _cancel_failed_attempt(report, attempt)
+                _finalize_pipeline_run(report, local_run_id, client)
+                return report
             time.sleep(1)
 
         # After the wait, not before it: the backoff is exactly the window
@@ -2390,6 +2738,23 @@ def _run_with_retry(
         _refresh_config(cfg, client)
 
     return report
+
+
+def _cancel_failed_attempt(report: PipelineRunReport, attempt: int) -> None:
+    """End a run whose attempt failed while, or before the next attempt,
+    its workflow run was cancelled: cancelled, the failure kept in the
+    message."""
+    telemetry.add_event("pipeline.cancelled", {telemetry.ATTR_ATTEMPT: attempt + 1})
+    _cancel_failure(report, f"after attempt {attempt + 1} failed")
+
+
+def _cancel_failure(
+    report: PipelineRunReport | TransformationRunReport, what: str
+) -> None:
+    report.status = "cancelled"
+    report.error_message = (
+        f"{CANCELLED_MESSAGE} ({what}: {report.error_message or 'no error message'})"
+    )
 
 
 def _finalize_pipeline_run(
@@ -2490,7 +2855,7 @@ def _send_report(client: APIClient, report: report_outbox.Report) -> ReportResul
         return _as_result(client.report_pipeline_run(report))
     if isinstance(report, TransformationRunReport):
         return _as_result(client.report_transformation_run(report))
-    return _as_result(_send_workflow_report(client, report))
+    return _send_workflow_report(client, report).result
 
 
 def _as_result(result: object) -> ReportResult:

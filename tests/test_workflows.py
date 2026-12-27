@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import copy
 import logging
+import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,7 +21,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main, report_outbox, telemetry, workspace_db
+from dlt_worker import (
+    config,
+    main,
+    report_outbox,
+    run_isolation,
+    telemetry,
+    workspace_db,
+)
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -28,8 +37,10 @@ from dlt_worker.api_client import (
     TransformationConfig,
     TransformationRunReport,
     WorkflowConfig,
+    WorkflowReportAnswer,
     WorkflowRunReport,
     WorkflowStepConfig,
+    WorkflowStepRunReport,
 )
 from dlt_worker.report_outbox import Entry
 from dlt_worker.scheduler_state import SchedulerState
@@ -181,18 +192,26 @@ class _Recorder:
         self.client.report_transformation_run.return_value = True
         self.sent: list[WorkflowRunReport] = []
         self.accept: bool | ReportResult = True
+        # When set and true for a report, its answer asks to cancel the run.
+        self.cancel_when: Callable[[WorkflowRunReport], bool] | None = None
 
-        def report(r: WorkflowRunReport) -> bool | ReportResult:
+        def report(r: WorkflowRunReport) -> bool | ReportResult | WorkflowReportAnswer:
             self.sent.append(copy.deepcopy(r))
+            if self.cancel_when is not None and self.cancel_when(r):
+                return WorkflowReportAnswer(ReportResult.DELIVERED, True)
             return self.accept
 
         self.client.report_workflow_run.side_effect = report
+        # The cancel poller's own client (APIClient.for_thread) is this one.
+        self.client.for_thread.return_value = self.client
 
     def statuses(self) -> list[tuple[str, list[str]]]:
         return [(r.status, [s.status for s in r.step_runs]) for r in self.sent]
 
 
-class TestRunWorkflows:
+class _TickHarness:
+    """A files-mode tick with the runs mocked, for the workflow tests."""
+
     @pytest.fixture(autouse=True)
     def _files_mode(self, tmp_path: Path) -> Iterator[None]:
         self.checkout = tmp_path / "checkout"
@@ -211,11 +230,11 @@ class TestRunWorkflows:
         main._workflow_started_at.clear()
 
         self.p_run = patch("dlt_worker.main.run_pipeline_isolated").start()
-        self.p_run.side_effect = lambda cfg: _p_report(cfg)
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg)
         self.t_run = patch("dlt_worker.main.run_transformation_isolated").start()
-        self.t_run.side_effect = lambda cfg: _t_report(cfg)
+        self.t_run.side_effect = lambda cfg, **_: _t_report(cfg)
         patch("dlt_worker.main.trigger_snapshot").start()
-        patch("dlt_worker.main.time.sleep").start()
+        self.sleep = patch("dlt_worker.main.time.sleep").start()
         yield
         patch.stopall()
         config.PIPELINES_DIR = ""
@@ -243,6 +262,8 @@ class TestRunWorkflows:
             main._poll_and_run(rec.client)
         return tick
 
+
+class TestRunWorkflows(_TickHarness):
     # --- happy path / report sequence ---
 
     def test_pipeline_step_of_a_file_without_id(self) -> None:
@@ -250,7 +271,9 @@ class TestRunWorkflows:
         for its name; the step finds it by that uid."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", None, schedule=None)
         order: list[str] = []
-        self.p_run.side_effect = lambda cfg: order.append(cfg.name) or _p_report(cfg)
+        self.p_run.side_effect = lambda cfg, **_: (
+            order.append(cfg.name) or _p_report(cfg)
+        )
         step = WorkflowStepConfig(0, "pipeline", P1, "Orders", True)
         rec = _Recorder([_wf(trigger_now=True, steps=[step])])
 
@@ -264,8 +287,8 @@ class TestRunWorkflows:
     ) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
         order: list[str] = []
-        self.p_run.side_effect = lambda cfg: order.append(cfg.id) or _p_report(cfg)
-        self.t_run.side_effect = lambda cfg: order.append(cfg.id) or _t_report(cfg)
+        self.p_run.side_effect = lambda cfg, **_: order.append(cfg.id) or _p_report(cfg)
+        self.t_run.side_effect = lambda cfg, **_: order.append(cfg.id) or _t_report(cfg)
         # Steps arrive sorted by position; the transformation is first here.
         wf = _wf(
             trigger_now=True,
@@ -385,7 +408,7 @@ class TestRunWorkflows:
 
     def test_failed_step_skips_the_rest(self) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
-        self.p_run.side_effect = lambda cfg: _p_report(cfg, "failed")
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
         wf = _wf(
             trigger_now=True,
             steps=[
@@ -539,7 +562,7 @@ class TestRunWorkflows:
     def test_shutdown_between_steps_fails_and_skips(self) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
 
-        def run_then_shutdown(cfg: PipelineConfig) -> PipelineRunReport:
+        def run_then_shutdown(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             main._shutdown = True
             return _p_report(cfg)
 
@@ -705,7 +728,7 @@ class TestRunWorkflows:
 
     def test_failed_own_run_fails_the_step_without_rerun(self) -> None:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1)
-        self.p_run.side_effect = lambda cfg: _p_report(cfg, "failed")
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
         rec = _Recorder([_wf(trigger_now=True)])
 
         self._tick(rec)
@@ -825,7 +848,7 @@ class TestRunWorkflows:
             self.checkout, "orders.yaml", P1, schedule=None, dlt_name="pipeline_1"
         )
 
-        def run(cfg: PipelineConfig) -> PipelineRunReport:
+        def run(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             _write_pipeline_yaml(
                 self.checkout, "orders.yaml", P2, schedule=None, dlt_name="pipeline_2"
             )
@@ -866,7 +889,7 @@ class TestRunWorkflows:
             self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_1"
         )
 
-        def run(cfg: PipelineConfig) -> PipelineRunReport:
+        def run(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             _write_pipeline_yaml(
                 self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_2"
             )
@@ -954,7 +977,7 @@ class TestRunWorkflows:
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule="0 0 * * *")
         state = SchedulerState.load(str(self.state_dir))
         state.record("dlt/orders", datetime.now(UTC) - timedelta(days=2))
-        self.p_run.side_effect = lambda cfg: _p_report(cfg, "failed")
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
         rec = _Recorder([_wf(trigger_now=True, steps=[_wf().steps[0]])])
         tick = main._Tick(
             pipelines={"orders": _load("orders")},
@@ -977,6 +1000,662 @@ class TestRunWorkflows:
             self._tick(rec)
 
         assert rec_metric.call_args[0][3] == "workflow"
+
+
+# --- cancel, retries and continue-on-failure (Workflow Phase 2) ---
+
+_real_sleep = time.sleep
+
+
+def _step(
+    position: int, kind: str, ref: str, name: str, **policy: Any
+) -> WorkflowStepConfig:
+    return WorkflowStepConfig(position, kind, ref, name, True, **policy)
+
+
+def _cancelled_p_report(cfg: PipelineConfig) -> PipelineRunReport:
+    report = _p_report(cfg, "failed")
+    report.status = "cancelled"
+    report.error_message = run_isolation.CANCELLED_MESSAGE
+    return report
+
+
+class TestCancel(_TickHarness):
+    """A cancel asked for in any report's answer stops the run: before the
+    next step, or by stopping the step's run (run_isolation kills it)."""
+
+    @pytest.fixture(autouse=True)
+    def _poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "WORKFLOW_CANCEL_POLL_SECONDS", 1)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+
+    def test_a_run_cancelled_as_it_starts_runs_no_step(self) -> None:
+        """A pending run cancelled while the worker picked it up: the first
+        "running" report already answers cancel."""
+        rec = _Recorder([_wf(trigger_now=True, pending_run_id="r-1")])
+        rec.cancel_when = lambda r: True
+
+        self._tick(rec)
+
+        self.p_run.assert_not_called()
+        self.t_run.assert_not_called()
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert final.error_message == "cancelled before step 1 (pipeline 'orders') ran"
+        assert [s.status for s in final.step_runs] == ["skipped", "skipped"]
+        assert [s.attempt for s in final.step_runs] == [0, 0]
+        assert final.completed_at
+        assert rec.statuses() == [
+            ("running", ["pending", "pending"]),
+            ("cancelled", ["skipped", "skipped"]),
+        ]
+
+    def test_a_failure_that_beats_the_cancel_ends_cancelled(self) -> None:
+        """The run fails after the cancel was set (an in-process run, or a
+        report that reached the supervisor first): stopped, not failed — for
+        the pipeline run, the step and the workflow run alike."""
+        asked = threading.Event()
+        rec = _Recorder([_wf(trigger_now=True)])
+        rec.cancel_when = lambda r: asked.is_set()
+
+        def run(cfg: PipelineConfig, cancel: threading.Event | None = None) -> Any:
+            assert cancel is not None
+            asked.set()
+            assert cancel.wait(10), "the cancel never reached the run"
+            return _p_report(cfg, "failed")
+
+        self.p_run.side_effect = run
+
+        self._tick(rec)
+
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert final.error_message == "cancelled while step 1 (pipeline 'orders') ran"
+        assert [s.status for s in final.step_runs] == ["cancelled", "skipped"]
+        p_report = rec.client.report_pipeline_run.call_args[0][0]
+        assert p_report.status == "cancelled"
+        assert "source exploded" in p_report.error_message
+        assert main._last_failure_at == {}
+
+    def test_a_step_failing_once_cancelled_ends_cancelled(self) -> None:
+        """Whatever made the step fail, a cancel already set ends it
+        cancelled, and the run with it — a person asked for it to stop."""
+        rec = _Recorder([_wf(trigger_now=True)])
+
+        def step(
+            step: WorkflowStepConfig,
+            step_run: WorkflowStepRunReport,
+            *args: Any,
+            **_: Any,
+        ) -> Any:
+            args[-1].set()  # the cancel event, as the poller sets it
+            step_run.status = "failed"
+            step_run.error_message = "pipeline cannot run: no credentials"
+            step_run.completed_at = "2026-01-01T00:00:00+00:00"
+            return main._StepRun.EXECUTED
+
+        with patch("dlt_worker.main._run_workflow_step", side_effect=step):
+            self._tick(rec)
+
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert [s.status for s in final.step_runs] == ["cancelled", "skipped"]
+        assert final.step_runs[0].error_message == (
+            "cancelled (it failed as it was cancelled:"
+            " pipeline cannot run: no credentials)"
+        )
+
+    def test_a_schedule_due_target_runs_afresh_after_a_cancelled_step(self) -> None:
+        """A transformation a workflow's cancel stopped is not that
+        transformation's own run of the tick: its due run still goes."""
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[
+                        WorkflowStepConfig(0, "transformation", "t1", "marts", True)
+                    ],
+                )
+            ]
+        )
+        rec.cancel_when = lambda r: r.step_runs[0].status == "running"
+        runs: list[threading.Event | None] = []
+
+        def t_run(
+            cfg: TransformationConfig, cancel: threading.Event | None = None
+        ) -> Any:
+            runs.append(cancel)
+            if cancel is not None and cancel.wait(10):
+                report = _t_report(cfg, "failed")
+                report.status = "cancelled"
+                return report
+            return _t_report(cfg)
+
+        self.t_run.side_effect = t_run
+
+        tick = self._tick(rec, transformations=[_make_tconfig(trigger_now=True)])
+
+        assert rec.sent[-1].status == "cancelled"
+        assert len(runs) == 2
+        assert tick.transformation_runs["t1"].status == "success"
+
+    def test_cancel_between_steps(self) -> None:
+        rec = _Recorder([_wf(trigger_now=True)])
+        rec.cancel_when = lambda r: r.step_runs[0].status == "success"
+
+        self._tick(rec)
+
+        self.p_run.assert_called_once()
+        self.t_run.assert_not_called()
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert final.error_message == (
+            "cancelled before step 2 (transformation 'marts') ran"
+        )
+        assert [s.status for s in final.step_runs] == ["success", "skipped"]
+
+    def test_cancel_mid_step_stops_the_steps_run(self) -> None:
+        """The background re-send learns of the cancel while the pipeline
+        runs; the event handed to its run is set, the run ends cancelled and
+        is not retried, and nothing about it counts as a failure."""
+        config.PIPELINE_MAX_RETRIES = 2
+        asked = threading.Event()
+        rec = _Recorder([_wf(trigger_now=True)])
+        rec.cancel_when = lambda r: asked.is_set()
+
+        def run(cfg: PipelineConfig, cancel: threading.Event | None = None) -> Any:
+            assert cancel is not None
+            asked.set()  # a person pressed Cancel
+            assert cancel.wait(10), "the cancel never reached the run"
+            return _cancelled_p_report(cfg)
+
+        self.p_run.side_effect = run
+
+        tick = self._tick(rec)
+
+        self.p_run.assert_called_once()
+        self.t_run.assert_not_called()
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert final.error_message == "cancelled while step 1 (pipeline 'orders') ran"
+        assert [s.status for s in final.step_runs] == ["cancelled", "skipped"]
+        step = final.step_runs[0]
+        assert step.completed_at
+        assert step.error_message == run_isolation.CANCELLED_MESSAGE
+        assert step.attempt == 1
+        # The pipeline run itself is recorded and reported cancelled ...
+        p_report = rec.client.report_pipeline_run.call_args[0][0]
+        assert (p_report.status, p_report.run_id) == ("cancelled", step.pipeline_run_id)
+        assert tick.pipeline_runs[P1].status == "cancelled"
+        # ... and is no failure: no backoff, no baseline, no chain.
+        assert main._last_failure_at == {}
+        assert P1 not in tick.succeeded
+        # What the background thread sent again is the run as it was: the
+        # step running, linked to its run.
+        resent = [
+            r for r in rec.sent if r.status == "running" and r.step_runs[0].status
+        ]
+        assert any(
+            r.step_runs[0].status == "running"
+            and r.step_runs[0].pipeline_run_id == step.pipeline_run_id
+            for r in resent
+        )
+
+    def test_mid_step_checks_can_be_turned_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config, "WORKFLOW_CANCEL_POLL_SECONDS", 0)
+        rec = _Recorder([_wf(trigger_now=True)])
+
+        with patch("dlt_worker.main.threading.Thread") as thread:
+            self._tick(rec)
+
+        thread.assert_not_called()
+        assert rec.sent[-1].status == "success"
+        # start, step 1 running, its end, step 2 running, its end, final
+        assert len(rec.sent) == 6
+
+    def test_the_last_step_ends_the_run_as_it_ended(self) -> None:
+        """A cancel learnt from the last step's end report has nothing left
+        to stop: the run's outcome stands."""
+        rec = _Recorder([_wf(trigger_now=True)])
+        rec.cancel_when = lambda r: r.step_runs[1].status == "success"
+
+        self._tick(rec)
+
+        assert rec.sent[-1].status == "success"
+
+    def test_a_cancel_during_a_retry_wait_cancels_the_step(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        waited = threading.Event()
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[
+                        _step(0, "pipeline", P1, "orders", retries=2,
+                              retry_delay_seconds=100),
+                        _step(1, "transformation", "t1", "marts"),
+                    ],
+                )
+            ]
+        )  # fmt: skip
+        rec.cancel_when = lambda r: waited.is_set()
+
+        def sleep(seconds: float) -> None:
+            waited.set()
+            _real_sleep(0.05)
+
+        with patch("dlt_worker.main.time.sleep", side_effect=sleep):
+            self._tick(rec)
+
+        self.p_run.assert_called_once()
+        final = rec.sent[-1]
+        assert final.status == "cancelled"
+        assert final.error_message == "cancelled while step 1 (pipeline 'orders') ran"
+        step = final.step_runs[0]
+        assert (step.status, step.attempt) == ("cancelled", 1)
+        assert step.error_message == (
+            "cancelled while waiting to retry (attempt 1 failed: source exploded)"
+        )
+        assert final.step_runs[1].status == "skipped"
+
+    def test_a_cancelled_run_is_not_taken_by_another_step(self) -> None:
+        prior = main._RunOutcome(run_id="r", status="cancelled")
+        assert main._reusable(prior, fresh=False) is None
+        failed = main._RunOutcome(run_id="r", status="failed")
+        assert main._reusable(failed, fresh=False) is failed
+        assert main._reusable(failed, fresh=True) is None
+
+
+class TestStepRetries(_TickHarness):
+    @pytest.fixture(autouse=True)
+    def _pipeline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "WORKFLOW_CANCEL_POLL_SECONDS", 0)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+
+    def _wf_with(self, **policy: Any) -> WorkflowConfig:
+        return _wf(
+            trigger_now=True,
+            steps=[
+                _step(0, "pipeline", P1, "orders", **policy),
+                _step(1, "transformation", "t1", "marts"),
+            ],
+        )
+
+    def test_a_failed_attempt_is_run_again_after_a_doubling_delay(self) -> None:
+        outcomes = iter(["failed", "failed", "success"])
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, next(outcomes))
+        rec = _Recorder([self._wf_with(retries=2, retry_delay_seconds=10)])
+
+        self._tick(rec)
+
+        assert self.p_run.call_count == 3
+        # 10 s before attempt 2, 20 s before attempt 3, a second at a time.
+        assert self.sleep.call_count == 30
+        final = rec.sent[-1]
+        assert final.status == "success"
+        step = final.step_runs[0]
+        assert (step.status, step.attempt) == ("success", 3)
+        runs = [c[0][0] for c in rec.client.report_pipeline_run.call_args_list]
+        assert [r.status for r in runs] == ["failed", "failed", "success"]
+        assert len({r.run_id for r in runs}) == 3  # each attempt its own run
+        assert step.pipeline_run_id == runs[-1].run_id
+        # Each attempt is reported running with its own run and number; the
+        # step's start stays the first attempt's.
+        running = [
+            (r.step_runs[0].attempt, r.step_runs[0].pipeline_run_id)
+            for r in rec.sent
+            if r.step_runs[0].status == "running"
+        ]
+        assert running == [(n + 1, runs[n].run_id) for n in range(3)]
+        assert {r.step_runs[0].started_at for r in rec.sent[1:]} == {step.started_at}
+
+    def test_retries_exhausted_fail_the_step(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        rec = _Recorder([self._wf_with(retries=1)])
+
+        self._tick(rec)
+
+        assert self.p_run.call_count == 2
+        self.sleep.assert_not_called()
+        final = rec.sent[-1]
+        assert final.status == "failed"
+        assert [s.status for s in final.step_runs] == ["failed", "skipped"]
+        assert final.step_runs[0].attempt == 2
+        assert final.step_runs[0].error_message == "source exploded"
+        self.t_run.assert_not_called()
+
+    def test_a_step_that_ran_nothing_is_not_retried(self) -> None:
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[
+                        WorkflowStepConfig(
+                            0, "transformation", "t1", "marts", False, retries=3
+                        )
+                    ],
+                )
+            ]
+        )
+
+        self._tick(rec)
+
+        self.t_run.assert_not_called()
+        step = rec.sent[-1].step_runs[0]
+        assert (step.status, step.attempt) == ("failed", 1)
+        assert step.error_message == "transformation is disabled"
+
+    def test_a_reused_failure_is_attempt_one_and_the_retry_runs_afresh(
+        self,
+    ) -> None:
+        """The pipeline's own cron ran and failed this tick: the step takes
+        that run as attempt 1, its retry runs the pipeline again."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1)  # its own cron
+        outcomes = iter(["failed", "success"])
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, next(outcomes))
+        rec = _Recorder([self._wf_with(retries=1)])
+
+        self._tick(rec)
+
+        assert self.p_run.call_count == 2
+        own, retry = [c[0][0] for c in rec.client.report_pipeline_run.call_args_list]
+        step = rec.sent[-1].step_runs[0]
+        assert (step.status, step.attempt) == ("success", 2)
+        assert step.pipeline_run_id == retry.run_id != own.run_id
+
+    def test_a_transformation_retry_runs_under_a_fresh_id(self) -> None:
+        """Attempt 1 is the queued Run-now's run; a retry is a run of its own."""
+        outcomes = iter(["failed", "success"])
+        self.t_run.side_effect = lambda cfg, **_: _t_report(cfg, next(outcomes))
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[_step(0, "transformation", "t1", "marts", retries=1)],
+                )
+            ]
+        )
+
+        self._tick(
+            rec, transformations=[_make_tconfig(trigger_now=True, pending_run_id="tp")]
+        )
+
+        ids = [
+            c[0][0].run_id for c in rec.client.report_transformation_run.call_args_list
+        ]
+        assert ids[0] == "tp"
+        assert len(ids) == 2 and ids[1] != "tp"
+        step = rec.sent[-1].step_runs[0]
+        assert (step.status, step.attempt, step.transformation_run_id) == (
+            "success",
+            2,
+            ids[1],
+        )
+
+    def test_shutdown_during_the_wait_leaves_the_step_failed(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        rec = _Recorder([self._wf_with(retries=3, retry_delay_seconds=5)])
+
+        def sleep(seconds: float) -> None:
+            main._shutdown = True
+
+        with patch("dlt_worker.main.time.sleep", side_effect=sleep):
+            self._tick(rec)
+
+        self.p_run.assert_called_once()
+        final = rec.sent[-1]
+        assert final.status == "failed"
+        assert (final.step_runs[0].status, final.step_runs[0].attempt) == (
+            "failed",
+            1,
+        )
+
+    def test_every_report_carries_the_attempt(self) -> None:
+        rec = _Recorder([_wf(trigger_now=True)])
+
+        self._tick(rec)
+
+        for r in rec.sent:
+            for s in r.step_runs:
+                assert s.attempt == (0 if s.status in ("pending", "skipped") else 1)
+
+
+class TestContinueOnFailure(_TickHarness):
+    @pytest.fixture(autouse=True)
+    def _pipeline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "WORKFLOW_CANCEL_POLL_SECONDS", 0)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+
+    def test_later_steps_run_and_the_run_fails(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[
+                        _step(0, "pipeline", P1, "orders", on_failure="continue"),
+                        _step(1, "transformation", "t1", "marts"),
+                    ],
+                )
+            ]
+        )
+
+        self._tick(rec)
+
+        self.t_run.assert_called_once()
+        final = rec.sent[-1]
+        assert final.status == "failed"
+        assert [s.status for s in final.step_runs] == ["failed", "success"]
+        assert final.error_message == (
+            "step 1 (pipeline 'orders') failed: source exploded"
+        )
+        # The failed step's end is reported before the next step starts.
+        assert ("running", ["failed", "pending"]) in rec.statuses()
+
+    def test_the_message_counts_the_other_failures(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        self.t_run.side_effect = lambda cfg, **_: _t_report(cfg, "failed")
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[
+                        _step(0, "pipeline", P1, "orders", on_failure="continue"),
+                        _step(1, "transformation", "t1", "marts",
+                              on_failure="continue"),
+                    ],
+                )
+            ]
+        )  # fmt: skip
+
+        self._tick(rec)
+
+        final = rec.sent[-1]
+        assert [s.status for s in final.step_runs] == ["failed", "failed"]
+        assert final.error_message == (
+            "step 1 (pipeline 'orders') failed: source exploded"
+            " (and 1 more step(s) failed after it)"
+        )
+
+    def test_stop_is_still_the_default(self) -> None:
+        self.p_run.side_effect = lambda cfg, **_: _p_report(cfg, "failed")
+        rec = _Recorder([_wf(trigger_now=True)])
+
+        self._tick(rec)
+
+        self.t_run.assert_not_called()
+        assert [s.status for s in rec.sent[-1].step_runs] == ["failed", "skipped"]
+
+
+class TestPipelineRetryAndCancel:
+    """_run_with_retry: the pipeline's own retries never retry a run a
+    cancel stopped, and a failure once the cancel is set ends cancelled."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self) -> Iterator[None]:
+        config.PIPELINE_MAX_RETRIES = 2
+        config.PIPELINE_RETRY_BASE_DELAY = 30
+        main._shutdown = False
+        main._recorder = None
+        self.client = MagicMock()
+        self.client.report_pipeline_run.return_value = True
+        self.client.try_get_pipeline_triggers.return_value = None
+        patch("dlt_worker.main.time.sleep").start()
+        patch("dlt_worker.main._refresh_config").start()
+        yield
+        patch.stopall()
+        config.PIPELINE_MAX_RETRIES = 0
+
+    def _cfg(self) -> PipelineConfig:
+        return PipelineConfig(
+            id=P1,
+            name="orders",
+            source_type="rest_api",
+            source_config={},
+            source_credentials={},
+            dataset_name="orders",
+            schedule=None,
+            write_disposition="append",
+            enabled=True,
+        )
+
+    def test_a_cancelled_run_is_never_retried(self) -> None:
+        cfg = self._cfg()
+        with patch(
+            "dlt_worker.main.run_pipeline_isolated",
+            side_effect=lambda c, **_: _cancelled_p_report(c),
+        ) as run:
+            report = main._run_with_retry(cfg, "run-1", self.client)
+        run.assert_called_once()
+        assert report is not None and report.status == "cancelled"
+        sent = self.client.report_pipeline_run.call_args[0][0]
+        assert (sent.run_id, sent.status) == ("run-1", "cancelled")
+
+    def test_a_last_attempt_failing_once_cancelled_ends_cancelled(self) -> None:
+        config.PIPELINE_MAX_RETRIES = 0
+        cancel = threading.Event()
+        cancel.set()
+        with patch(
+            "dlt_worker.main.run_pipeline_isolated",
+            side_effect=lambda c, **_: _p_report(c, "failed"),
+        ):
+            report = main._run_with_retry(
+                cfg := self._cfg(), "run-1", self.client, cancel=cancel
+            )
+        assert cfg.id == P1
+        assert report is not None and report.status == "cancelled"
+        sent = self.client.report_pipeline_run.call_args[0][0]
+        assert sent.status == "cancelled"
+
+    def test_a_transformation_failing_once_cancelled_ends_cancelled(self) -> None:
+        main._last_failure_at.clear()
+        cancel = threading.Event()
+        cancel.set()
+        with patch(
+            "dlt_worker.main.run_transformation_isolated",
+            side_effect=lambda c, **_: _t_report(c, "failed"),
+        ):
+            report = main._execute_transformation(
+                _make_tconfig(),
+                datetime.now(UTC),
+                self.client,
+                "workflow",
+                cancel=cancel,
+            )
+        assert report is not None and report.status == "cancelled"
+        assert report.error_message.startswith(run_isolation.CANCELLED_MESSAGE)
+        assert main._last_failure_at == {}
+
+    def test_a_cancel_during_the_backoff_ends_the_run_cancelled(self) -> None:
+        cfg = self._cfg()
+        cancel = threading.Event()
+        with (
+            patch(
+                "dlt_worker.main.run_pipeline_isolated",
+                side_effect=lambda c, **_: _p_report(c, "failed"),
+            ) as run,
+            patch("dlt_worker.main.time.sleep", side_effect=lambda _: cancel.set()),
+        ):
+            report = main._run_with_retry(cfg, "run-1", self.client, cancel=cancel)
+        run.assert_called_once()
+        assert report is not None
+        assert report.status == "cancelled"
+        assert report.error_message == (
+            "cancelled: its workflow run was cancelled"
+            " (after attempt 1 failed: source exploded)"
+        )
+
+    def test_a_cancelled_run_backs_nothing_off(self) -> None:
+        cfg = self._cfg()
+        main._last_failure_at.clear()
+        with patch(
+            "dlt_worker.main.run_pipeline_isolated",
+            side_effect=lambda c, **_: _cancelled_p_report(c),
+        ):
+            run = main._execute_pipeline(cfg, datetime.now(UTC), self.client)
+        assert run.report is not None and run.report.status == "cancelled"
+        assert main._last_failure_at == {}
+
+    def test_a_cancelled_transformation_backs_nothing_off(self) -> None:
+        main._last_failure_at.clear()
+        t = _make_tconfig()
+
+        def cancelled(cfg: TransformationConfig, **_: Any) -> TransformationRunReport:
+            report = _t_report(cfg, "failed")
+            report.status = "cancelled"
+            return report
+
+        with patch(
+            "dlt_worker.main.run_transformation_isolated", side_effect=cancelled
+        ):
+            report = main._execute_transformation(
+                t, datetime.now(UTC), self.client, "workflow"
+            )
+        assert report is not None and report.status == "cancelled"
+        assert main._last_failure_at == {}
+
+
+def test_a_report_answer_without_cancel_word_is_no_cancel() -> None:
+    """A bare ReportResult (or bool), as an older client stub answers."""
+    client = MagicMock()
+    report = _wf_report()
+    for answer, delivered in ((True, True), (ReportResult.REJECTED, False)):
+        client.report_workflow_run.return_value = answer
+        got = main._send_workflow_report(client, report)
+        assert bool(got) is delivered
+        assert got.cancel_requested is False
+    client.report_workflow_run.return_value = WorkflowReportAnswer(
+        ReportResult.DELIVERED, True
+    )
+    assert main._send_workflow_report(client, report).cancel_requested is True
+
+
+def test_the_orphan_claim_reports_a_cancelled_run_cancelled() -> None:
+    """At startup, the orphan the database reads as cancelled goes out as
+    such, through the same path as a failed one."""
+    recorder = mock_recorder()
+    cancelled = WorkflowRunReport(
+        run_id="r-1",
+        workflow_id="w1",
+        status="cancelled",
+        trigger="manual",
+        started_at="2026-01-01T00:00:00+00:00",
+        completed_at="2026-01-01T00:05:00+00:00",
+        error_message="cancelled between steps (the worker restarted)",
+        step_runs=[WorkflowStepRunReport(0, "pipeline", P1, "orders", "skipped")],
+    )
+    recorder.orphaned_workflow_runs.return_value = [cancelled]
+    client = MagicMock()
+    client.report_workflow_run.return_value = WorkflowReportAnswer(
+        ReportResult.DELIVERED, True
+    )
+    with patch.object(main, "_recorder", recorder):
+        main._finalize_orphaned_workflow_runs(client)
+    sent = client.report_workflow_run.call_args[0][0]
+    assert (sent.run_id, sent.status) == ("r-1", "cancelled")
+    assert main._outbox.get(report_outbox.WORKFLOW, "r-1") is None
 
 
 def _load(name: str) -> PipelineConfig:
@@ -1027,13 +1706,15 @@ class TestWorkflowTimes:
         durations = {P0: 20, P1: 5}
         self.p_status = "success"
 
-        def run_pipeline(cfg: PipelineConfig) -> PipelineRunReport:
+        def run_pipeline(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             report = self.clock.run_for(cfg, durations[cfg.id])
             if cfg.id == P1:
                 report.status = self.p_status
             return report
 
-        def run_transformation(cfg: TransformationConfig) -> TransformationRunReport:
+        def run_transformation(
+            cfg: TransformationConfig, **_: Any
+        ) -> TransformationRunReport:
             # The child's own clock, deliberately unlike the run's start.
             report = TransformationRunReport(
                 transformation_id=cfg.id,
@@ -1282,10 +1963,12 @@ class TestServedWorkflowRunsOnce:
         assert len(main._outbox) == 0
         self.execute.assert_not_called()
 
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
     def test_finished_row_is_sent_again_not_rerun(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, status: str
     ) -> None:
-        stored = self._final(status="failed")
+        """A cancelled run has finished too: never run again."""
+        stored = self._final(status=status)
         self.recorder.finished_workflow_run.return_value = stored
         rec = _Recorder([self._served()])
 
@@ -1473,3 +2156,61 @@ def test_a_served_workflow_run_is_marked_before_its_first_step() -> None:
             rec.client,
         )
     assert seen and seen[0] is True
+
+
+class TestStepRetryRereads(_TickHarness):
+    @pytest.fixture(autouse=True)
+    def _pipeline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "WORKFLOW_CANCEL_POLL_SECONDS", 0)
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+
+    def _wf_with_retry(self) -> WorkflowConfig:
+        return _wf(
+            trigger_now=True, steps=[_step(0, "pipeline", P1, "orders", retries=1)]
+        )
+
+    def test_a_retry_runs_the_definition_saved_meanwhile(self) -> None:
+        seen: list[str] = []
+
+        def run(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
+            seen.append(cfg.dataset_name)
+            if len(seen) == 1:
+                _write_pipeline_yaml(
+                    self.checkout,
+                    "orders.yaml",
+                    P1,
+                    schedule=None,
+                    dataset_name="fixed",
+                )
+                return _p_report(cfg, "failed")
+            return _p_report(cfg)
+
+        self.p_run.side_effect = run
+        rec = _Recorder([self._wf_with_retry()])
+
+        self._tick(rec)
+
+        assert seen[1] == "fixed" != seen[0]
+        assert rec.sent[-1].step_runs[0].status == "success"
+
+    def test_a_target_disabled_meanwhile_ends_the_retries(self) -> None:
+        def run(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
+            _write_pipeline_yaml(
+                self.checkout, "orders.yaml", P1, schedule=None, enabled=False
+            )
+            return _p_report(cfg, "failed")
+
+        self.p_run.side_effect = run
+        rec = _Recorder([self._wf_with_retry()])
+
+        self._tick(rec)
+
+        self.p_run.assert_called_once()
+        step = rec.sent[-1].step_runs[0]
+        # The step stays on the attempt that ran, linked to that attempt's run.
+        assert (step.status, step.attempt) == ("failed", 1)
+        assert (
+            step.pipeline_run_id
+            == rec.client.report_pipeline_run.call_args[0][0].run_id
+        )
+        assert step.error_message == "pipeline is disabled (in its definition file)"

@@ -108,6 +108,12 @@ TRANSFORMATION_RUN_TIMEOUT_SECONDS: int = 7_200
 # often. The request is a small POST that usually returns an empty list.
 # 0 disables source tests entirely (the rollback lever).
 SOURCE_TEST_POLL_SECONDS: int = 10
+# How often, in seconds, a workflow run asks the FairTier API whether it has
+# been cancelled while one of its steps runs (or waits to retry): the run's
+# current report is sent again, and its answer says so (README "Cancel").
+# Between steps every report already asks. 0 = no mid-step checks: a cancel
+# then takes effect once the step in flight has ended.
+WORKFLOW_CANCEL_POLL_SECONDS: int = 15
 # Wall-clock limit for one probe. Short on purpose and far below a run's: a
 # test that has not answered in a minute has answered — the source is not
 # reachable from this box. Only enforced in subprocess mode.
@@ -375,7 +381,7 @@ def load() -> None:
     global PIPELINE_RUN_TIMEOUT_SECONDS
     global TRANSFORMATION_RUN_TIMEOUT_SECONDS
     global SOURCE_TEST_POLL_SECONDS, SOURCE_TEST_TIMEOUT_SECONDS
-    global SOURCE_TEST_SUBPROCESS
+    global SOURCE_TEST_SUBPROCESS, WORKFLOW_CANCEL_POLL_SECONDS
     global DBT_RUNNER_ADDR, DBT_RUN_MODE, DBT_RUN_NAMESPACE, DBT_RUN_IMAGE
     global DBT_RUN_SERVICE_ACCOUNT, DBT_RUN_TOKEN_AUDIENCE, DBT_RUN_LAKEKEEPER_URL
     global DBT_RUN_MEMORY_REQUEST, DBT_RUN_MEMORY_LIMIT, DBT_RUN_CPU_REQUEST
@@ -414,6 +420,7 @@ def load() -> None:
     PIPELINE_RUN_TIMEOUT_SECONDS = _int("PIPELINE_RUN_TIMEOUT_SECONDS", 21_600)
     SOURCE_TEST_POLL_SECONDS = _int("SOURCE_TEST_POLL_SECONDS", 10)
     SOURCE_TEST_TIMEOUT_SECONDS = _int("SOURCE_TEST_TIMEOUT_SECONDS", 60)
+    WORKFLOW_CANCEL_POLL_SECONDS = max(0, _int("WORKFLOW_CANCEL_POLL_SECONDS", 15))
     SOURCE_TEST_SUBPROCESS = os.environ.get(
         "SOURCE_TEST_SUBPROCESS", "1"
     ).lower() not in (
