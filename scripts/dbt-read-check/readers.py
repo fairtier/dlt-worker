@@ -9,7 +9,9 @@ with the reader's own version (`--with duckdb==1.5.5` and so on).
     readers.py read duckdb|pyiceberg|duckflight [--deleted-1]
     readers.py pyiceberg-delete      PyIceberg deletes id 1 from every model
     readers.py row-groups NS.T ...   the tables carry the worker's row-group size
-    readers.py compacted [--deleted-1]  maintenance's swap is one `replace`
+    readers.py heads                 each model's head snapshot id, one per line
+    readers.py compacted [--deleted-1] ID ...  maintenance's swap is one `replace`
+                                     on top of the heads `heads` printed
 
 `read` prints one line per model and exits 1 if any differs from what the
 source says the model must hold.
@@ -121,17 +123,28 @@ def row_groups(tables: list[str]) -> int:
     return 1 if bad else 0
 
 
-def compacted(deleted_1: bool) -> int:
+def heads() -> None:
+    cat = catalog()
+    for m in MODELS:
+        head = cat.load_table(f"{MARTS}.{m}").current_snapshot()
+        print(head.snapshot_id if head else "none")
+
+
+def compacted(deleted_1: bool, before: list[str]) -> int:
     """Each model's head is one `replace` snapshot that changed no row.
 
     The swap of iceberg-maintenance 0.15.0 was a `delete` that emptied the
     table and then an `append`: a snapshot to time-travel to with no rows,
     and an append that incremental readers take for new data.
     """
+    from pyiceberg.manifest import DataFileContent, ManifestContent
+
     cat = catalog()
     want = expected(deleted_1)
     bad = 0
-    for m in MODELS:
+    if len(before) != len(MODELS):
+        raise SystemExit(f"want {len(MODELS)} head ids from `heads`, got {before}")
+    for m, read in zip(MODELS, before, strict=True):
         table = cat.load_table(f"{MARTS}.{m}")
         head = table.current_snapshot()
         assert head is not None and head.summary is not None
@@ -140,7 +153,16 @@ def compacted(deleted_1: bool) -> int:
             problems.append(f"head operation {head.summary.operation.value}")
         if head.summary.get("iceberg-maintenance.compacted") != "true":
             problems.append("head is not maintenance's")
-        if any(task.delete_files for task in table.scan().plan_files()):
+        # From the manifests, not PyIceberg's matching of deletes to files,
+        # which misses some of DuckDB's.
+        if any(
+            mf.content != ManifestContent.DATA
+            or any(
+                e.data_file.content != DataFileContent.DATA
+                for e in mf.fetch_manifest_entry(table.io)
+            )
+            for mf in head.manifests(table.io)
+        ):
             problems.append("head still has delete files")
         empty = [
             s.snapshot_id
@@ -150,6 +172,10 @@ def compacted(deleted_1: bool) -> int:
         if empty:
             problems.append(f"snapshots with no rows: {empty}")
         parent = head.parent_snapshot_id
+        if str(parent) != read:
+            problems.append(
+                f"parent {parent} is not the head before maintenance, {read}"
+            )
         if parent is None:
             problems.append("head has no parent")
         else:
@@ -263,8 +289,10 @@ def main() -> int:
         pyiceberg_delete()
     elif cmd == "row-groups":
         return row_groups(args)
+    elif cmd == "heads":
+        heads()
     elif cmd == "compacted":
-        return compacted("--deleted-1" in args)
+        return compacted("--deleted-1" in args, [a for a in args if a != "--deleted-1"])
     elif cmd == "read":
         return read(args[0], "--deleted-1" in args)
     else:

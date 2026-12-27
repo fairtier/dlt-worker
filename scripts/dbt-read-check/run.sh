@@ -70,6 +70,7 @@ else
 fi
 
 echo "== iceberg-maintenance ($MAINTENANCE)"
+mapfile -t heads < <(writer heads)
 if ! out=$(docker run --rm --network "$NET" \
   -e CATALOG_URI=http://lakekeeper:8181/catalog -e WAREHOUSE=demo \
   -e OIDC_CLIENT_ID=local -e OIDC_CLIENT_SECRET=local -e OIDC_TOKEN_URL=http://token:8080/token \
@@ -89,7 +90,7 @@ for m in inc_delete_insert inc_merge; do
 done
 echo "== after iceberg-maintenance"
 read_all --deleted-1
-writer compacted --deleted-1 || fail=1
+writer compacted --deleted-1 "${heads[@]}" || fail=1
 
 # Memory: the shape of a staging model over a dlt-loaded table many times
 # DuckDB's memory limit, two models at once, under a run pod's bounds

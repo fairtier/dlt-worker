@@ -35,9 +35,11 @@ source says each model holds.
    a delete file is due, and reads again. Maintenance (0.15.0 and later)
    applies dbt's deletes in its rewrite and drops the delete files; `run.sh`
    fails unless both models log `compacted ..., applying and dropping`. Then
-   `readers.py compacted` checks the swap: each model's head is one `replace`
-   snapshot marked as maintenance's, it has no delete files, its parent holds
-   the same rows, and no snapshot of the table holds none.
+   `readers.py compacted` checks the swap: each model's head is a `replace`
+   snapshot marked as maintenance's whose parent is the head from before
+   maintenance ran (so the swap is one snapshot), its manifests hold no delete
+   file, its parent holds the same rows, and no snapshot of the table holds
+   none.
 
 6. Memory: writes `raw.yellow_trips` like dlt does (PyIceberg appends of
    pyarrow batches, NYC-taxi columns, 20M rows by default, about 1 GB as
@@ -88,6 +90,6 @@ DuckDB 2.0.1, DuckDB 1.5.5, PyIceberg 0.12.0 and DuckFlight 0.5.1.
 
 | Image | Maintenance | Compaction of both models | Four readers, after | The swap |
 |---|---|---|---|---|
-| 0.43.0 | 0.15.0 | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | an `append` on top of a `delete` snapshot with no rows: FAILED |
 | 0.42.0 | 0.15.1 | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | one `replace`, parent holds the same rows, no empty snapshot |
 | 0.43.0 | 0.15.1 | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | one `replace`, parent holds the same rows, no empty snapshot |
+| 0.43.0 | 0.15.0 (control) | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | an `append` on top of a `delete` snapshot with no rows: FAILED |
