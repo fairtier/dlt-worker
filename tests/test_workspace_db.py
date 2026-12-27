@@ -524,7 +524,10 @@ class TestWrites:
             "dlt_worker.workspace_db.psycopg.connect",
             side_effect=RuntimeError("connection refused"),
         ):
-            assert self.recorder.claim_orphaned_runs() == ([], [])
+            assert self.recorder.claim_orphaned_runs((), workspace_db.NO_CANCELS) == (
+                [],
+                [],
+            )
 
     def test_orphaned_workflow_runs_become_failure_reports(self) -> None:
         """Every running workflow run, whatever its age, comes back as the
@@ -548,7 +551,9 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
         ):
-            reports = self.recorder.orphaned_workflow_runs({"kept"})
+            reports = self.recorder.orphaned_workflow_runs(
+                {"kept"}, workspace_db.NO_CANCELS
+            )
 
         query, params = conn.execute.call_args_list[0][0]
         assert "status = 'running'" in query
@@ -686,7 +691,9 @@ class TestWrites:
         with patch.object(
             self.recorder, "_workflow_tables_present", return_value=False
         ):
-            assert self.recorder.orphaned_workflow_runs() == []
+            assert (
+                self.recorder.orphaned_workflow_runs((), workspace_db.NO_CANCELS) == []
+            )
         with (
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
             patch(
@@ -694,7 +701,9 @@ class TestWrites:
                 side_effect=RuntimeError("connection refused"),
             ),
         ):
-            assert self.recorder.orphaned_workflow_runs() == []
+            assert (
+                self.recorder.orphaned_workflow_runs((), workspace_db.NO_CANCELS) == []
+            )
 
     def test_workflow_tables_probe(self) -> None:
         """The probe answers from to_regclass and a broken connection

@@ -512,7 +512,7 @@ def test_startup_claim_fails_every_running_row_but_the_kept(
     kept = db.pipeline_run("running", started_at=now - timedelta(minutes=1))
     db.pipeline_run("pending")
 
-    pipelines, _ = recorder.claim_orphaned_runs(exclude={kept})
+    pipelines, _ = recorder.claim_orphaned_runs({kept}, workspace_db.NO_CANCELS)
 
     assert [r.run_id for r in pipelines] == [young]
     assert db.pipeline_row(young)[0] == "failed"
@@ -676,7 +676,7 @@ def test_orphaned_workflow_runs_are_failed_from_their_rows(
     )
     _workflow_run(db, "success", [("pipeline", "success")])
 
-    [report] = recorder.orphaned_workflow_runs()
+    [report] = recorder.orphaned_workflow_runs((), workspace_db.NO_CANCELS)
 
     assert (report.run_id, report.status) == (running, "failed")
     assert [s.status for s in report.step_runs] == ["success", "failed"]
@@ -854,3 +854,66 @@ def test_orphans_and_lookups_before_the_cancel_migration(
     assert (report.run_id, report.status) == (running, "failed")
     assert isinstance(found, WorkflowRunReport)
     assert [s.attempt for s in found.step_runs] == [0]
+
+
+@pytest.fixture
+def with_run_cancel_request(db: _DB) -> Iterator[None]:
+    """A database with workspace-api migration 000033's
+    ``cancel_requested_at`` on pipeline_runs and transformation_runs, added
+    here (and taken away again) when the pinned schema predates it."""
+    added = []
+    for table in ("pipeline_runs", "transformation_runs"):
+        [(present,)] = db.sql(
+            "SELECT count(*) > 0 FROM information_schema.columns"
+            " WHERE table_name = %s AND column_name = 'cancel_requested_at'",
+            (table,),
+        )
+        if not present:
+            db.sql(f"ALTER TABLE {table} ADD COLUMN cancel_requested_at TIMESTAMPTZ")  # type: ignore[arg-type]
+            added.append(table)
+    try:
+        yield
+    finally:
+        for table in added:
+            db.sql(f"ALTER TABLE {table} DROP COLUMN cancel_requested_at")  # type: ignore[arg-type]
+
+
+def test_the_startup_claim_cancels_a_run_whose_own_cancel_was_requested(
+    db: _DB, recorder: WorkspaceRecorder, with_run_cancel_request: None
+) -> None:
+    """The API's sweep ended an unheeded workflow cancel and left the step's
+    run ``running`` with a request of its own: its orphan ends cancelled, as
+    the step did, never as a failure; a run without the request still
+    fails."""
+    pipe = db.pipeline_run("running", cancel_requested_at=T0)
+    trans = db.transformation_run("running", cancel_requested_at=T0)
+    plain = db.pipeline_run("running")
+    _workflow_run(db, "cancelled", [("pipeline", "cancelled")], links=[pipe])
+
+    cancels = recorder.workflow_cancels()
+    pipelines, transformations = recorder.claim_orphaned_runs((), cancels)
+
+    assert cancels == workspace_db.NO_CANCELS
+    assert sorted((r.run_id, r.status) for r in pipelines) == sorted(
+        [(pipe, "cancelled"), (plain, "failed")]
+    )
+    assert [(r.run_id, r.status) for r in transformations] == [(trans, "cancelled")]
+    assert recorder.orphaned_workflow_runs((), cancels) == []
+
+
+def test_the_stale_sweep_cancels_a_run_whose_own_cancel_was_requested(
+    db: _DB, recorder: WorkspaceRecorder, with_run_cancel_request: None
+) -> None:
+    """The backstop for a startup claim that could not reach the database
+    honours the request too: cancelled, never an announced failure."""
+    old = datetime.now(UTC) - timedelta(hours=3)
+    pipe = db.pipeline_run("running", started_at=old, cancel_requested_at=old)
+    trans = db.transformation_run("running", started_at=old, cancel_requested_at=old)
+    plain = db.pipeline_run("running", started_at=old)
+
+    pipelines, transformations = recorder.finalize_stale_runs()
+
+    assert sorted((r.run_id, r.status) for r in pipelines) == sorted(
+        [(pipe, "cancelled"), (plain, "failed")]
+    )
+    assert [(r.run_id, r.status) for r in transformations] == [(trans, "cancelled")]

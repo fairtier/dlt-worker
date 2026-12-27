@@ -612,7 +612,7 @@ class WorkspaceRecorder:
         )
 
     def claim_orphaned_runs(
-        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
+        self, exclude: Collection[str], cancels: WorkflowCancels
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
         """At startup: fail EVERY ``running`` pipeline/transformation row,
         and return each as the final report that says so.
@@ -676,7 +676,13 @@ class WorkspaceRecorder:
 
         The rows in ``cancelled`` (``WorkflowCancels.step_runs``) are ended
         ``cancelled`` instead: the step they ran for was being cancelled, so
-        the run and its step agree, and nothing announces it."""
+        the run and its step agree, and nothing announces it. So is a row
+        carrying a ``cancel_requested_at`` of its own (workspace-api
+        migration 000033: the API's stuck-run sweep ended an unheeded
+        workflow cancel and left the step's run ``running`` with the
+        request), on both paths, the startup claim and the stale sweep. The
+        column is read through ``to_jsonb``, so a schema before 000033
+        simply has no request."""
         skip = sorted(exclude)
         stop = sorted(cancelled)
         params = (
@@ -694,9 +700,11 @@ class WorkspaceRecorder:
                     """
                     UPDATE pipeline_runs
                        SET status = CASE WHEN id::text = ANY(%s::text[])
+                                              OR COALESCE(to_jsonb(pipeline_runs) ->> 'cancel_requested_at', '') <> ''
                                          THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
                            error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                     OR COALESCE(to_jsonb(pipeline_runs) ->> 'cancel_requested_at', '') <> ''
                                                 THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
@@ -711,9 +719,11 @@ class WorkspaceRecorder:
                     """
                     UPDATE transformation_runs
                        SET status = CASE WHEN id::text = ANY(%s::text[])
+                                              OR COALESCE(to_jsonb(transformation_runs) ->> 'cancel_requested_at', '') <> ''
                                          THEN 'cancelled' ELSE 'failed' END,
                            completed_at = now(),
                            error_message = CASE WHEN id::text = ANY(%s::text[])
+                                                     OR COALESCE(to_jsonb(transformation_runs) ->> 'cancel_requested_at', '') <> ''
                                                 THEN %s ELSE %s END
                      WHERE status = 'running'
                        AND (%s::interval IS NULL
@@ -845,7 +855,7 @@ class WorkspaceRecorder:
         )
 
     def orphaned_workflow_runs(
-        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
+        self, exclude: Collection[str], cancels: WorkflowCancels
     ) -> list[WorkflowRunReport]:
         """Every ``running`` workflow run, as the report that fails it — but
         those in ``exclude``, whose real final report the worker still holds
