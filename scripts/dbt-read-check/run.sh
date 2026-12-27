@@ -13,7 +13,7 @@ IMAGE=${1:-dlt-worker:local}
 RILL_DUCKDB=${RILL_DUCKDB:-1.5.5}          # the DuckDB inside the Rill box pin
 DUCKFLIGHT_DUCKDB=${DUCKFLIGHT_DUCKDB:-2.0.1}
 PYICEBERG=${PYICEBERG:-0.12.0}             # iceberg-maintenance's PyIceberg
-MAINTENANCE=${MAINTENANCE:-ghcr.io/fairtier/iceberg-maintenance:0.12.1}
+MAINTENANCE=${MAINTENANCE:-ghcr.io/fairtier/iceberg-maintenance:0.15.1}
 export DUCKFLIGHT_VERSION=${DUCKFLIGHT_VERSION:-0.5.1}
 # The partitioning of dbt's tables before its 2nd and 3rd run. DuckDB 1.5.6
 # can't delete at all from a table that went from (g) to (g, h); with
@@ -75,19 +75,21 @@ if ! out=$(docker run --rm --network "$NET" \
   -e OIDC_CLIENT_ID=local -e OIDC_CLIENT_SECRET=local -e OIDC_TOKEN_URL=http://token:8080/token \
   -e AWS_ENDPOINT_URL=http://minio:9000 -e AWS_ACCESS_KEY_ID=minio-root-user \
   -e AWS_SECRET_ACCESS_KEY=minio-root-password -e AWS_REGION=local-01 \
-  -e ORPHAN_SWEEP_MODE=dry-run -e MIN_INPUT_FILES=2 \
+  -e ORPHAN_SWEEP_MODE=dry-run -e MIN_INPUT_FILES=2 -e MIN_DELETE_FILES=1 \
   "$MAINTENANCE" 2>&1); then
   fail=1
 fi
 echo "$out" | tail -n 25
-# Compaction of a table with delete files would need PyIceberg to apply
-# dbt's deletes; 0.12.1 skips them. Notice when a newer version doesn't.
+# Since 0.15.0 maintenance applies dbt's deletes itself and drops the delete
+# files; MIN_DELETE_FILES=1 makes every model with one due. Since 0.15.1 the
+# swap is one `replace` snapshot (readers.py compacted).
 for m in inc_delete_insert inc_merge; do
-  grep -q "main_marts.$m: compaction: SKIPPED: has delete files" <<<"$out" \
-    || { echo "iceberg-maintenance did not skip $m: check what it did"; fail=1; }
+  grep -Eq "main_marts.$m: compaction: compacted .*, applying and dropping" <<<"$out" \
+    || { echo "iceberg-maintenance did not compact $m and drop its deletes: check what it did"; fail=1; }
 done
 echo "== after iceberg-maintenance"
 read_all --deleted-1
+writer compacted --deleted-1 || fail=1
 
 # Memory: the shape of a staging model over a dlt-loaded table many times
 # DuckDB's memory limit, two models at once, under a run pod's bounds

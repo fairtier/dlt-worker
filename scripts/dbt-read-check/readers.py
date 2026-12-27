@@ -9,6 +9,7 @@ with the reader's own version (`--with duckdb==1.5.5` and so on).
     readers.py read duckdb|pyiceberg|duckflight [--deleted-1]
     readers.py pyiceberg-delete      PyIceberg deletes id 1 from every model
     readers.py row-groups NS.T ...   the tables carry the worker's row-group size
+    readers.py compacted [--deleted-1]  maintenance's swap is one `replace`
 
 `read` prints one line per model and exits 1 if any differs from what the
 source says the model must hold.
@@ -120,6 +121,52 @@ def row_groups(tables: list[str]) -> int:
     return 1 if bad else 0
 
 
+def compacted(deleted_1: bool) -> int:
+    """Each model's head is one `replace` snapshot that changed no row.
+
+    The swap of iceberg-maintenance 0.15.0 was a `delete` that emptied the
+    table and then an `append`: a snapshot to time-travel to with no rows,
+    and an append that incremental readers take for new data.
+    """
+    cat = catalog()
+    want = expected(deleted_1)
+    bad = 0
+    for m in MODELS:
+        table = cat.load_table(f"{MARTS}.{m}")
+        head = table.current_snapshot()
+        assert head is not None and head.summary is not None
+        problems = []
+        if head.summary.operation.value != "replace":
+            problems.append(f"head operation {head.summary.operation.value}")
+        if head.summary.get("iceberg-maintenance.compacted") != "true":
+            problems.append("head is not maintenance's")
+        if any(task.delete_files for task in table.scan().plan_files()):
+            problems.append("head still has delete files")
+        empty = [
+            s.snapshot_id
+            for s in table.metadata.snapshots
+            if table.scan(snapshot_id=s.snapshot_id).to_arrow().num_rows == 0
+        ]
+        if empty:
+            problems.append(f"snapshots with no rows: {empty}")
+        parent = head.parent_snapshot_id
+        if parent is None:
+            problems.append("head has no parent")
+        else:
+            t = table.scan(snapshot_id=parent).to_arrow()
+            ids = t.column("id").to_pylist()
+            got = (len(ids), len(set(ids)), sum(t.column("v").to_pylist()))
+            if got != want:
+                problems.append(f"parent holds rows={got[0]} sum={got[2]}")
+        bad += bool(problems)
+        print(
+            f"{m:18} head {head.summary.operation.value}, parent {parent}, "
+            f"{len(table.metadata.snapshots)} snapshots "
+            f"{'ok' if not problems else 'WRONG: ' + '; '.join(problems)}"
+        )
+    return 1 if bad else 0
+
+
 def stats_duckdb(con, table: str) -> tuple[int, int, int]:
     row = con.execute(
         f"SELECT count(*), count(DISTINCT id), coalesce(sum(v), 0) FROM {table}"
@@ -216,6 +263,8 @@ def main() -> int:
         pyiceberg_delete()
     elif cmd == "row-groups":
         return row_groups(args)
+    elif cmd == "compacted":
+        return compacted("--deleted-1" in args)
     elif cmd == "read":
         return read(args[0], "--deleted-1" in args)
     else:
