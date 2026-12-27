@@ -874,6 +874,9 @@ class TestRunDuePipelinesFiles:
             self.checkout, "sales.yaml", P1, schedule=None, dlt_name="pipeline_1"
         )
         mock_run.side_effect = lambda c: _success_report(c)
+        ran = datetime.now(UTC) - timedelta(hours=1)
+        state = SchedulerState.load(str(self.state_dir))
+        state.record("dlt/pipeline_1", ran, P1)
 
         def poll(name: str) -> list[PipelineTrigger]:
             return [
@@ -893,6 +896,9 @@ class TestRunDuePipelinesFiles:
             assert main._run_due_pipelines(self._client(None)) == set()
         mock_run.assert_not_called()
         assert sum("a move it has not taken" in r.message for r in caplog.records) == 1
+        # Its last run is kept meanwhile, under its dlt name and its id.
+        state = SchedulerState.load(str(self.state_dir))
+        assert state.get("dlt/pipeline_1") == ran and state.get(P1) == ran
 
         assert main._run_due_pipelines(self._client(poll("sales"))) == {P1}
         assert mock_run.call_args[0][0].name == "sales"

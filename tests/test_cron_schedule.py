@@ -69,3 +69,25 @@ def test_says_why() -> None:
 
 def test_for_croniter_writes_numbers_plainly() -> None:
     assert cron_schedule.for_croniter("+5 007 */+10 jan *") == "5 7 */10 jan *"
+
+
+@pytest.mark.parametrize(
+    ("schedule", "want"),
+    [
+        ("0 3-3 * * *", "0 3 * * *"),
+        ("0 0 * * 1-1,3", "0 0 * * 1,3"),
+        ("45-45/5 * * * *", "45 * * * *"),
+        ("0 0 * nov-11 *", "0 0 * 11 *"),
+        ("0 0 * * sun-0", "0 0 * * 0"),
+        ("0 15-16/3 * * *", "0 15-16/3 * * *"),
+    ],
+)
+def test_for_croniter_writes_a_one_value_range_as_the_value(
+    schedule: str, want: str
+) -> None:
+    """croniter 7 reads a range whose ends are equal as ``*``."""
+    assert cron_schedule.problem(schedule) is None
+    assert cron_schedule.for_croniter(schedule) == want
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    nxt = croniter(cron_schedule.for_croniter("0 3-3 * * *"), start).get_next(datetime)
+    assert (nxt.hour, nxt.minute) == (3, 0)

@@ -200,7 +200,7 @@ field, `L`, `#` and `?`, all of which workspace-api refuses, so a file it
 refused for its schedule used to run here anyway. The rule is the `schedule`
 pattern of the vendored pipeline schema, plus the one check a pattern cannot
 state (a range that runs backwards, `6-2`); a value workspace-api reads and
-croniter does not (`+5`) reaches croniter as the plain number. A pipeline file
+croniter does not (`+5`) reaches croniter as the plain number, and a range whose ends are one value (`3-3`, `nov-11`), which croniter 7 reads as `*`, as that value. A pipeline file
 with another schedule is skipped as broken; a transformation's or workflow's
 from the API is not due, with a warning (the API stores only what the rule
 takes since workspace-api 0.78.0; a row saved before that with a croniter-only

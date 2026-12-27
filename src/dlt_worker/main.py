@@ -965,8 +965,11 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
     )
     file_names = {c.name for c in configs}
     moved = _moved_files(configs, polled)
+    # The poll joins a file by its id only at the name it serves for it;
+    # scheduler state keeps every file's id, a moved one's too, so its last
+    # run is there when the move is taken.
     names_by_id = {c.id: c.name for c in configs if c.id and c.name not in moved}
-    file_ids = set(names_by_id)
+    file_ids = {c.id for c in configs if c.id}
     file_keys = {_state_key(c) for c in configs}
     state = SchedulerState.load(config.DLT_STATE_DIR)
     # Before anything prunes: an entry an older worker wrote under the name
@@ -1063,6 +1066,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                 continue
             cfg.id = uid
         _mismatch_reported.pop(cfg.name, None)
+        _moved_reported.pop(cfg.name, None)
         joined.append(cfg)
     configs = joined
     tick.pipelines = {c.name: c for c in configs}

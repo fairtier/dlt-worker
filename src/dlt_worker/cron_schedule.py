@@ -87,8 +87,20 @@ def problem(schedule: str) -> str | None:
 
 def for_croniter(schedule: str) -> str:
     """``schedule`` (one :func:`problem` takes) as croniter reads it: every
-    number as a plain one, which a leading ``+`` is not to croniter."""
-    return _NUMBER.sub(lambda m: str(int(m.group())), schedule)
+    number as a plain one, which a leading ``+`` is not to croniter, and a
+    range whose ends are the same value (``3-3``, ``nov-11``, with or without
+    a step) as that value, which croniter 7 reads as ``*``."""
+    fields = []
+    for i, part in enumerate(schedule.split()):
+        items = []
+        for item in part.split(","):
+            base = item.split("/", 1)[0]
+            lo, sep, hi = base.partition("-")
+            if sep and _value(i, lo) == _value(i, hi):
+                item = str(_value(i, lo))
+            items.append(item)
+        fields.append(",".join(items))
+    return _NUMBER.sub(lambda m: str(int(m.group())), " ".join(fields))
 
 
 def _value(field: int, token: str) -> int:
