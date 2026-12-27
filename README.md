@@ -193,6 +193,19 @@ workspace-api's schema requires: a file without it, or with another value
 (`enabled: "false"` is a string), is skipped as broken rather than run on its
 schedule. A blank `schedule` is none.
 
+**A schedule is held to workspace-api's cron rule, not croniter's** (0.40.0,
+`cron_schedule.py`): five fields of `*`, values, ranges, lists and steps, month
+and weekday names in any case. croniter also reads `@daily`, a seconds or year
+field, `L`, `#` and `?`, all of which workspace-api refuses, so a file it
+refused for its schedule used to run here anyway. The rule is the `schedule`
+pattern of the vendored pipeline schema, plus the one check a pattern cannot
+state (a range that runs backwards, `6-2`); a value workspace-api reads and
+croniter does not (`+5`) reaches croniter as the plain number. A pipeline file
+with another schedule is skipped as broken; a transformation's or workflow's
+from the API is not due, with a warning (the API stores only what the rule
+takes since workspace-api 0.78.0; a row saved before that with a croniter-only
+schedule stops firing until it is saved again).
+
 ### Where a credential may go
 
 A credential is only ever sent to the destination it was saved for, whatever the
@@ -511,10 +524,14 @@ release B of workspace as code. When a file has one, it is used to:
 
 - keep `scheduler.json` under the uid as well, which a worker image rolled
   back to one before 0.34.0 finds;
-- join the poll: its record is matched through the `id:` first, so a file runs
-  from where it is also while the name workspace-api serves for it differs
-  from its stem (until the converge moves the file). An older API serves only
-  uids; without `id:` the match is by name;
+- join the poll: its record is matched through the `id:` first. An older API
+  serves only uids; without `id:` the match is by name. A file whose stem is
+  not the name the poll serves for its `id:` (or served last, while the API is
+  down) is not run (0.40.0): workspace-api never moves a file itself, so that
+  is a `git mv` it has not taken, not yet or refused (it refuses every file
+  with an `id:` line, and keeps a refused move's pipeline under its old name).
+  It runs once the poll serves the new name. A moved file without `id:` waits
+  the same way, having no uid until then;
 - run one file per uid: a copied file (two files, one `id:`) is not a second
   pipeline. The file at the name the poll serves runs, else the first by path;
 - record the run in the workspace database, whose rows keep a uid.
@@ -939,7 +956,7 @@ models can simply be run again.
 
 A workflow (workspace-api `workflow.v1.WorkflowService`) is a named, **linear** list of steps, each an existing pipeline or transformation, with one optional cron schedule. The worker fetches them every tick with `GetWorkflowConfigs` and runs the due ones; a workspace-api that predates workflows answers 404/Unimplemented, which the worker treats as "no workflows" (logged once).
 
-- **Due:** a manual trigger (`trigger_now`) is due even when the workflow is disabled; otherwise a disabled or schedule-less workflow is not; otherwise its cron is evaluated from the server's `last_run_at` (the start of the last run *whatever its outcome*, so a failing workflow waits for its next slot); never run means due. The server stores only five-field cron for workflows (`@daily`-style macros are refused at save time), so the worker's evaluation needs nothing extra.
+- **Due:** a manual trigger (`trigger_now`) is due even when the workflow is disabled; otherwise a disabled or schedule-less workflow is not; otherwise its cron is evaluated from the server's `last_run_at` (the start of the last run *whatever its outcome*, so a failing workflow waits for its next slot); never run means due. The server stores only five-field cron for workflows (`@daily`-style macros are refused at save time); the worker holds the schedule to the same rule anyway (see "A schedule is held to workspace-api's cron rule").
 - **One run, one id:** the pending run's id for a manual run, otherwise a fresh UUID, used for every report. The first report (`running`, every step `pending`) is what clears the trigger server-side.
 - **Steps run exactly like standalone runs** — same subprocess isolation, pipeline retries, local-first rows and `ReportPipelineRun` / `ReportTransformationRun`; the step records the id of the run it produced, and reports it already with the step's `running` report (sent once that run has its id and local row, before it executes), so a worker killed mid-step leaves the step linked to its run. A step that fails or reuses a run without running anything skips the `running` report and goes straight to its outcome. Pipelines are looked up in the checkout (definitions) by the step's uid, never its name (see [Pipeline names](#pipeline-names)), with credentials resolved as for a scheduled run; transformations among the tick's `GetTransformationConfigs`. A target that is missing, disabled or has no usable credentials fails its step without running. "Disabled" is the definition file's `enabled` for a pipeline — it wins over the server's database-derived `ref_enabled`, which can lag the checkout — and `ref_enabled` for a transformation.
 - **One run at a time:** the server leaves a workflow whose latest run is still `running` out of `GetWorkflowConfigs` (until that run is reported finished, the worker fails it as an orphan at its next start, or the API's stuck-run sweep fails it), so the worker never starts a second run beside one. Workflow and step timestamps are the run's own (see "Run start vs. schedule baseline" above).

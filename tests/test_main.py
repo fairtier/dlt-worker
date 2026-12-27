@@ -731,6 +731,7 @@ class TestRunDuePipelinesFiles:
         main._uid_cache.clear()
         main._served_dlt_cache.clear()
         main._mismatch_reported.clear()
+        main._moved_reported.clear()
         main._last_failure_at.clear()
         yield
         config.PIPELINES_DIR = ""
@@ -858,30 +859,71 @@ class TestRunDuePipelinesFiles:
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
-    def test_the_files_id_wins_over_the_served_name(
-        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    def test_a_moved_file_runs_only_once_the_poll_serves_its_name(
+        self,
+        mock_run: MagicMock,
+        mock_snapshot: MagicMock,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Migration 000015 may name a pipeline other than its file's stem
-        (a stem cut to 63, one that was no DNS label) until the converge
-        moves the file. Meanwhile the file is the pipeline: its run-now and
-        credentials are found through the id it carries."""
-        _write_pipeline_yaml(self.checkout, "Orders_EU.yaml", P1, schedule=None)
+        """git mv orders.yaml sales.yaml, the file still carrying id:: until
+        workspace-api takes the move (it refuses every id: line, so it keeps
+        the pipeline as orders), the moved file is not run under its new
+        stem — not by the poll's run-now, not from the cache while the API
+        is down. Once the poll serves sales, it runs."""
+        _write_pipeline_yaml(
+            self.checkout, "sales.yaml", P1, schedule=None, dlt_name="pipeline_1"
+        )
         mock_run.side_effect = lambda c: _success_report(c)
-        client = self._client(
-            [
+
+        def poll(name: str) -> list[PipelineTrigger]:
+            return [
                 _make_trigger(
                     id=P1,
-                    name="orders-eu",
+                    name=name,
                     trigger_now=True,
                     pending_run_id="r1",
                     source_credentials={"key": "k"},
                 )
             ]
-        )
 
-        assert main._run_due_pipelines(client) == {P1}
-        assert mock_run.call_args[0][0].name == "Orders_EU"
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            for _ in range(2):
+                assert main._run_due_pipelines(self._client(poll("orders"))) == set()
+            assert main._uid_cache.get("orders") == P1
+            assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
+        assert sum("a move it has not taken" in r.message for r in caplog.records) == 1
+
+        assert main._run_due_pipelines(self._client(poll("sales"))) == {P1}
+        assert mock_run.call_args[0][0].name == "sales"
         assert mock_run.call_args[0][0].source_credentials == {"key": "k"}
+
+    @patch("dlt_worker.main.trigger_snapshot")
+    @patch("dlt_worker.main.run_pipeline_isolated")
+    def test_a_moved_file_without_id_is_not_run_under_its_new_stem(
+        self, mock_run: MagicMock, mock_snapshot: MagicMock
+    ) -> None:
+        """The same move with the file as workspace-api renders it (no id:):
+        the poll serves the pipeline as orders, so sales has no uid."""
+        _write_pipeline_yaml(
+            self.checkout,
+            "sales.yaml",
+            None,
+            schedule="* * * * *",
+            dlt_name="pipeline_1",
+        )
+        self._age_key({"sales": {"password": "x"}})
+        poll = _make_trigger(
+            id=P1,
+            name="orders",
+            dlt_name="pipeline_1",
+            trigger_now=True,
+            pending_run_id="r1",
+        )
+        assert main._run_due_pipelines(self._client([poll])) == set()
+        main._uid_cache["orders"] = P1
+        assert main._run_due_pipelines(self._client(None)) == set()
+        mock_run.assert_not_called()
 
     @patch("dlt_worker.main.trigger_snapshot")
     @patch("dlt_worker.main.run_pipeline_isolated")
@@ -3244,3 +3286,19 @@ class TestUndeliveredFinalReports:
             )
         )
         assert [e.run_id for e in main._outbox.due()] == ["pr-1", "wr-1"]
+
+
+def test_should_run_refuses_a_schedule_only_croniter_takes() -> None:
+    """A schedule workspace-api refuses never fires, though croniter reads it."""
+    cfg = _make_config(schedule="@hourly", last_run_at=None)
+    assert _should_run(cfg, datetime.now(UTC)) is False
+
+
+def test_should_run_takes_a_plus_sign_croniter_does_not() -> None:
+    """workspace-api takes "+5"; croniter does not, so it gets "5"."""
+    now = datetime(2025, 6, 1, 12, 6, 0, tzinfo=UTC)
+    cfg = _make_config(
+        schedule="+5 * * * *",
+        last_run_at=datetime(2025, 6, 1, 11, 0, 0, tzinfo=UTC),
+    )
+    assert _should_run(cfg, now) is True

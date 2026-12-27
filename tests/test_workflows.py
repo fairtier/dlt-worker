@@ -136,6 +136,9 @@ class TestWorkflowDue:
     def test_invalid_cron_is_not_due(self) -> None:
         assert main._workflow_due(_wf(schedule="not cron"), datetime.now(UTC)) is None
 
+    def test_schedule_only_croniter_takes_is_not_due(self) -> None:
+        assert main._workflow_due(_wf(schedule="@daily"), datetime.now(UTC)) is None
+
     def test_local_start_covers_a_lost_start_report(self) -> None:
         """If the start report never landed the server still has the old
         baseline; this process's own start time holds the schedule."""

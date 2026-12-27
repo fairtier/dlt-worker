@@ -405,3 +405,22 @@ def test_legacy_name_is_the_display_name(tmp_path: Path) -> None:
     assert cfg.name == "orders"
     assert cfg.display_name == "Orders"
     assert cfg.id == "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.mark.parametrize("schedule", ["'@daily'", "'0 0 6 * * *'", "'0 0 L * *'"])
+def test_schedule_workspace_api_refuses_is_a_broken_file(
+    tmp_path: Path, schedule: str
+) -> None:
+    """croniter reads @daily, a seconds field and L; workspace-api refuses
+    them, so the file is broken here too and never runs."""
+    d = _checkout(tmp_path)
+    (d / "bad.yaml").write_text(
+        "source_type: rest_api\ndataset_name: raw\nenabled: true\n"
+        f"schedule: {schedule}\n"
+    )
+    (d / "orders.yaml").write_text(_FULL_YAML)
+
+    result = load_pipeline_configs(str(tmp_path))
+
+    assert result.had_errors is True
+    assert [c.name for c in result.configs] == ["orders"]
