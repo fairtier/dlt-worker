@@ -59,6 +59,9 @@ def mock_recorder() -> MagicMock:
         workspace_db.RunLookup.NOT_FINISHED
     )
     recorder.finished_workflow_run.return_value = workspace_db.RunLookup.NOT_FINISHED
+    recorder.workflow_cancels.return_value = workspace_db.NO_CANCELS
+    recorder.claim_orphaned_runs.return_value = ([], [])
+    recorder.orphaned_workflow_runs.return_value = []
     return recorder
 
 
@@ -2734,7 +2737,7 @@ class TestStaleSweepNeverOverlapsARun:
 
         recorder.finalize_stale_runs.side_effect = sweep
 
-        def claim(_exclude: Any) -> tuple[list[Any], list[Any]]:
+        def claim(_exclude: Any, _cancels: Any) -> tuple[list[Any], list[Any]]:
             assert threading.get_ident() == loop_thread
             events.append("claim")
             return [], []
@@ -2810,7 +2813,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         client.report_pipeline_run.return_value = True
         client.report_transformation_run.return_value = True
         try:
-            main._finalize_orphaned_runs(client)
+            main._finalize_orphans(client)
         finally:
             main._recorder = None
 
@@ -2829,7 +2832,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         client.report_transformation_run.return_value = False
         with patch.object(main.time, "sleep") as sleep:
             try:
-                main._finalize_orphaned_runs(client)
+                main._finalize_orphans(client)
             finally:
                 main._recorder = None
 
@@ -2840,7 +2843,7 @@ class TestFinalizeOrphanedRunsAtStartup:
     def test_no_recorder_nothing_to_claim(self) -> None:
         main._recorder = None
         client = MagicMock()
-        main._finalize_orphaned_runs(client)
+        main._finalize_orphans(client)
         client.report_pipeline_run.assert_not_called()
         client.report_transformation_run.assert_not_called()
 
@@ -2851,7 +2854,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         — never a failed step pointing at a run still `running`."""
         events: list[str] = []
         recorder = mock_recorder()
-        recorder.claim_orphaned_runs.side_effect = lambda _exclude: (
+        recorder.claim_orphaned_runs.side_effect = lambda _exclude, _cancels: (
             events.append("claim") or self._claimed()
         )
 
@@ -2874,7 +2877,7 @@ class TestFinalizeOrphanedRunsAtStartup:
             patch.object(
                 main,
                 "_finalize_orphaned_workflow_runs",
-                side_effect=lambda _c: events.append("workflow orphans"),
+                side_effect=lambda *_: events.append("workflow orphans"),
             ),
         ):
             try:
@@ -3045,7 +3048,7 @@ class TestUndeliveredFinalReports:
         client = MagicMock()
         client.report_transformation_run.return_value = ReportResult.DELIVERED
         main._flush_outbox(client)
-        main._finalize_orphaned_runs(client)
+        main._finalize_orphans(client)
 
         self.recorder.record_transformation_run_end.assert_called_once()
         run_id, written = self.recorder.record_transformation_run_end.call_args[0]
@@ -3065,11 +3068,12 @@ class TestUndeliveredFinalReports:
         client.report_transformation_run.return_value = ReportResult.TRANSIENT
 
         main._flush_outbox(client)
-        main._finalize_orphaned_runs(client)
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
 
-        self.recorder.claim_orphaned_runs.assert_called_once_with({self.RUN})
-        self.recorder.orphaned_workflow_runs.assert_called_once_with({self.RUN})
+        no = workspace_db.NO_CANCELS
+        self.recorder.workflow_cancels.assert_called_once_with({self.RUN})
+        self.recorder.claim_orphaned_runs.assert_called_once_with({self.RUN}, no)
+        self.recorder.orphaned_workflow_runs.assert_called_once_with({self.RUN}, no)
         assert main._outbox.run_ids() == {self.RUN}
 
     def test_resent_every_tick_until_it_lands(self) -> None:

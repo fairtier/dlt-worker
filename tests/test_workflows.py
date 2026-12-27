@@ -1390,6 +1390,10 @@ class TestStepRetries(_TickHarness):
         assert final.status == "failed"
         assert [s.status for s in final.step_runs] == ["failed", "skipped"]
         assert final.step_runs[0].attempt == 2
+        # Every report carries each step's allowance from the served config.
+        assert {
+            (r.step_runs[0].max_attempts, r.step_runs[1].max_attempts) for r in rec.sent
+        } == {(2, 1)}
         assert final.step_runs[0].error_message == "source exploded"
         self.t_run.assert_not_called()
 
@@ -1719,7 +1723,7 @@ def test_the_orphan_claim_reports_a_cancelled_run_cancelled() -> None:
         ReportResult.DELIVERED, True
     )
     with patch.object(main, "_recorder", recorder):
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
     sent = client.report_workflow_run.call_args[0][0]
     assert (sent.run_id, sent.status) == ("r-1", "cancelled")
     assert main._outbox.get(report_outbox.WORKFLOW, "r-1") is None
@@ -1920,7 +1924,7 @@ class TestFinalizeOrphanedWorkflowRuns:
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.DELIVERED
 
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
 
         sent = [c[0][0] for c in client.report_workflow_run.call_args_list]
         assert [(r.run_id, r.status) for r in sent] == [
@@ -1940,7 +1944,7 @@ class TestFinalizeOrphanedWorkflowRuns:
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.TRANSIENT
 
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
 
         entry = main._outbox.workflow_entry("w1")
         assert entry is not None
@@ -1952,14 +1956,14 @@ class TestFinalizeOrphanedWorkflowRuns:
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.REJECTED
 
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
 
         assert len(main._outbox) == 0
 
     def test_no_recorder_no_orphan_check(self) -> None:
         main._recorder = None
         client = MagicMock()
-        main._finalize_orphaned_workflow_runs(client)
+        main._finalize_orphans(client)
         client.report_workflow_run.assert_not_called()
 
 

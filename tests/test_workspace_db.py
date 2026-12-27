@@ -466,15 +466,16 @@ class TestWrites:
             ("tr-1", "t1", started, done, "abc", 3, 0, 2, 0, "[]", *failed)
         ]
         conn.execute.side_effect = [p_cur, t_cur]
-        with (
-            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
-            patch.object(
-                self.recorder, "_cancelled_step_runs", return_value={"pr-9"}
-            ) as cancelled,
-        ):
-            pipelines, transformations = self.recorder.claim_orphaned_runs({"kept"})
+        cancels = workspace_db.WorkflowCancels(
+            runs=frozenset({"wr-9"}), step_runs=frozenset({"pr-9"})
+        )
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            pipelines, transformations = self.recorder.claim_orphaned_runs(
+                {"kept"}, cancels
+            )
 
-        cancelled.assert_called_once_with({"kept"})
+        # The cancels are the caller's one reading: none read here.
+        assert len(conn.execute.call_args_list) == 2
         calls = [c[0] for c in conn.execute.call_args_list]
         assert "UPDATE pipeline_runs" in calls[0][0]
         assert "UPDATE transformation_runs" in calls[1][0]
@@ -533,7 +534,7 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         runs_cur, steps_cur = MagicMock(), MagicMock()
-        runs_cur.fetchall.return_value = [("run-1", "wf-1", "schedule", started, False)]
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "schedule", started)]
         steps_cur.fetchall.return_value = [
             ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
              started, started, "", 1),
@@ -585,7 +586,7 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         runs_cur, steps_cur = MagicMock(), MagicMock()
-        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started, True)]
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started)]
         steps_cur.fetchall.return_value = [
             ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
              started, started, "", 1),
@@ -599,11 +600,13 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
         ):
-            [r] = self.recorder.orphaned_workflow_runs()
+            [r] = self.recorder.orphaned_workflow_runs(
+                (), workspace_db.WorkflowCancels(runs=frozenset({"run-1"}))
+            )
 
         query = " ".join(conn.execute.call_args_list[0][0][0].split())
-        # Read so that a schema without the column has no cancel.
-        assert "to_jsonb(workflow_runs) ->> 'cancel_requested_at'" in query
+        # The cancel is the caller's reading, never read again here.
+        assert "cancel_requested_at" not in query
         assert r.status == "cancelled"
         assert r.error_message == (
             "cancelled while step 2 (transformation 'marts') ran (the worker restarted)"
@@ -618,7 +621,7 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         runs_cur, steps_cur = MagicMock(), MagicMock()
-        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started, True)]
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started)]
         steps_cur.fetchall.return_value = [
             ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
              started, started, "", 1),
@@ -630,7 +633,9 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
         ):
-            [r] = self.recorder.orphaned_workflow_runs()
+            [r] = self.recorder.orphaned_workflow_runs(
+                (), workspace_db.WorkflowCancels(runs=frozenset({"run-1"}))
+            )
 
         assert (r.status, r.error_message) == (
             "cancelled",
@@ -638,9 +643,11 @@ class TestWrites:
         )
         assert [s.status for s in r.step_runs] == ["success", "skipped"]
 
-    def test_cancelled_step_runs_are_read_from_running_cancelled_runs(self) -> None:
+    def test_workflow_cancels_are_read_from_running_cancelled_runs(self) -> None:
+        """One query: the runs being cancelled, and their running steps'
+        runs (a run between steps has none)."""
         cur = MagicMock()
-        cur.fetchall.return_value = [("pr-1",), ("tr-1",)]
+        cur.fetchall.return_value = [("wr-1", "pr-1"), ("wr-2", "tr-1"), ("wr-3", None)]
         conn = MagicMock()
         conn.__enter__.return_value = conn
         conn.execute.return_value = cur
@@ -648,7 +655,12 @@ class TestWrites:
             patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
         ):
-            assert self.recorder._cancelled_step_runs({"kept"}) == {"pr-1", "tr-1"}
+            got = self.recorder.workflow_cancels({"kept"})
+        assert got == workspace_db.WorkflowCancels(
+            runs=frozenset({"wr-1", "wr-2", "wr-3"}),
+            step_runs=frozenset({"pr-1", "tr-1"}),
+        )
+        assert conn.execute.call_count == 1
         query, params = conn.execute.call_args[0]
         flat = " ".join(query.split())
         assert "r.status = 'running'" in flat
@@ -656,11 +668,11 @@ class TestWrites:
         assert "to_jsonb(r) ->> 'cancel_requested_at'" in flat
         assert params == (["kept"],)
 
-    def test_cancelled_step_runs_without_tables_or_db(self) -> None:
+    def test_workflow_cancels_without_tables_or_db(self) -> None:
         with patch.object(
             self.recorder, "_workflow_tables_present", return_value=False
         ):
-            assert self.recorder._cancelled_step_runs(()) == set()
+            assert self.recorder.workflow_cancels(()) == workspace_db.NO_CANCELS
         with (
             patch.object(self.recorder, "_workflow_tables_present", return_value=True),
             patch(
@@ -668,7 +680,7 @@ class TestWrites:
                 side_effect=RuntimeError("connection refused"),
             ),
         ):
-            assert self.recorder._cancelled_step_runs(()) == set()
+            assert self.recorder.workflow_cancels(()) == workspace_db.NO_CANCELS
 
     def test_orphaned_workflow_runs_without_tables_or_db(self) -> None:
         with patch.object(

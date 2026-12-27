@@ -16,7 +16,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -377,8 +377,7 @@ def run() -> None:
     # failed when the workflow run's final report (naming that run, failed)
     # goes out and raises the workflow notification.
     _flush_outbox(client)
-    _finalize_orphaned_runs(client)
-    _finalize_orphaned_workflow_runs(client)
+    _finalize_orphans(client)
     _delete_leftover_run_jobs()
 
     start_health_server(client, config.HEALTHZ_PORT, config.PIPELINES_DIR)
@@ -1685,7 +1684,24 @@ def _workflow_due(wf: WorkflowConfig, now: datetime) -> str | None:
     return "schedule" if now >= next_run else None
 
 
-def _finalize_orphaned_runs(client: APIClient) -> None:
+def _finalize_orphans(client: APIClient) -> None:
+    """At startup: the two claims below, on one reading of the outbox and
+    of the workflow cancels (``WorkspaceRecorder.workflow_cancels``), so a
+    cancel that lands between them cannot end a step ``cancelled`` while
+    its pipeline or transformation run is ``failed``."""
+    if _recorder is None:
+        return
+    exclude = _outbox.run_ids()
+    cancels = _recorder.workflow_cancels(exclude)
+    _finalize_orphaned_runs(client, exclude, cancels)
+    _finalize_orphaned_workflow_runs(client, exclude, cancels)
+
+
+def _finalize_orphaned_runs(
+    client: APIClient,
+    exclude: Collection[str],
+    cancels: workspace_db.WorkflowCancels,
+) -> None:
     """At startup: fail the pipeline/transformation runs a killed worker left
     ``running``, and report each failure through the normal report path.
 
@@ -1711,7 +1727,7 @@ def _finalize_orphaned_runs(client: APIClient) -> None:
     """
     if _recorder is None:
         return
-    pipelines, transformations = _recorder.claim_orphaned_runs(_outbox.run_ids())
+    pipelines, transformations = _recorder.claim_orphaned_runs(exclude, cancels)
     _report_claimed(client, pipelines, transformations)
 
 
@@ -1747,7 +1763,11 @@ def _report_claimed(
         )
 
 
-def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
+def _finalize_orphaned_workflow_runs(
+    client: APIClient,
+    exclude: Collection[str],
+    cancels: workspace_db.WorkflowCancels,
+) -> None:
     """At startup: end the workflow runs a killed worker left ``running`` —
     ``failed``, or ``cancelled`` when a cancel of the run was asked for
     (``WorkspaceRecorder.orphaned_workflow_runs``).
@@ -1765,7 +1785,7 @@ def _finalize_orphaned_workflow_runs(client: APIClient) -> None:
     """
     if _recorder is None:
         return
-    for report in _recorder.orphaned_workflow_runs(_outbox.run_ids()):
+    for report in _recorder.orphaned_workflow_runs(exclude, cancels):
         entry = Entry(report_outbox.WORKFLOW, report, local=False, central=True)
         _, result = _deliver_final(entry, client, attempts=1)
         if result is ReportResult.DELIVERED:
@@ -2017,7 +2037,11 @@ def _execute_workflow(
         started_at=started.isoformat(),
         step_runs=[
             WorkflowStepRunReport(
-                position=s.position, kind=s.kind, ref_id=s.ref_id, name=s.name
+                position=s.position,
+                kind=s.kind,
+                ref_id=s.ref_id,
+                name=s.name,
+                max_attempts=s.retries + 1,
             )
             for s in wf.steps
         ],

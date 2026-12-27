@@ -27,7 +27,7 @@ import enum
 import logging
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
-from typing import Any, LiteralString
+from typing import Any, LiteralString, NamedTuple
 
 import psycopg
 from opentelemetry.trace import SpanKind
@@ -143,6 +143,21 @@ def _timestamp(value: str) -> datetime | None:
     if not value:
         return None
     return datetime.fromisoformat(value)
+
+
+class WorkflowCancels(NamedTuple):
+    """The cancels the startup claim acts on, read once
+    (``WorkspaceRecorder.workflow_cancels``): the ``running`` workflow runs
+    whose cancel was asked for, and the pipeline and transformation runs
+    their ``running`` steps made. Both claims take this one reading, so a
+    cancel that lands while they run changes neither: the run, its step and
+    the step's run all end the same way."""
+
+    runs: frozenset[str] = frozenset()
+    step_runs: frozenset[str] = frozenset()
+
+
+NO_CANCELS = WorkflowCancels()
 
 
 class WorkspaceRecorder:
@@ -597,7 +612,7 @@ class WorkspaceRecorder:
         )
 
     def claim_orphaned_runs(
-        self, exclude: Collection[str] = ()
+        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
         """At startup: fail EVERY ``running`` pipeline/transformation row,
         and return each as the final report that says so.
@@ -632,11 +647,14 @@ class WorkspaceRecorder:
 
         A database error is logged and swallowed: ``([], [])``, and the
         periodic sweep fails the rows once they are 2 hours old.
+
+        The rows in ``cancels.step_runs`` (``workflow_cancels``, read once
+        for this claim and ``orphaned_workflow_runs``) end ``cancelled``.
         """
         return self._fail_running(
             exclude,
             older_than=None,
-            cancelled=self._cancelled_step_runs(exclude),
+            cancelled=cancels.step_runs,
             failure_log=(
                 "Workspace DB: could not fail the runs a previous worker left "
                 "running — the periodic stale-run sweep will, after 2 hours"
@@ -656,7 +674,7 @@ class WorkspaceRecorder:
         """Fail the ``running`` rows (started before ``older_than`` ago, when
         given; never those in ``exclude``) and return them as reports.
 
-        The rows in ``cancelled`` (``_cancelled_step_runs``) are ended
+        The rows in ``cancelled`` (``WorkflowCancels.step_runs``) are ended
         ``cancelled`` instead: the step they ran for was being cancelled, so
         the run and its step agree, and nothing announces it."""
         skip = sorted(exclude)
@@ -780,50 +798,54 @@ class WorkspaceRecorder:
             return False
         return bool(row and row[0])
 
-    def _cancelled_step_runs(self, exclude: Collection[str]) -> set[str]:
-        """The pipeline and transformation runs that a ``running`` workflow
-        run's ``running`` step made, where a cancel of that workflow run was
-        asked for (``workflow_runs.cancel_requested_at``, workspace-api
-        migration 000031) — but runs of a workflow run in ``exclude``.
+    def workflow_cancels(self, exclude: Collection[str] = ()) -> WorkflowCancels:
+        """The ``running`` workflow runs whose cancel was asked for
+        (``workflow_runs.cancel_requested_at``, workspace-api migration
+        000031), and the pipeline and transformation runs their ``running``
+        steps made — but runs of a workflow run in ``exclude``. One query,
+        read once at startup and handed to both ``claim_orphaned_runs`` and
+        ``orphaned_workflow_runs``: two readings could straddle a cancel and
+        end a step cancelled while its run is failed.
 
-        For the startup claim: the worker that ran them stopped before it
-        acted on the cancel, and ``orphaned_workflow_runs`` reports their
-        steps cancelled, so their runs end cancelled too. None without the
-        workflow tables or the column (read through ``to_jsonb``, so an
-        older schema simply has no cancel), or on a database error (logged:
-        they are then failed, as before cancel existed).
+        The worker that ran them stopped before it acted on the cancel, and
+        stopped is what was asked for. None without the workflow tables or
+        the column (read through ``to_jsonb``, so an older schema simply has
+        no cancel), or on a database error (logged: they are then failed, as
+        before cancel existed, the run and its step's run alike).
         """
         if not self._workflow_tables_present():
-            return set()
+            return NO_CANCELS
         try:
             with self._connect() as conn:
                 rows = conn.execute(
                     """
-                    SELECT COALESCE(s.pipeline_run_id::text,
+                    SELECT r.id::text,
+                           COALESCE(s.pipeline_run_id::text,
                                     s.transformation_run_id::text)
-                      FROM workflow_step_runs s
-                      JOIN workflow_runs r ON r.id = s.workflow_run_id
+                      FROM workflow_runs r
+                      LEFT JOIN workflow_step_runs s
+                        ON s.workflow_run_id = r.id AND s.status = 'running'
                      WHERE r.status = 'running'
-                       AND s.status = 'running'
                        AND COALESCE(to_jsonb(r) ->> 'cancel_requested_at', '')
                            <> ''
                        AND r.id::text <> ALL(%s::text[])
-                       AND COALESCE(s.pipeline_run_id, s.transformation_run_id)
-                           IS NOT NULL
                     """,
                     (sorted(exclude),),
                 ).fetchall()
         except Exception:
             logger.warning(
                 "Workspace DB: could not read the workflow runs being cancelled"
-                " — failing their steps' runs as orphans",
+                " — failing them and their steps' runs as orphans",
                 exc_info=True,
             )
-            return set()
-        return {row[0] for row in rows}
+            return NO_CANCELS
+        return WorkflowCancels(
+            runs=frozenset(row[0] for row in rows),
+            step_runs=frozenset(row[1] for row in rows if row[1]),
+        )
 
     def orphaned_workflow_runs(
-        self, exclude: Collection[str] = ()
+        self, exclude: Collection[str] = (), cancels: WorkflowCancels = NO_CANCELS
     ) -> list[WorkflowRunReport]:
         """Every ``running`` workflow run, as the report that fails it — but
         those in ``exclude``, whose real final report the worker still holds
@@ -842,11 +864,13 @@ class WorkspaceRecorder:
         were. No workflow tables, or no database: none (the API's own
         stuck-run sweep covers those deployments).
 
-        A run whose cancel was asked for (``cancel_requested_at``, read
-        through ``to_jsonb`` so a schema before workspace-api migration 000031
-        has none) is reported ``cancelled`` instead: the running step
-        ``cancelled``, the rest as above. The worker stopped before it acted
-        on the cancel, and stopped is what was asked for.
+        A run in ``cancels.runs`` (``workflow_cancels``: the same reading
+        ``claim_orphaned_runs`` took, never a second one) is reported
+        ``cancelled`` instead: the running step ``cancelled``, the rest as
+        above. The worker stopped before it acted on the cancel, and stopped
+        is what was asked for. A cancel asked for after that reading is not
+        acted on here: the run is failed, like its step's run, and the API
+        keeps that outcome unannounced.
         """
         if not self._workflow_tables_present():
             return []
@@ -854,9 +878,7 @@ class WorkspaceRecorder:
             with self._connect() as conn:
                 runs = conn.execute(
                     """
-                    SELECT id::text, workflow_id::text, trigger, started_at,
-                           COALESCE(to_jsonb(workflow_runs)
-                                    ->> 'cancel_requested_at', '') <> ''
+                    SELECT id::text, workflow_id::text, trigger, started_at
                       FROM workflow_runs
                      WHERE status = 'running'
                        AND id::text <> ALL(%s::text[])
@@ -883,7 +905,11 @@ class WorkspaceRecorder:
             return []
         now = datetime.now(UTC)
         return [
-            _orphan_failure(run, [st for st in steps if st[0] == run[0]], now)
+            _orphan_failure(
+                (*run, run[0] in cancels.runs),
+                [st for st in steps if st[0] == run[0]],
+                now,
+            )
             for run in runs
         ]
 
