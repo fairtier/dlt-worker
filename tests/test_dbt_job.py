@@ -456,6 +456,45 @@ def test_the_parent_deletes_the_job(ending: str) -> None:
     assert deleted == seen
 
 
+def _hang(conn: Any, cfg: TransformationConfig, trace_context: Any) -> None:
+    """A run child whose dbt is still building: it never reports."""
+    import time
+
+    os.setsid()
+    time.sleep(300)
+
+
+def test_a_cancel_stops_the_run_and_deletes_its_job(
+    kube: FakeKube, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow run's cancel reaches a pod-mode dbt run: the run child is
+    stopped and the parent deletes the run's Job — that is what stops dbt
+    in its pod — and the run ends cancelled."""
+    monkeypatch.setattr(config, "DBT_RUN_MODE", "pod")
+    monkeypatch.setattr(config, "TRANSFORMATION_RUN_TIMEOUT_SECONDS", 600)
+    monkeypatch.setattr(run_isolation, "_transformation_child_main", _hang)
+    names: list[str] = []
+    real_name = dbt_job.new_job_name
+
+    def new_job_name() -> str:
+        names.append(real_name())
+        return names[-1]
+
+    monkeypatch.setattr(dbt_job, "new_job_name", new_job_name)
+    cancel = threading.Event()
+    threading.Timer(1.0, cancel.set).start()
+
+    report = run_isolation.run_transformation_isolated(_cfg(), cancel=cancel)
+
+    assert report.status == "cancelled"
+    assert report.error_message == run_isolation.CANCELLED_MESSAGE
+    assert names and kube.deleted == names
+    assert (
+        "DELETE",
+        f"/apis/batch/v1/namespaces/{config.DBT_RUN_NAMESPACE}/jobs/{names[0]}",
+    ) in [(method, path) for method, path, _ in kube.requests]
+
+
 def test_a_failed_delete_does_not_change_the_report() -> None:
     def fail(name: str) -> None:
         raise dbt_job.KubeError(0, "Kubernetes can't be reached")

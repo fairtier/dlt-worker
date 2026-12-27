@@ -33,8 +33,13 @@ that on a 4 GB box is the difference between headroom and none. The cost
 is that a broken dependency surfaces as a failed run rather than at
 startup.
 
+A run can also be stopped from outside: a workflow step passes a cancel
+event, set when its workflow run is cancelled, and the supervisor stops the
+run's whole process group as it does at the deadline (README "Cancel").
+
 ``PIPELINE_SUBPROCESS=0`` restores in-process execution for pipelines (the
-rollback lever). A transformation always runs in a child: dbt is a
+rollback lever); such a run cannot be stopped midway, by the deadline or by
+a cancel. A transformation always runs in a child: dbt is a
 separate binary, so there is no in-process form to fall back to.
 """
 
@@ -45,6 +50,8 @@ import logging
 import multiprocessing
 import os
 import signal
+import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -197,6 +204,43 @@ def _reap_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
+# The message of a run stopped by its workflow run's cancel.
+CANCELLED_MESSAGE = "cancelled: its workflow run was cancelled"
+
+# How often a supervisor with a cancel event looks at it while it waits for
+# the child's report, in seconds.
+_CANCEL_SLICE = 1.0
+
+
+def _cancelled[Report: (PipelineRunReport, TransformationRunReport, SourceTestReport)](
+    failed: Callable[[datetime, str], Report], started_at: datetime
+) -> Report:
+    report = failed(started_at, CANCELLED_MESSAGE)
+    report.status = "cancelled"
+    return report
+
+
+def _wait_for_report(
+    recv_conn: Connection, timeout: int, cancel: threading.Event | None
+) -> str:
+    """Wait for the child's report: "report" once one can be read, "timeout"
+    at the deadline (``timeout`` seconds, none when <= 0), "cancelled" once
+    ``cancel`` is set. A report that is there wins over both."""
+    deadline = time.monotonic() + timeout if timeout > 0 else None
+    while True:
+        if deadline is None:
+            wait = _CANCEL_SLICE if cancel is not None else None
+        else:
+            left = deadline - time.monotonic()
+            wait = min(left, _CANCEL_SLICE) if cancel is not None else left
+        if recv_conn.poll(max(wait, 0) if wait is not None else None):
+            return "report"
+        if cancel is not None and cancel.is_set():
+            return "cancelled"
+        if deadline is not None and time.monotonic() >= deadline:
+            return "timeout"
+
+
 def _supervise[Report: (PipelineRunReport, TransformationRunReport, SourceTestReport)](
     target: Callable[..., None],
     cfg: Any,
@@ -205,15 +249,21 @@ def _supervise[Report: (PipelineRunReport, TransformationRunReport, SourceTestRe
     label: str,
     timeout: int,
     failed: Callable[[datetime, str], Report],
+    cancel: threading.Event | None = None,
 ) -> Report:
     """Run one child to completion and return its report.
 
     ``kind`` names the workload in messages ("pipeline"/"transformation"),
     ``label`` names the individual config. ``failed`` builds the report for
     the two ways a child can fail to produce one itself: the deadline
-    expiring, and dying without sending.
+    expiring, and dying without sending. ``cancel``, when given, stops the
+    run once it is set: no child is started when it already is, and a
+    running one is stopped with its whole process group (``_stop_group``)
+    — the report is then ``failed``'s with status ``cancelled``.
     """
     started_at = datetime.now(UTC)
+    if cancel is not None and cancel.is_set():
+        return _cancelled(failed, started_at)
 
     # spawn, not fork: forking a process that holds the health-server thread
     # and live HTTP sessions is unsafe, and a forked child would start with
@@ -231,16 +281,15 @@ def _supervise[Report: (PipelineRunReport, TransformationRunReport, SourceTestRe
     send_conn.close()
 
     report: Report | None = None
-    timed_out = False
+    ended = "report"
     try:
         # A wall-clock deadline on the run: neither dlt sources nor a dbt
         # model's queries all enforce network timeouts, and a child wedged
         # in a read would block this recv() — and with it the whole poll
         # loop — forever.
-        if timeout <= 0 or recv_conn.poll(timeout):
+        ended = _wait_for_report(recv_conn, timeout, cancel)
+        if ended == "report":
             report = recv_conn.recv()
-        else:
-            timed_out = True
     except EOFError:
         # The child died without sending — distinct from a timeout: fall
         # through to the exit-code report below. (A dead child's EOF can
@@ -250,7 +299,20 @@ def _supervise[Report: (PipelineRunReport, TransformationRunReport, SourceTestRe
     finally:
         recv_conn.close()
 
-    if timed_out:
+    if ended == "cancelled":
+        # Its workflow run was cancelled: the same stop as at the deadline,
+        # SIGTERM first, so a transformation's cleanup (dbt, the clone, the
+        # spill) runs.
+        telemetry.add_event("run.cancelled", {"dlt_worker.run.kind": kind})
+        logger.warning(
+            "%s %s: its workflow run was cancelled — stopping the run subprocess",
+            kind.capitalize(),
+            label,
+        )
+        _stop_group(proc)
+        return _cancelled(failed, started_at)
+
+    if ended == "timeout":
         # Deadline expired with the child still running: terminate, then
         # kill if it ignores SIGTERM (e.g. stuck in uninterruptible IO).
         telemetry.add_event("run.timeout", {"dlt_worker.run.timeout_seconds": timeout})
@@ -295,12 +357,28 @@ def _supervise[Report: (PipelineRunReport, TransformationRunReport, SourceTestRe
     return failed(started_at, f"{kind} run subprocess died without reporting: {detail}")
 
 
-def run_pipeline_isolated(cfg: PipelineConfig) -> PipelineRunReport:
+def run_pipeline_isolated(
+    cfg: PipelineConfig, cancel: threading.Event | None = None
+) -> PipelineRunReport:
     """Run one pipeline in a short-lived child process and return its report.
 
-    Falls back to in-process execution when PIPELINE_SUBPROCESS is disabled.
+    ``cancel``, when set, stops the run (``_supervise``): its report then has
+    status ``cancelled``. Falls back to in-process execution when
+    PIPELINE_SUBPROCESS is disabled — which a cancel cannot stop midway; it
+    is only kept from starting.
     """
     if not config.PIPELINE_SUBPROCESS:
+        if cancel is not None and cancel.is_set():
+            return _cancelled(
+                lambda started_at, message: PipelineRunReport(
+                    pipeline_id=cfg.id,
+                    status="failed",
+                    started_at=started_at.isoformat(),
+                    completed_at=datetime.now(UTC).isoformat(),
+                    error_message=message,
+                ),
+                datetime.now(UTC),
+            )
         from dlt_worker.pipeline_runner import run_pipeline
 
         return run_pipeline(cfg)
@@ -321,6 +399,7 @@ def run_pipeline_isolated(cfg: PipelineConfig) -> PipelineRunReport:
         label=cfg.name,
         timeout=config.PIPELINE_RUN_TIMEOUT_SECONDS,
         failed=failed,
+        cancel=cancel,
     )
 
 
@@ -351,9 +430,14 @@ def run_source_test_isolated(test: SourceTest) -> SourceTestReport:
 
 
 def run_transformation_isolated(
-    cfg: TransformationConfig,
+    cfg: TransformationConfig, cancel: threading.Event | None = None
 ) -> TransformationRunReport:
-    """Run one dbt transformation in a short-lived child and return its report."""
+    """Run one dbt transformation in a short-lived child and return its report.
+
+    ``cancel`` as for ``run_pipeline_isolated``. In pod mode the run's Job is
+    deleted however the run ends, a cancel included: that is what stops dbt
+    in its pod.
+    """
 
     def failed(started_at: datetime, message: str) -> TransformationRunReport:
         return TransformationRunReport(
@@ -373,6 +457,7 @@ def run_transformation_isolated(
             label=cfg.name,
             timeout=config.TRANSFORMATION_RUN_TIMEOUT_SECONDS,
             failed=failed,
+            cancel=cancel,
         )
 
     # The child creates the run's Job; the parent deletes it, however the
@@ -396,6 +481,7 @@ def run_transformation_isolated(
             label=cfg.name,
             timeout=config.TRANSFORMATION_RUN_TIMEOUT_SECONDS,
             failed=failed,
+            cancel=cancel,
         )
     finally:
         try:

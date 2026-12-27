@@ -144,7 +144,7 @@ class TestWrites:
     def test_run_starts_never_reopen_a_finished_row(self) -> None:
         """Every start upsert (pipeline, its old-schema form, transformation)
         updates only a row that has not finished: workspace-api's terminal
-        set, success and failed."""
+        set, success, failed and cancelled."""
         started = datetime(2026, 1, 1, tzinfo=UTC)
         old = OldSchemaConnection()
         with patch("dlt_worker.workspace_db.psycopg.connect", return_value=old):
@@ -154,9 +154,12 @@ class TestWrites:
         queries = [q for q, _ in old.executed] + [q for q, _ in self.conn.executed]
         assert len(queries) == 3
         guards = [
-            "WHERE NOT pipeline_runs.status IN ('success', 'failed')",
-            "WHERE NOT pipeline_runs.status IN ('success', 'failed')",
-            "WHERE NOT transformation_runs.status IN ('success', 'failed')",
+            "WHERE NOT pipeline_runs.status IN ('success', 'failed', 'cancelled')",
+            "WHERE NOT pipeline_runs.status IN ('success', 'failed', 'cancelled')",
+            (
+                "WHERE NOT transformation_runs.status IN"
+                " ('success', 'failed', 'cancelled')"
+            ),
         ]
         for query, guard in zip(queries, guards, strict=True):
             assert " ".join(query.split()).endswith(guard)
@@ -353,13 +356,20 @@ class TestWrites:
         assert "UPDATE pipeline_runs" in queries[0]
         assert "UPDATE transformation_runs" in queries[1]
         for query, params in self.conn.executed:
-            assert "status = 'failed'" in query
-            assert "worker restarted mid-run" in query
+            assert "ELSE 'failed' END" in query
             assert "started_at < now() - %s::interval" in query
             assert "RETURNING" in query
-            # Older than 2 hours, and never a run whose real report the
-            # worker still holds.
-            assert params == ("2 hours", "2 hours", ["kept-1", "kept-2"])
+            # Older than 2 hours, never a run whose real report the worker
+            # still holds, and none cancelled: the sweep has no cancel set.
+            assert params == (
+                [],
+                [],
+                workspace_db._ORPHANED_CANCELLED,
+                "worker restarted mid-run",
+                "2 hours",
+                "2 hours",
+                ["kept-1", "kept-2"],
+            )
 
     def test_finalize_stale_runs_returns_the_failed_rows_as_reports(self) -> None:
         """So main reports them and the API raises the failure notification:
@@ -369,9 +379,10 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         p_cur, t_cur = MagicMock(), MagicMock()
-        p_cur.fetchall.return_value = [("pr-1", "p1", started, done, 0)]
+        failed = ("failed", "worker restarted mid-run")
+        p_cur.fetchall.return_value = [("pr-1", "p1", started, done, 0, *failed)]
         t_cur.fetchall.return_value = [
-            ("tr-1", "t1", started, done, "", 0, 0, 0, 0, "[]")
+            ("tr-1", "t1", started, done, "", 0, 0, 0, 0, "[]", *failed)
         ]
         conn.execute.side_effect = [p_cur, t_cur]
         with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
@@ -449,23 +460,38 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         p_cur, t_cur = MagicMock(), MagicMock()
-        p_cur.fetchall.return_value = [("pr-1", "p1", started, done, 7)]
+        failed = ("failed", "worker restarted mid-run")
+        p_cur.fetchall.return_value = [("pr-1", "p1", started, done, 7, *failed)]
         t_cur.fetchall.return_value = [
-            ("tr-1", "t1", started, done, "abc", 3, 0, 2, 0, "[]")
+            ("tr-1", "t1", started, done, "abc", 3, 0, 2, 0, "[]", *failed)
         ]
         conn.execute.side_effect = [p_cur, t_cur]
-        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+        with (
+            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
+            patch.object(
+                self.recorder, "_cancelled_step_runs", return_value={"pr-9"}
+            ) as cancelled,
+        ):
             pipelines, transformations = self.recorder.claim_orphaned_runs({"kept"})
 
+        cancelled.assert_called_once_with({"kept"})
         calls = [c[0] for c in conn.execute.call_args_list]
         assert "UPDATE pipeline_runs" in calls[0][0]
         assert "UPDATE transformation_runs" in calls[1][0]
         for query, params in calls:
             assert "WHERE status = 'running'" in query
             assert "RETURNING" in query
-            assert "worker restarted mid-run" in query
-            # No age margin; a run whose real report is kept is left alone.
-            assert params == (None, None, ["kept"])
+            # No age margin; a run whose real report is kept is left alone;
+            # the step runs of a workflow run being cancelled end cancelled.
+            assert params == (
+                ["pr-9"],
+                ["pr-9"],
+                workspace_db._ORPHANED_CANCELLED,
+                "worker restarted mid-run",
+                None,
+                None,
+                ["kept"],
+            )
         assert pipelines == [
             PipelineRunReport(
                 pipeline_id="p1",
@@ -507,14 +533,14 @@ class TestWrites:
         conn = MagicMock()
         conn.__enter__.return_value = conn
         runs_cur, steps_cur = MagicMock(), MagicMock()
-        runs_cur.fetchall.return_value = [("run-1", "wf-1", "schedule", started)]
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "schedule", started, False)]
         steps_cur.fetchall.return_value = [
             ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
-             started, started, ""),
+             started, started, "", 1),
             ("run-1", 1, "pipeline", "p1", "customers", "running", "pr-1", "",
-             started, None, ""),
+             started, None, "", 2),
             ("run-1", 2, "transformation", "t1", "marts", "pending", "", "",
-             None, None, ""),
+             None, None, "", 0),
         ]  # fmt: skip
         conn.execute.side_effect = [runs_cur, steps_cur]
         with (
@@ -547,6 +573,102 @@ class TestWrites:
         assert r.step_runs[1].error_message.startswith("worker restarted mid-run")
         assert r.step_runs[1].completed_at
         assert r.step_runs[0].completed_at == started.isoformat()
+        assert [s.attempt for s in r.step_runs] == [1, 2, 0]
+
+    def test_orphaned_workflow_run_being_cancelled_is_reported_cancelled(
+        self,
+    ) -> None:
+        """A run whose cancel was asked for: the worker stopped before it
+        acted on it, and stopped is what was asked — the running step
+        cancelled, the rest skipped, the run cancelled."""
+        started = datetime(2026, 1, 1, 3, 0, tzinfo=UTC)
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        runs_cur, steps_cur = MagicMock(), MagicMock()
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started, True)]
+        steps_cur.fetchall.return_value = [
+            ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
+             started, started, "", 1),
+            ("run-1", 1, "transformation", "t1", "marts", "running", "", "tr-1",
+             started, None, "", 1),
+            ("run-1", 2, "pipeline", "p2", "more", "pending", "", "",
+             None, None, "", 0),
+        ]  # fmt: skip
+        conn.execute.side_effect = [runs_cur, steps_cur]
+        with (
+            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
+            patch.object(self.recorder, "_workflow_tables_present", return_value=True),
+        ):
+            [r] = self.recorder.orphaned_workflow_runs()
+
+        query = " ".join(conn.execute.call_args_list[0][0][0].split())
+        # Read so that a schema without the column has no cancel.
+        assert "to_jsonb(workflow_runs) ->> 'cancel_requested_at'" in query
+        assert r.status == "cancelled"
+        assert r.error_message == (
+            "cancelled while step 2 (transformation 'marts') ran (the worker restarted)"
+        )
+        assert [s.status for s in r.step_runs] == ["success", "cancelled", "skipped"]
+        assert r.step_runs[1].transformation_run_id == "tr-1"
+        assert r.step_runs[1].error_message == workspace_db._ORPHANED_CANCELLED
+        assert r.step_runs[1].completed_at
+
+    def test_cancelled_between_steps_orphan(self) -> None:
+        started = datetime(2026, 1, 1, 3, 0, tzinfo=UTC)
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        runs_cur, steps_cur = MagicMock(), MagicMock()
+        runs_cur.fetchall.return_value = [("run-1", "wf-1", "manual", started, True)]
+        steps_cur.fetchall.return_value = [
+            ("run-1", 0, "pipeline", "p0", "orders", "success", "pr-0", "",
+             started, started, "", 1),
+            ("run-1", 1, "pipeline", "p2", "more", "pending", "", "",
+             None, None, "", 0),
+        ]  # fmt: skip
+        conn.execute.side_effect = [runs_cur, steps_cur]
+        with (
+            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
+            patch.object(self.recorder, "_workflow_tables_present", return_value=True),
+        ):
+            [r] = self.recorder.orphaned_workflow_runs()
+
+        assert (r.status, r.error_message) == (
+            "cancelled",
+            "cancelled between steps (the worker restarted)",
+        )
+        assert [s.status for s in r.step_runs] == ["success", "skipped"]
+
+    def test_cancelled_step_runs_are_read_from_running_cancelled_runs(self) -> None:
+        cur = MagicMock()
+        cur.fetchall.return_value = [("pr-1",), ("tr-1",)]
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.return_value = cur
+        with (
+            patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn),
+            patch.object(self.recorder, "_workflow_tables_present", return_value=True),
+        ):
+            assert self.recorder._cancelled_step_runs({"kept"}) == {"pr-1", "tr-1"}
+        query, params = conn.execute.call_args[0]
+        flat = " ".join(query.split())
+        assert "r.status = 'running'" in flat
+        assert "s.status = 'running'" in flat
+        assert "to_jsonb(r) ->> 'cancel_requested_at'" in flat
+        assert params == (["kept"],)
+
+    def test_cancelled_step_runs_without_tables_or_db(self) -> None:
+        with patch.object(
+            self.recorder, "_workflow_tables_present", return_value=False
+        ):
+            assert self.recorder._cancelled_step_runs(()) == set()
+        with (
+            patch.object(self.recorder, "_workflow_tables_present", return_value=True),
+            patch(
+                "dlt_worker.workspace_db.psycopg.connect",
+                side_effect=RuntimeError("connection refused"),
+            ),
+        ):
+            assert self.recorder._cancelled_step_runs(()) == set()
 
     def test_orphaned_workflow_runs_without_tables_or_db(self) -> None:
         with patch.object(
@@ -638,7 +760,7 @@ class TestWrites:
         flat = " ".join(query.split())
         # Only a finished row, and warnings read so that a database without
         # the column reads as none instead of failing the statement.
-        assert "r.status IN ('success', 'failed')" in flat
+        assert "r.status IN ('success', 'failed', 'cancelled')" in flat
         assert "to_jsonb(r) -> 'warnings'" in flat
 
     def test_finished_transformation_run_is_rebuilt_from_its_row(self) -> None:
@@ -665,8 +787,8 @@ class TestWrites:
             run_id="run-7",
         )
         query, _ = conn.execute.call_args[0]
-        assert "transformation_runs.status IN ('success', 'failed')" in " ".join(
-            query.split()
+        assert "transformation_runs.status IN ('success', 'failed', 'cancelled')" in (
+            " ".join(query.split())
         )
 
     def test_finished_run_missing_or_unreadable(

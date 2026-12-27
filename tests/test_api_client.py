@@ -79,6 +79,14 @@ class TestNamesOnTheWire:
         )
         assert wf.steps[0].ref_id == "p1"
         assert not hasattr(wf.steps[0], "ref_name")
+        # A server before step failure policies sends none: what every step
+        # did before (no retries, stop the run).
+        step = wf.steps[0]
+        assert (step.retries, step.retry_delay_seconds, step.on_failure) == (
+            0,
+            0,
+            "stop",
+        )
         t = _parse_transformation_record(
             {
                 "id": "t1",
@@ -89,6 +97,49 @@ class TestNamesOnTheWire:
         )
         assert t.trigger_after_pipeline_id == "p1"
         assert not hasattr(t, "trigger_after_pipeline_name")
+
+
+class TestStepFailurePolicyParsing:
+    """WorkflowConfigStep's retries, retryDelaySeconds and onFailure."""
+
+    def _step(self, **fields: Any) -> Any:
+        from dlt_worker.api_client import _parse_workflow_record
+
+        wf = _parse_workflow_record(
+            {"id": "w1", "steps": [{"kind": "pipeline", "refId": "p1", **fields}]}
+        )
+        return wf.steps[0]
+
+    def test_values(self) -> None:
+        step = self._step(retries=3, retryDelaySeconds="60", onFailure="continue")
+        assert (step.retries, step.retry_delay_seconds, step.on_failure) == (
+            3,
+            60,
+            "continue",
+        )
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            # Outside workspace-api's bounds: clamped, never a step that
+            # retries for ever or waits for days.
+            ({"retries": 99, "retryDelaySeconds": 999999}, (5, 3600)),
+            ({"retries": -1, "retryDelaySeconds": -5}, (0, 0)),
+        ],
+    )
+    def test_out_of_bounds_is_clamped(
+        self, fields: dict[str, Any], expected: tuple[int, int]
+    ) -> None:
+        step = self._step(**fields)
+        assert (step.retries, step.retry_delay_seconds) == expected
+
+    @pytest.mark.parametrize("value", ["", "stop", "STOP", "skip", None])
+    def test_anything_but_continue_stops(self, value: Any) -> None:
+        assert self._step(onFailure=value).on_failure == "stop"
+
+    def test_a_wrongly_typed_policy_is_malformed(self) -> None:
+        with pytest.raises(TypeError):
+            self._step(retries=True)
 
 
 class TestCredentialDestinationParsing:
@@ -1013,7 +1064,10 @@ class TestReportWorkflowRun:
                 ),
             ],
         )
-        assert client.report_workflow_run(report) is ReportResult.DELIVERED
+        answer = client.report_workflow_run(report)
+        assert answer.result is ReportResult.DELIVERED
+        # {}: a workspace-api before cancel, or proto3 omitting false.
+        assert answer.cancel_requested is False
 
         assert client._session.post.call_args.args[0].endswith(
             "/workflow.v1.WorkflowService/ReportWorkflowRun"
@@ -1035,8 +1089,74 @@ class TestReportWorkflowRun:
             "startedAt": "",
             "completedAt": "",
             "errorMessage": "boom",
+            "attempt": 0,
         }
         assert payload["stepRuns"][1]["status"] == "skipped"
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ({"cancelRequested": True}, True),
+            ({"cancelRequested": False}, False),
+            ({}, False),
+            ({"cancelRequested": None}, False),
+            # Not the API's answer (a wrongly typed field, a proxy's page):
+            # it says nothing about a cancel.
+            ({"cancelRequested": "yes"}, False),
+            ([True], False),
+            (ValueError("not json"), False),
+        ],
+    )
+    def test_cancel_requested_is_read_from_the_answer(
+        self, body: Any, expected: bool
+    ) -> None:
+        from dlt_worker.api_client import ReportResult, WorkflowRunReport
+
+        client = _make_client()
+        client._session = MagicMock()
+        resp = MagicMock()
+        resp.status_code = 200
+        if isinstance(body, Exception):
+            resp.json.side_effect = body
+        else:
+            resp.json.return_value = body
+        client._session.post.return_value = resp
+
+        answer = client.report_workflow_run(
+            WorkflowRunReport(
+                run_id="run-1",
+                workflow_id="w1",
+                status="running",
+                trigger="manual",
+                started_at="2025-06-01T03:00:00+00:00",
+            )
+        )
+        assert answer.result is ReportResult.DELIVERED
+        assert answer
+        assert answer.cancel_requested is expected
+
+    def test_attempt_is_sent_per_step(self) -> None:
+        from dlt_worker.api_client import WorkflowRunReport, WorkflowStepRunReport
+
+        client = _make_client()
+        client._session = MagicMock()
+        client._session.post.return_value = _api_response({})
+        client.report_workflow_run(
+            WorkflowRunReport(
+                run_id="run-1",
+                workflow_id="w1",
+                status="running",
+                trigger="manual",
+                started_at="2025-06-01T03:00:00+00:00",
+                step_runs=[
+                    WorkflowStepRunReport(
+                        0, "pipeline", "p1", "a", "running", attempt=3
+                    )
+                ],
+            )
+        )
+        payload = client._session.post.call_args.kwargs["json"]
+        assert payload["stepRuns"][0]["attempt"] == 3
 
     def test_http_error_is_transient(self) -> None:
         from dlt_worker.api_client import ReportResult, WorkflowRunReport
@@ -1052,7 +1172,9 @@ class TestReportWorkflowRun:
             trigger="schedule",
             started_at="2025-06-01T03:00:00+00:00",
         )
-        assert client.report_workflow_run(report) is ReportResult.TRANSIENT
+        answer = client.report_workflow_run(report)
+        assert answer.result is ReportResult.TRANSIENT
+        assert answer.cancel_requested is False
         assert client.health_status()[0] is True
 
     def test_wrongly_typed_scalar_is_malformed(self) -> None:
@@ -1210,7 +1332,7 @@ class TestReportWorkflowRunErrors:
         from dlt_worker.api_client import ReportResult
 
         result = self._report(_api_response({}))
-        assert result is ReportResult.DELIVERED
+        assert result.result is ReportResult.DELIVERED
         assert result
 
     @pytest.mark.parametrize(
@@ -1223,7 +1345,7 @@ class TestReportWorkflowRunErrors:
         result = self._report(
             _connect_error(status_code, {"code": code, "message": "workflow gone"})
         )
-        assert result is ReportResult.REJECTED
+        assert result.result is ReportResult.REJECTED
         assert not result
 
     @pytest.mark.parametrize(
@@ -1249,7 +1371,7 @@ class TestReportWorkflowRunErrors:
         from dlt_worker.api_client import ReportResult
 
         result = self._report(_connect_error(status_code, body))
-        assert result is ReportResult.TRANSIENT
+        assert result.result is ReportResult.TRANSIENT
         assert not result
 
     def test_transport_error_is_transient(self) -> None:
@@ -1263,7 +1385,7 @@ class TestReportWorkflowRunErrors:
                 run_id="r", workflow_id="w", status="running", trigger="", started_at=""
             )
         )
-        assert result is ReportResult.TRANSIENT
+        assert result.result is ReportResult.TRANSIENT
 
 
 class TestRunWarningsJson:
@@ -1303,3 +1425,12 @@ class TestRunWarningsJson:
         warnings = [RunWarning(code="Bad", message="m")] * 5
         warnings += [RunWarning(code=f"w{i}", message="m") for i in range(100)]
         assert len(run_warnings_json(warnings)) == 100
+
+
+def test_a_client_for_another_thread_shares_no_session_or_token() -> None:
+    client = APIClient(base_url="http://api", customer_slug="c")
+    client._token, client._token_expires_at = "t", 1e18
+    other = client.for_thread()
+    assert other._session is not client._session
+    assert (other._token, other._token_expires_at) == ("", 0.0)
+    assert (other.base_url, other.customer_slug) == ("http://api", "c")

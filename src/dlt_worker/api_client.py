@@ -15,6 +15,7 @@ configs. The same OIDC app is used for the Lakekeeper catalog.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import json
 import logging
@@ -255,6 +256,13 @@ class WorkflowStepConfig:
     ref_id: str
     name: str = ""
     ref_enabled: bool = True
+    # The step's failure policy: how many times the target runs again after
+    # a failed attempt, the delay before the first of those in seconds
+    # (doubled before each further one), and "stop" or "continue". A server
+    # that predates them sends none: 0, 0 and "stop", what every step did.
+    retries: int = 0
+    retry_delay_seconds: int = 0
+    on_failure: str = "stop"
 
 
 @dataclass
@@ -280,19 +288,23 @@ class WorkflowStepRunReport:
     kind: str
     ref_id: str
     name: str
-    status: str = "pending"  # pending | running | success | failed | skipped
+    # pending | running | success | failed | skipped | cancelled
+    status: str = "pending"
     pipeline_run_id: str = ""
     transformation_run_id: str = ""
     started_at: str = ""
     completed_at: str = ""
     error_message: str = ""
+    # The attempt the step is on or ended on: 1 for its first run of the
+    # target, 2 for the first retry; 0 for a step that has not started.
+    attempt: int = 0
 
 
 @dataclass
 class WorkflowRunReport:
     run_id: str
     workflow_id: str
-    status: str  # running | success | failed
+    status: str  # running | success | failed | cancelled
     trigger: str  # manual | schedule
     started_at: str
     completed_at: str = ""
@@ -322,6 +334,24 @@ class ReportResult(enum.Enum):
 
     def __bool__(self) -> bool:
         return self is ReportResult.DELIVERED
+
+
+@dataclass(frozen=True)
+class WorkflowReportAnswer:
+    """What ReportWorkflowRun answered: how the report ended (``result``)
+    and whether the run is to be stopped (``cancel_requested``: a cancel was
+    asked for, the run is already cancelled, or the report was dropped as
+    late because the run has finished there). False from a workspace-api
+    that predates cancel, and for a report that did not land.
+
+    Truthy only when delivered, as ReportResult is.
+    """
+
+    result: ReportResult
+    cancel_requested: bool = False
+
+    def __bool__(self) -> bool:
+        return bool(self.result)
 
 
 # Connect codes the run reports document as "do not retry".
@@ -383,6 +413,18 @@ class APIClient:
     _token: str = field(default="", repr=False)
     _token_expires_at: float = field(default=0.0, repr=False)
     _workflows_unsupported_logged: bool = field(default=False, repr=False)
+
+    def for_thread(self) -> APIClient:
+        """A client for another thread: the same API and credentials, an HTTP
+        session and token cache of its own, so the two threads share no
+        state requests does not promise is thread-safe."""
+        return dataclasses.replace(
+            self, _session=requests.Session(), _token="", _token_expires_at=0.0
+        )
+
+    def close(self) -> None:
+        """Close the HTTP session (a for_thread client, once its thread ends)."""
+        self._session.close()
 
     @property
     def auth_enabled(self) -> bool:
@@ -677,14 +719,15 @@ class APIClient:
                 )
         return configs
 
-    def report_workflow_run(self, report: WorkflowRunReport) -> ReportResult:
+    def report_workflow_run(self, report: WorkflowRunReport) -> WorkflowReportAnswer:
         """Report a workflow run's state — every step, every time.
 
         The API upserts on run_id (steps on run_id + position), so repeating a
-        report is harmless. Returns DELIVERED, TRANSIENT (worth repeating) or
-        REJECTED (the server refused this report for good — see
-        ReportResult); only DELIVERED is truthy. Never raises, and never
-        touches health status.
+        report is harmless. The answer's ``result`` is DELIVERED, TRANSIENT
+        (worth repeating) or REJECTED (the server refused this report for
+        good — see ReportResult), and its ``cancel_requested`` whether the
+        run is to be stopped; only a delivered answer is truthy. Never
+        raises, and never touches health status.
         """
         url = f"{self.base_url}/workflow.v1.WorkflowService/ReportWorkflowRun"
         try:
@@ -710,6 +753,7 @@ class APIClient:
                             "startedAt": s.started_at,
                             "completedAt": s.completed_at,
                             "errorMessage": s.error_message,
+                            "attempt": s.attempt,
                         }
                         for s in report.step_runs
                     ],
@@ -722,9 +766,11 @@ class APIClient:
                 report.workflow_id,
                 exc_info=True,
             )
-            return ReportResult.TRANSIENT
+            return WorkflowReportAnswer(ReportResult.TRANSIENT)
         if resp.status_code < 400:
-            return ReportResult.DELIVERED
+            return WorkflowReportAnswer(
+                ReportResult.DELIVERED, _cancel_requested(resp, report.run_id)
+            )
         code, message = _connect_error(resp)
         if code in _PERMANENT_REPORT_CODES:
             logger.error(
@@ -735,7 +781,7 @@ class APIClient:
                 code,
                 message or "no message",
             )
-            return ReportResult.REJECTED
+            return WorkflowReportAnswer(ReportResult.REJECTED)
         logger.warning(
             "Failed to report workflow run %s (workflow %s): %s %s",
             report.run_id,
@@ -743,7 +789,7 @@ class APIClient:
             code,
             message,
         )
-        return ReportResult.TRANSIENT
+        return WorkflowReportAnswer(ReportResult.TRANSIENT)
 
     def get_pending_source_tests(self) -> list[SourceTest]:
         """Claim this customer's queued source tests.
@@ -972,6 +1018,40 @@ def _parse_destination(raw: str) -> Any:
         return raw
 
 
+def _cancel_requested(resp: requests.Response, run_id: str) -> bool:
+    """ReportWorkflowRunResponse.cancel_requested of a delivered report.
+
+    proto3 omits false, and a workspace-api before cancel answers ``{}``: both
+    read as False. A body that is no JSON object (a proxy's page) is not the
+    API's answer, so it says nothing either, logged.
+    """
+    try:
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise TypeError("the answer is not a JSON object")
+        return _bool(body, "cancelRequested")
+    except (ValueError, TypeError):
+        logger.warning(
+            "Could not read the answer to the report of workflow run %s — "
+            "taking it as no cancel",
+            run_id,
+            exc_info=True,
+        )
+        return False
+
+
+# A step's failure policy, as workspace-api bounds it (WorkflowStep): a value
+# outside is clamped, so a bad record cannot make a step retry for ever.
+_MAX_STEP_RETRIES = 5
+_MAX_STEP_RETRY_DELAY = 3600
+
+
+def _on_failure(record: dict[str, Any]) -> str:
+    """A step's ``onFailure``: "continue", or "stop" for anything else ("" from
+    a server that predates it): stopping is what every step did before."""
+    return "continue" if _str(record, "onFailure") == "continue" else "stop"
+
+
 def _parse_workflow_record(w: dict[str, Any]) -> WorkflowConfig:
     """Map one API workflow record to a WorkflowConfig. Raises on malformed
     input — the caller skips the record and keeps the rest.
@@ -993,6 +1073,11 @@ def _parse_workflow_record(w: dict[str, Any]) -> WorkflowConfig:
             ref_id=_required_str(s, "refId"),
             name=_str(s, "name"),
             ref_enabled=_bool(s, "refEnabled"),
+            retries=min(max(_int(s, "retries"), 0), _MAX_STEP_RETRIES),
+            retry_delay_seconds=min(
+                max(_int(s, "retryDelaySeconds"), 0), _MAX_STEP_RETRY_DELAY
+            ),
+            on_failure=_on_failure(s),
         )
         for s in raw_steps
     ]

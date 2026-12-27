@@ -395,7 +395,7 @@ class TestRefreshBetweenRetries:
         cfg = _make_config(id=P1, name="orders", dataset_name="typo")
         seen: list[str] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(c.dataset_name)
             if len(seen) == 1:
                 # The sync window lands the corrected definition.
@@ -438,7 +438,7 @@ class TestRefreshBetweenRetries:
         )
         seen: list[tuple[str, str]] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append((c.dataset_name, c.dlt_name))
             if len(seen) == 1:
                 _write_pipeline_yaml(
@@ -474,7 +474,7 @@ class TestRefreshBetweenRetries:
         )
         seen: list[str] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(c.dataset_name)
             if len(seen) == 1:
                 _write_pipeline_yaml(
@@ -510,7 +510,7 @@ class TestRefreshBetweenRetries:
         ]
         seen: list[dict[str, Any]] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(dict(c.source_credentials))
             return _failure_report(c) if len(seen) == 1 else _success_report(c)
 
@@ -533,7 +533,7 @@ class TestRefreshBetweenRetries:
         cfg = _make_config(id=P1, name="orders", source_credentials={"token": "t"})
         seen: list[dict[str, Any]] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(dict(c.source_credentials))
             return _failure_report(c)
 
@@ -554,7 +554,7 @@ class TestRefreshBetweenRetries:
         cfg = _make_config(id=P1, name="orders", source_credentials={"token": "t"})
         seen: list[dict[str, Any]] = []
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(dict(c.source_credentials))
             return _failure_report(c)
 
@@ -575,7 +575,7 @@ class TestRefreshBetweenRetries:
         client = self._client(
             [_make_trigger(id=P1, source_credentials={"token": "poll"})]
         )
-        mock_run.side_effect = lambda c: _failure_report(c)
+        mock_run.side_effect = lambda c, **_: _failure_report(c)
 
         from_file = _make_config(
             id=P1,
@@ -596,7 +596,7 @@ class TestRefreshBetweenRetries:
         """No file (deleted, or a broken checkout) degrades to the old
         behaviour — the run still finishes and is still reported."""
         cfg = _make_config(id=P1, name="orders", dataset_name="raw")
-        mock_run.side_effect = lambda c: _failure_report(c)
+        mock_run.side_effect = lambda c, **_: _failure_report(c)
         client = self._client([])
 
         main._run_with_retry(cfg, "local-1", client)
@@ -614,7 +614,7 @@ class TestRefreshBetweenRetries:
         """An exception in the re-read must not escape into the retry loop
         — that would abandon the run unreported."""
         cfg = _make_config(id=P1, name="orders")
-        mock_run.side_effect = lambda c: _failure_report(c)
+        mock_run.side_effect = lambda c, **_: _failure_report(c)
         client = self._client([])
 
         with patch("dlt_worker.main._reload_definition", side_effect=OSError("boom")):
@@ -642,7 +642,7 @@ class TestRefreshBetweenRetries:
             last_run_at=last_run,
         )
 
-        def attempt(c: PipelineConfig) -> PipelineRunReport:
+        def attempt(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dataset_name="raw")
             return _failure_report(c)
 
@@ -662,7 +662,7 @@ class TestRefreshBetweenRetries:
     ) -> None:
         """The common path pays nothing: no reload, no extra poll."""
         cfg = _make_config(id=P1, name="orders")
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         client = self._client([])
 
         with patch("dlt_worker.main._reload_definition") as mock_reload:
@@ -830,7 +830,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(
             self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_1"
         )
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         client = self._client(
             [_make_trigger(id=P1, name="orders", trigger_now=True, pending_run_id="r1")]
         )
@@ -873,7 +873,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(
             self.checkout, "sales.yaml", P1, schedule=None, dlt_name="pipeline_1"
         )
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         ran = datetime.now(UTC) - timedelta(hours=1)
         state = SchedulerState.load(str(self.state_dir))
         state.record("dlt/pipeline_1", ran, P1)
@@ -939,7 +939,7 @@ class TestRunDuePipelinesFiles:
         """orders re-created (a new id) while the API is down: the cache
         holds the old orders' credentials, which are not this pipeline's."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         main._run_due_pipelines(
             self._client([_make_trigger(id=P1, source_credentials={"key": "old"})])
         )
@@ -958,7 +958,7 @@ class TestRunDuePipelinesFiles:
         """Two files with one id: one pipeline, run once."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
         _write_pipeline_yaml(self.checkout, "orders-copy.yaml", P1, schedule=None)
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         client = self._client(
             [_make_trigger(id=P1, name="orders", trigger_now=True, pending_run_id="r1")]
         )
@@ -1008,7 +1008,7 @@ class TestRunDuePipelinesFiles:
         from dlt_worker.pipeline_runner import dlt_pipeline_name
 
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, dlt_name="pipeline_old")
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         client = self._client([_make_trigger(id=P1)])
         assert main._run_due_pipelines(client) == {P1}
         state = SchedulerState.load(str(self.state_dir))
@@ -1039,7 +1039,7 @@ class TestRunDuePipelinesFiles:
             self.checkout, "orders.yaml", None, schedule=None, dlt_name="pipeline_old"
         )
         self._age_key({"orders": {"password": "x"}})
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         new = _make_trigger(
             id=P2,
             name="orders",
@@ -1088,7 +1088,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(
             self.checkout, "orders.yaml", None, schedule=None, name=display
         )
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         client = self._client(
             [
                 _make_trigger(
@@ -1123,7 +1123,7 @@ class TestRunDuePipelinesFiles:
         old = _make_trigger(id=P1, name="orders", dlt_name="pipeline_old")
         new = _make_trigger(id=P2, name="orders", dlt_name="pipeline_new")
 
-        def run_and_recreate(c: PipelineConfig) -> PipelineRunReport:
+        def run_and_recreate(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             _write_pipeline_yaml(
                 self.checkout,
                 "orders.yaml",
@@ -1139,7 +1139,7 @@ class TestRunDuePipelinesFiles:
         assert state.get("dlt/pipeline_old") is not None
         assert state.get("dlt/pipeline_new") is None and "orders" not in state
 
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         assert main._run_due_pipelines(self._client([new])) == {P2}
         assert mock_run.call_args[0][0].dlt_name == "pipeline_new"
         state = SchedulerState.load(str(self.state_dir))
@@ -1163,7 +1163,7 @@ class TestRunDuePipelinesFiles:
         old = _make_trigger(id=P1, name="orders", dlt_name="pipeline_old")
         new = _make_trigger(id=P2, name="orders", dlt_name="pipeline_new")
 
-        def fail_and_recreate(c: PipelineConfig) -> PipelineRunReport:
+        def fail_and_recreate(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             _write_pipeline_yaml(
                 self.checkout,
                 "orders.yaml",
@@ -1179,7 +1179,7 @@ class TestRunDuePipelinesFiles:
         assert "pipeline/dlt/pipeline_old" in main._last_failure_at
 
         mock_run.reset_mock()
-        mock_run.side_effect = lambda c: _success_report(c)
+        mock_run.side_effect = lambda c, **_: _success_report(c)
         assert main._run_due_pipelines(self._client([new])) == {P2}
         assert mock_run.call_args[0][0].dlt_name == "pipeline_new"
 
@@ -1403,7 +1403,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(self.checkout, "sales.yaml", P2, schedule=None)
         ok = _make_config(id=P1)
         bad = _make_config(id=P2)
-        mock_run.side_effect = lambda cfg: (
+        mock_run.side_effect = lambda cfg, **_: (
             _success_report(ok) if cfg.id == P1 else _failure_report(bad)
         )
         client = self._client(
@@ -1495,7 +1495,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(self.checkout, "sales.yaml", P2)
         self._age_key({"orders": {"password": "fr0m-f1le"}})  # p1 only
         ok1, ok2 = _make_config(id=P1), _make_config(id=P2)
-        mock_run.side_effect = lambda cfg: (
+        mock_run.side_effect = lambda cfg, **_: (
             _success_report(ok1) if cfg.id == P1 else _success_report(ok2)
         )
         client = self._client(None)  # central down, empty cache
@@ -1549,7 +1549,7 @@ class TestRunDuePipelinesFiles:
         _write_pipeline_yaml(self.checkout, "b.yaml", P2, trigger_now=None)
         ok = _make_config(id=P2)
 
-        def run(cfg: PipelineConfig) -> PipelineRunReport:
+        def run(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             if cfg.id == P1:
                 raise RuntimeError("boom")
             return _success_report(ok)
@@ -1681,7 +1681,7 @@ class TestRunDueTransformations:
 
         main._run_due_transformations(client, succeeded_pipelines={P1})
 
-        mock_run.assert_called_once_with(cfg)
+        mock_run.assert_called_once_with(cfg, cancel=None)
         client.report_transformation_run.assert_called_once()
 
     @patch("dlt_worker.main.run_transformation_isolated")
@@ -1760,7 +1760,7 @@ class TestRunDueTransformations:
         client.get_transformation_configs.return_value = [bad, good]
         client.report_transformation_run.return_value = True
 
-        def run(cfg: TransformationConfig) -> TransformationRunReport:
+        def run(cfg: TransformationConfig, **_: Any) -> TransformationRunReport:
             if cfg.id == "t1":
                 raise RuntimeError("boom")
             return _transformation_report()
@@ -1961,7 +1961,7 @@ class TestServedRunRunsOnce:
         self.client.report_transformation_run.return_value = True
         self.state_dir = tmp_path
         self.run = patch("dlt_worker.main.run_pipeline_isolated").start()
-        self.run.side_effect = _success_report
+        self.run.side_effect = lambda cfg, **_: _success_report(cfg)
         self.t_run = patch("dlt_worker.main.run_transformation_isolated").start()
         self.t_run.return_value = _transformation_report()
         self.snapshot = patch("dlt_worker.main.trigger_snapshot").start()
@@ -2543,7 +2543,9 @@ class TestRunStartedAt:
         _write_pipeline_yaml(self.checkout, "a_long.yaml", P1, schedule=None)
         _write_pipeline_yaml(self.checkout, "b_short.yaml", P2, schedule=None)
         durations = {P1: 20, P2: 1}
-        mock_run.side_effect = lambda cfg: self.clock.run_for(cfg, durations[cfg.id])
+        mock_run.side_effect = lambda cfg, **_: self.clock.run_for(
+            cfg, durations[cfg.id]
+        )
         client = self._client(
             [
                 _make_trigger(id=P1, trigger_now=True, pending_run_id="r1"),
@@ -2582,7 +2584,7 @@ class TestRunStartedAt:
         _write_pipeline_yaml(self.checkout, "a.yaml", P1, schedule=None)
         attempts = iter(["failed", "success"])
 
-        def attempt(cfg: PipelineConfig) -> PipelineRunReport:
+        def attempt(cfg: PipelineConfig, **_: Any) -> PipelineRunReport:
             report = self.clock.run_for(cfg, 5)
             report.status = next(attempts)
             return report
@@ -2612,7 +2614,9 @@ class TestRunStartedAt:
         state.record("dlt/a_long", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
         state.record("dlt/b_hourly", datetime(2026, 1, 1, 9, 0, 5, tzinfo=UTC))
         durations = {P1: 20, P2: 1}
-        mock_run.side_effect = lambda cfg: self.clock.run_for(cfg, durations[cfg.id])
+        mock_run.side_effect = lambda cfg, **_: self.clock.run_for(
+            cfg, durations[cfg.id]
+        )
         client = self._client([_make_trigger(id=P1), _make_trigger(id=P2)])
 
         main._run_due_pipelines(client)  # 10:00:05 tick: both fire
@@ -2645,7 +2649,7 @@ class TestRunStartedAt:
         client.get_transformation_configs.return_value = [t1, t2]
         client.report_transformation_run.return_value = True
 
-        def run(cfg: TransformationConfig) -> TransformationRunReport:
+        def run(cfg: TransformationConfig, **_: Any) -> TransformationRunReport:
             report = _transformation_report()
             report.transformation_id = cfg.id
             self.clock.at += timedelta(minutes=30)
@@ -2908,7 +2912,7 @@ class TestServedDestinationReachesTheRun:
         client.try_get_pipeline_triggers.return_value = [trigger]
         seen: list[Any] = []
 
-        def run(c: PipelineConfig) -> PipelineRunReport:
+        def run(c: PipelineConfig, **_: Any) -> PipelineRunReport:
             seen.append(c.served_destination)
             return _failure_report(c)
 

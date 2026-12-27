@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -466,3 +467,152 @@ def test_deadline_kill_removes_the_transformation_temp_dir(tmp_path: Path) -> No
     assert marker.exists(), "dbt never started before the deadline"
     assert Path(marker.read_text().strip()).parent == root
     assert list(root.iterdir()) == []
+
+
+# --- cancel: a workflow run's cancel stops the step's run ---
+
+
+def _failed_transformation(started_at: Any, message: str) -> TransformationRunReport:
+    return TransformationRunReport(
+        transformation_id="t",
+        status="failed",
+        started_at="",
+        completed_at="",
+        error_message=message,
+    )
+
+
+def test_cancel_kills_the_runs_whole_process_group(tmp_path: Path) -> None:
+    """A cancel mid-run stops the child and its grandchildren (dbt is one)
+    long before the deadline, and the run ends cancelled, not failed."""
+    pid_file = tmp_path / "grandchild.pid"
+    cancel = threading.Event()
+
+    def cancel_once_started() -> None:
+        for _ in range(300):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            time.sleep(0.1)
+        cancel.set()
+
+    threading.Thread(target=cancel_once_started, daemon=True).start()
+    started = time.monotonic()
+    report = _supervise(
+        _grandchild_target,
+        str(pid_file),
+        kind="transformation",
+        label="t",
+        timeout=600,
+        failed=_failed_transformation,
+        cancel=cancel,
+    )
+
+    assert time.monotonic() - started < 60
+    assert report.status == "cancelled"
+    assert report.error_message == "cancelled: its workflow run was cancelled"
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        if _gone(pid):
+            break
+        time.sleep(0.1)
+    assert _gone(pid), f"grandchild {pid} outlived its cancelled run"
+
+
+def test_cancel_before_the_start_starts_nothing() -> None:
+    cancel = threading.Event()
+    cancel.set()
+    with patch("dlt_worker.run_isolation.multiprocessing.get_context") as ctx:
+        report = _supervise(
+            _grandchild_target,
+            "unused",
+            kind="pipeline",
+            label="p",
+            timeout=5,
+            failed=_failed_transformation,
+            cancel=cancel,
+        )
+    ctx.assert_not_called()
+    assert report.status == "cancelled"
+
+
+def test_a_report_that_is_there_wins_over_a_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run finished as the cancel came: its real outcome stands."""
+    cancel = threading.Event()
+
+    class _Conn:
+        def poll(self, timeout: float | None = None) -> bool:
+            cancel.set()
+            return True
+
+        def recv(self) -> TransformationRunReport:
+            return _transformation_report(_make_transformation())
+
+        def close(self) -> None:
+            pass
+
+    class _Send:
+        def close(self) -> None:
+            pass
+
+    class _Proc:
+        pid = 999_999_999
+        exitcode = 0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+    class _Ctx:
+        Process = _Proc
+
+        def Pipe(self, duplex: bool) -> tuple[_Conn, _Send]:
+            return _Conn(), _Send()
+
+    monkeypatch.setattr(
+        "dlt_worker.run_isolation.multiprocessing.get_context", lambda _: _Ctx()
+    )
+    report = _supervise(
+        _transformation_child_main,
+        _make_transformation(),
+        kind="transformation",
+        label="t",
+        timeout=5,
+        failed=_failed_transformation,
+        cancel=cancel,
+    )
+    assert report.status == "success"
+
+
+def test_cancel_reaches_a_pipeline_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "PIPELINE_SUBPROCESS", True)
+    cancel = threading.Event()
+    seen: dict[str, Any] = {}
+
+    def supervise(*args: Any, **kwargs: Any) -> PipelineRunReport:
+        seen.update(kwargs)
+        return _success_report(_make_config())
+
+    with patch("dlt_worker.run_isolation._supervise", supervise):
+        run_pipeline_isolated(_make_config(), cancel=cancel)
+    assert seen["cancel"] is cancel
+
+
+def test_in_process_pipeline_is_only_kept_from_starting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PIPELINE_SUBPROCESS=0 cannot be stopped midway; a cancel already set
+    keeps it from starting at all."""
+    monkeypatch.setattr(config, "PIPELINE_SUBPROCESS", False)
+    cancel = threading.Event()
+    cancel.set()
+    with patch("dlt_worker.pipeline_runner.run_pipeline") as run:
+        report = run_pipeline_isolated(_make_config(), cancel=cancel)
+    run.assert_not_called()
+    assert (report.pipeline_id, report.status) == ("p1", "cancelled")
