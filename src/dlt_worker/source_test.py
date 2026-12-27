@@ -210,11 +210,9 @@ def _probe_sql_database(test: SourceTest) -> tuple[str, list[str]]:
     """
     from sqlalchemy import create_engine, inspect, text
 
-    connection_string = test.source_credentials.get("connection_string")
-    if not connection_string:
-        raise ValueError("source_credentials has no connection_string")
-
-    engine = create_engine(pgurl.normalize_pg_connection_string(str(connection_string)))
+    engine = create_engine(
+        pgurl.sql_database_url(test.source_config, test.source_credentials)
+    )
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))

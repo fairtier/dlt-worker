@@ -312,7 +312,7 @@ class TestBuildSqlDatabaseSource:
         """Missing connection_string gives a descriptive ValueError."""
         cfg = _make_config(source_credentials={})
 
-        with pytest.raises(ValueError, match="missing required 'connection_string'"):
+        with pytest.raises(ValueError, match="has no connection_string"):
             _build_sql_database_source(cfg)
 
     def test_tables_config_missing_name_raises(self, mock_sql_db: MagicMock) -> None:

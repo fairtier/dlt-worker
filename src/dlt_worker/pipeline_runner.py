@@ -569,13 +569,11 @@ def _build_sql_database_source(cfg: PipelineConfig) -> Any:
     from dlt.sources.sql_database import sql_database
 
     try:
-        connection_string = _normalize_pg_connection_string(
-            cfg.source_credentials["connection_string"]
+        connection_string = pgurl.sql_database_url(
+            cfg.source_config, cfg.source_credentials
         )
-    except KeyError:
-        raise ValueError(
-            f"Pipeline {cfg.name!r}: source_credentials missing required 'connection_string'"
-        ) from None
+    except ValueError as exc:
+        raise ValueError(f"Pipeline {cfg.name!r}: {exc}") from None
 
     src_cfg = cfg.source_config
     backend = _sql_database_backend(cfg)

@@ -1,4 +1,4 @@
-"""A filesystem or duckdb credential goes only where it was saved for.
+"""A filesystem, duckdb or sql_database credential goes only where it was saved for.
 
 Source credentials are write-only: the Console never shows them again, and a
 pipeline edit that leaves them blank keeps the stored ones. workspace-api
@@ -24,11 +24,19 @@ history::
      "destination": {"source_type": "duckdb", "attach": "host={host} ...",
                      "extensions": ["mysql"], "queries": ["", "SELECT ..."]}}
 
+    {"password": "...",
+     "destination": {"source_type": "sql_database", "host": "db.example.com",
+                     "port": 5432, "database": "shop", "username": "reader",
+                     "sslmode": "require"}}
+
 The fields are the ones that decide where the credential is sent: a
 filesystem source's ``bucket_url`` (its endpoint is part of the credentials
 themselves); a duckdb source's attach template, the extensions it loads and
 each table's ``query`` (``""`` for the default query), because a query can
-read a URL an http or object-store secret is then sent to. The endpoint of a
+read a URL an http or object-store secret is then sent to; a sql_database
+source's ``host``, ``port`` (0 when absent), ``database``, ``username`` and
+``sslmode`` (``""`` when absent) when its config names them and its
+credentials are the password alone (pgurl.sql_database_url). The endpoint of a
 filesystem source, the host of a ``sql_database`` connection string and the
 token endpoint of a Google key sit inside the encrypted credentials, which a
 push cannot change without replacing them; a ``google_sheets`` source only
@@ -52,9 +60,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from dlt_worker import pgurl
+
 DESTINATION_KEY = "destination"
 
-_BOUND_TYPES = ("filesystem", "duckdb")
+_BOUND_TYPES = ("filesystem", "duckdb", "sql_database")
 
 
 class CredentialBindingError(ValueError):
@@ -81,6 +91,16 @@ def destination(
                 _text(t.get("query")) if isinstance(t, dict) else ""
                 for t in (tables if isinstance(tables, list) else [])
             ],
+        }
+    if source_type == "sql_database" and pgurl.names_its_connection(source_config):
+        port = source_config.get("port")
+        return {
+            "source_type": "sql_database",
+            "host": _text(source_config.get("host")),
+            "port": port if isinstance(port, int) and not isinstance(port, bool) else 0,
+            "database": _text(source_config.get("database")),
+            "username": _text(source_config.get("username")),
+            "sslmode": _text(source_config.get("sslmode")),
         }
     return None
 
@@ -138,7 +158,10 @@ def check(
     if not _uses_credentials(source_type, source_config, credentials):
         return
     want = destination(source_type, source_config)
-    assert want is not None  # every _BOUND_TYPES entry has one
+    if want is None:
+        # sql_database with a whole connection_string: the destination is
+        # inside it. pgurl.sql_database_url refuses a mix of the two forms.
+        return
     refs = [r for r in (credentials.get(DESTINATION_KEY), served) if r is not None]
     for ref in refs:
         if ref != want:
@@ -158,6 +181,7 @@ def check(
 _FIELDS = {
     "filesystem": "bucket_url",
     "duckdb": "attach template, extensions and table queries",
+    "sql_database": "host, port, database, username and sslmode",
 }
 
 
@@ -179,6 +203,17 @@ def _moved_message(source_type: str, bound: Any, want: dict[str, Any]) -> str:
             "filesystem: the credentials of this pipeline were saved for"
             f" bucket_url {_text(bound.get('bucket_url'))}; its bucket_url now"
             f" is {want['bucket_url']}." + again
+        )
+    if source_type == "sql_database":
+        moved = [
+            k
+            for k in ("host", "port", "database", "username", "sslmode")
+            if bound.get(k) != want[k]
+        ]
+        return (
+            "sql_database: the password of this pipeline was saved for another"
+            f" connection; its {', '.join(moved) or 'connection'} changed since."
+            + again
         )
     changed = [
         label

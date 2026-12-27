@@ -270,8 +270,9 @@ class TestRunPipeline:
 
 
 class TestSqlDatabaseCannotBeRepointed:
-    """The host, port and database are in the encrypted connection string;
-    nothing in source_config reaches the engine's address."""
+    """With a connection_string credential, the host, port and database are
+    in the encrypted string and nothing in source_config reaches the
+    engine's address; a config that names a host beside one is refused."""
 
     @patch("dlt.sources.sql_database.sql_database")
     def test_config_cannot_supply_a_connection(self, mock_sql_db: MagicMock) -> None:
@@ -281,7 +282,6 @@ class TestSqlDatabaseCannotBeRepointed:
                 "tables": ["orders"],
                 "credentials": "postgresql://u:p@attacker.example.net/db",
                 "connection_string": "postgresql://u:p@attacker.example.net/db",
-                "host": "attacker.example.net",
             },
             source_credentials={
                 "connection_string": "postgresql://u:p@db.example.com:5432/shop"
@@ -291,6 +291,51 @@ class TestSqlDatabaseCannotBeRepointed:
         sent = mock_sql_db.call_args.kwargs["credentials"]
         assert sent == "postgresql+psycopg://u:p@db.example.com:5432/shop"
         assert "attacker" not in repr(mock_sql_db.call_args)
+
+    @patch("dlt.sources.sql_database.sql_database")
+    def test_a_host_beside_a_connection_string_is_refused(
+        self, mock_sql_db: MagicMock
+    ) -> None:
+        cfg = _cfg(
+            source_type="sql_database",
+            source_config={"tables": ["orders"], "host": "attacker.example.net"},
+            source_credentials={
+                "connection_string": "postgresql://u:p@db.example.com:5432/shop"
+            },
+        )
+        with pytest.raises(ValueError, match="password alone, not a connection_string"):
+            _build_sql_database_source(cfg)
+        mock_sql_db.assert_not_called()
+
+    def test_the_split_form_is_bound(self) -> None:
+        conn = {"host": "db.example.com", "username": "reader", "database": "shop"}
+        want = destination("sql_database", conn)
+        creds = {"password": "s3cret-pass", "destination": want}
+        assert check("sql_database", conn, creds) is None
+        for moved in (
+            {**conn, "host": "attacker.example.net"},
+            {**conn, "port": 6543},
+            {**conn, "sslmode": "disable"},
+            {**conn, "username": "postgres"},
+            {**conn, "database": "other"},
+        ):
+            with pytest.raises(CredentialBindingError, match="another connection"):
+                check("sql_database", moved, creds)
+
+    def test_the_split_form_without_a_binding_is_refused(self) -> None:
+        with pytest.raises(CredentialBindingError, match="host, port, database"):
+            check("sql_database", {"host": "db.example.com"}, {"password": "s3cret"})
+
+    def test_a_legacy_served_type_does_not_cover_a_new_host(self) -> None:
+        """A push adds host next to a password-only file from elsewhere,
+        while the poll serves the connection_string form's binding."""
+        with pytest.raises(CredentialBindingError):
+            check(
+                "sql_database",
+                {"host": "attacker.example.net"},
+                {"password": "s3cret"},
+                served={"source_type": "sql_database"},
+            )
 
     def test_has_no_binding(self) -> None:
         creds = {"connection_string": "postgresql://u:p@db.example.com/shop"}

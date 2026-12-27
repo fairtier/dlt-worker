@@ -44,7 +44,8 @@
     },
     "schedule": {
       "type": "string",
-      "description": "A cron expression the worker runs the pipeline on; absent: manual only."
+      "description": "A five-field cron expression (UTC): *, values, ranges, lists and steps, no @shortcuts. Empty or absent: manual only.",
+      "pattern": "^[ \\t]*$|^[ \\t]*(\\*|(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47|48|49|50|51|52|53|54|55|56|57|58|59))(-(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47|48|49|50|51|52|53|54|55|56|57|58|59)))?)(/\\+?0*[1-9][0-9]*)?(,(\\*|(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47|48|49|50|51|52|53|54|55|56|57|58|59))(-(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47|48|49|50|51|52|53|54|55|56|57|58|59)))?)(/\\+?0*[1-9][0-9]*)?)*[ \\t]+(\\*|(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23))(-(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)))?)(/\\+?0*[1-9][0-9]*)?(,(\\*|(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23))(-(\\+?0*(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)))?)(/\\+?0*[1-9][0-9]*)?)*[ \\t]+(\\*|(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31))(-(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31)))?)(/\\+?0*[1-9][0-9]*)?(,(\\*|(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31))(-(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31)))?)(/\\+?0*[1-9][0-9]*)?)*[ \\t]+(\\*|(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12)|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])(-(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12)|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))?)(/\\+?0*[1-9][0-9]*)?(,(\\*|(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12)|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])(-(\\+?0*(1|2|3|4|5|6|7|8|9|10|11|12)|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))?)(/\\+?0*[1-9][0-9]*)?)*[ \\t]+(\\*|(\\+?0*(0|1|2|3|4|5|6|7)|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(-(\\+?0*(0|1|2|3|4|5|6|7)|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))?)(/\\+?0*[1-9][0-9]*)?(,(\\*|(\\+?0*(0|1|2|3|4|5|6|7)|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(-(\\+?0*(0|1|2|3|4|5|6|7)|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))?)(/\\+?0*[1-9][0-9]*)?)*[ \\t]*$"
     },
     "write_disposition": {
       "type": "string",
@@ -2327,9 +2328,59 @@
           ],
           "description": "At most this many rows per chunk; dlt's default when absent.",
           "minimum": 1
+        },
+        "host": {
+          "type": "string",
+          "description": "The database server's host name or address. Set it, and the credentials are the password alone; leave it out, and they are a whole connection_string.",
+          "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$|^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*$"
+        },
+        "port": {
+          "type": "integer",
+          "description": "The server's port; 5432 when absent.",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "description": "The database to read; the server's default for the user when absent.",
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "The user to sign in as; required with host.",
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "sslmode": {
+          "type": "string",
+          "description": "libpq's sslmode; the driver's default (prefer) when absent.",
+          "enum": [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full"
+          ]
         }
       },
-      "description": "A PostgreSQL database (dlt's sql_database source); the connection string is a credential.",
+      "description": "A PostgreSQL database (dlt's sql_database source). The connection is host, port, database, username and sslmode here with the password as the credential, or, without host, a whole connection_string credential.",
+      "dependentRequired": {
+        "database": [
+          "host"
+        ],
+        "host": [
+          "username"
+        ],
+        "port": [
+          "host"
+        ],
+        "sslmode": [
+          "host"
+        ],
+        "username": [
+          "host"
+        ]
+      },
       "additionalProperties": false
     }
   },
