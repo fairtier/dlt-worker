@@ -38,8 +38,8 @@ from typing import Any
 
 import pyrage
 import yaml
-from croniter import croniter
 
+from dlt_worker import cron_schedule
 from dlt_worker.api_client import PipelineConfig
 
 logger = logging.getLogger(__name__)
@@ -234,14 +234,20 @@ def _load_one(path: str) -> PipelineConfig | None:
 
     # An invalid cron string is a broken file, caught here at load time —
     # discovered at schedule time it would raise inside the tick loop
-    # instead of being isolated to this one pipeline.
+    # instead of being isolated to this one pipeline. Invalid is what
+    # workspace-api refuses (cron_schedule), not what croniter refuses:
+    # croniter takes @daily, a seconds field and more, and a file the
+    # workspace refused for its schedule must not run here.
     # Blank is no schedule, as workspace-api reads it (spaces and tabs around
     # an expression are trimmed there too).
     schedule = str(data["schedule"]).strip(" \t") if data.get("schedule") else None
     schedule = schedule or None
-    if schedule is not None and not croniter.is_valid(schedule):
+    if schedule is not None and (why := cron_schedule.problem(schedule)):
         logger.warning(
-            "Skipping pipeline file %s: invalid cron schedule %r", path, schedule
+            "Skipping pipeline file %s: invalid cron schedule %r (%s)",
+            path,
+            schedule,
+            why,
         )
         return None
 

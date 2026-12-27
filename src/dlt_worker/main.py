@@ -19,7 +19,14 @@ from typing import Any, NamedTuple
 
 from croniter import croniter
 
-from dlt_worker import config, iceberg_stream, report_outbox, telemetry, workspace_db
+from dlt_worker import (
+    config,
+    cron_schedule,
+    iceberg_stream,
+    report_outbox,
+    telemetry,
+    workspace_db,
+)
 from dlt_worker.api_client import (
     APIClient,
     PipelineConfig,
@@ -259,11 +266,13 @@ def _should_run(cfg: PipelineConfig | TransformationConfig, now: datetime) -> bo
     # An invalid cron string must disable this one config, not raise into
     # the tick loop and abandon every other pipeline (files mode validates
     # at load, but central-delivered configs reach here unvalidated).
-    if not croniter.is_valid(cfg.schedule):
+    # Invalid is what workspace-api refuses (cron_schedule), not croniter.
+    if why := cron_schedule.problem(cfg.schedule):
         logger.warning(
-            "Config %s has an invalid cron schedule %r — skipping",
+            "Config %s has an invalid cron schedule %r (%s) — skipping",
             cfg.name,
             cfg.schedule,
+            why,
         )
         return False
 
@@ -281,7 +290,9 @@ def _should_run(cfg: PipelineConfig | TransformationConfig, now: datetime) -> bo
     # is_valid can't catch date-arithmetic failures (croniter errors
     # subclass ValueError) — treat those as not-due too.
     try:
-        next_run = croniter(cfg.schedule, baseline).get_next(datetime)
+        next_run = croniter(
+            cron_schedule.for_croniter(cfg.schedule), baseline
+        ).get_next(datetime)
     except ValueError:
         logger.warning(
             "Config %s: cron schedule %r failed to evaluate — skipping",
@@ -953,8 +964,12 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
         files.configs, {p.id: p.name for p in polled or [] if p.name}
     )
     file_names = {c.name for c in configs}
-    names_by_id = {c.id: c.name for c in configs if c.id}
-    file_ids = set(names_by_id)
+    moved = _moved_files(configs, polled)
+    # The poll joins a file by its id only at the name it serves for it;
+    # scheduler state keeps every file's id, a moved one's too, so its last
+    # run is there when the move is taken.
+    names_by_id = {c.id: c.name for c in configs if c.id and c.name not in moved}
+    file_ids = {c.id for c in configs if c.id}
     file_keys = {_state_key(c) for c in configs}
     state = SchedulerState.load(config.DLT_STATE_DIR)
     # Before anything prunes: an entry an older worker wrote under the name
@@ -1024,6 +1039,9 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
 
     joined: list[PipelineConfig] = []
     for cfg in configs:
+        if cfg.name in moved:
+            _skip_moved(cfg, moved[cfg.name])
+            continue
         if not cfg.id:
             # A file without id: runs under the uid the poll serves for its
             # name (or served last, while the API is down: never when the
@@ -1048,6 +1066,7 @@ def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]
                 continue
             cfg.id = uid
         _mismatch_reported.pop(cfg.name, None)
+        _moved_reported.pop(cfg.name, None)
         joined.append(cfg)
     configs = joined
     tick.pipelines = {c.name: c for c in configs}
@@ -1173,6 +1192,55 @@ def _better_file(cfg: PipelineConfig, best: PipelineConfig, served: str) -> bool
     if (cfg.name == served) != (best.name == served):
         return cfg.name == served
     return (len(cfg.name), cfg.name) < (len(best.name), best.name)
+
+
+def _moved_files(
+    configs: list[PipelineConfig], polled: list[PipelineTrigger] | None
+) -> dict[str, str]:
+    """The files carrying an ``id:`` whose stem is not the name workspace-api
+    serves for that id, each with that name: files moved in git (``git mv``)
+    that workspace-api has not taken.
+
+    workspace-api names a pipeline by its file and never moves a file
+    itself, so the stem and the served name differ only for a move: one it
+    has not read yet, which it takes within a sweep and then serves under
+    the new name, or one it refused, which it keeps under the old name until
+    the moved file is fixed (README "A refused move keeps its pipeline";
+    and it refuses every file with an ``id:`` line). Either way the moved
+    file does not run until the poll serves its name. A file without
+    ``id:`` already waits so (``_resolve_credentials``: no uid). While the
+    API is down, the name served last (``_uid_cache``) decides; with none
+    (an API before names, a worker that never polled), the file does.
+    """
+    if polled is not None:
+        served = {p.id: p.name for p in polled if p.id and p.name}
+    else:
+        served = {uid: name for name, uid in _uid_cache.items() if uid}
+    out: dict[str, str] = {}
+    for cfg in configs:
+        name = served.get(cfg.id) if cfg.id else None
+        if name and name != cfg.name:
+            out[cfg.name] = name
+    return out
+
+
+# The served name a moved file was last logged for, per file name.
+_moved_reported: dict[str, str] = {}
+
+
+def _skip_moved(cfg: PipelineConfig, served: str) -> None:
+    _skipped(cfg, "moved_file_not_taken")
+    if _moved_reported.get(cfg.name) == served:
+        return
+    _moved_reported[cfg.name] = served
+    logger.warning(
+        "Pipeline file %s carries the id of %s, which workspace-api serves as "
+        "%s: a move it has not taken (yet, or refused) — not running it until "
+        "it serves the new name",
+        cfg.name,
+        cfg.id,
+        served,
+    )
 
 
 # The (uid, served dlt_name) a file's mismatch was last logged for, per name:
@@ -1550,11 +1618,12 @@ def _workflow_due(wf: WorkflowConfig, now: datetime) -> str | None:
         return "manual"
     if not wf.enabled or not wf.schedule:
         return None
-    if not croniter.is_valid(wf.schedule):
+    if why := cron_schedule.problem(wf.schedule):
         logger.warning(
-            "Workflow %s has an invalid cron schedule %r — skipping",
+            "Workflow %s has an invalid cron schedule %r (%s) — skipping",
             wf.name,
             wf.schedule,
+            why,
         )
         return None
 
@@ -1565,7 +1634,9 @@ def _workflow_due(wf: WorkflowConfig, now: datetime) -> str | None:
     if baseline is None:
         return "schedule"  # never run before
     try:
-        next_run = croniter(wf.schedule, baseline).get_next(datetime)
+        next_run = croniter(cron_schedule.for_croniter(wf.schedule), baseline).get_next(
+            datetime
+        )
     except ValueError:
         logger.warning(
             "Workflow %s: cron schedule %r failed to evaluate — skipping",
