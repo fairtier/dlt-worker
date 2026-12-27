@@ -210,6 +210,10 @@ class _Tick:
     succeeded: set[str] = field(default_factory=set)
     pipeline_runs: dict[str, _RunOutcome] = field(default_factory=dict)
     transformation_runs: dict[str, _RunOutcome] = field(default_factory=dict)
+    # Run-now ids of transformations a workflow step took over this tick
+    # (its attempt 1 ran under one, or re-sent its report): spent, whatever
+    # the step's later attempts ended as.
+    spent_run_ids: set[str] = field(default_factory=set)
 
 
 def _configure_logging() -> None:
@@ -1474,24 +1478,23 @@ def _run_due_transformations(
     now = _utcnow()
     # A run a workflow's cancel stopped is not this config's run: it is
     # judged on its own, as another step would run it afresh (_reusable).
-    cancelled: dict[str, str] = {}
     ran: set[str] = set()
+    spent: set[str] = set()
     if tick is not None:
-        for i, o in tick.transformation_runs.items():
-            if o.status == "cancelled":
-                cancelled[i] = o.run_id
-            else:
-                ran.add(i)
+        ran = {
+            i for i, o in tick.transformation_runs.items() if o.status != "cancelled"
+        }
+        spent = tick.spent_run_ids
 
     for cfg in configs:
         if _shutdown:
             break
         if cfg.id in ran:
             continue
-        if cfg.trigger_now and cfg.pending_run_id == cancelled.get(cfg.id):
-            # Its Run-now is the run the step took over and the cancel ended:
-            # that id is spent (its outcome is reported). A schedule or a
-            # chain may still be due.
+        if cfg.trigger_now and cfg.pending_run_id and cfg.pending_run_id in spent:
+            # Its Run-now is the run a workflow step took over (the cancel
+            # then ended that step): the id is spent, its outcome reported.
+            # A schedule or a chain may still be due.
             cfg = replace(cfg, trigger_now=False, pending_run_id="")
 
         # One broken config must not abandon the rest of the tick.
@@ -2466,6 +2469,8 @@ def _run_transformation_step(
         found = _served_run(report_outbox.TRANSFORMATION, cfg, client, also_due=True)
         assert found is not None  # never None with also_due
         served = found
+        if cfg.trigger_now and cfg.pending_run_id:
+            tick.spent_run_ids.add(cfg.pending_run_id)
     report = _execute_transformation(
         served, tick.now, client, "workflow", on_start=started, cancel=cancel
     )

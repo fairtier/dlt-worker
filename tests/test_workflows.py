@@ -1146,6 +1146,49 @@ class TestCancel(_TickHarness):
         assert [r.status for r in sent] == ["cancelled", "success"]
         assert sent[0].run_id != sent[1].run_id
 
+    def test_a_run_now_spent_by_a_failed_attempt_is_not_reported_again(self) -> None:
+        """Attempt 1 ran the Run-now's id and failed, the retry (a fresh id)
+        was cancelled: the Run-now keeps attempt 1's report, alone."""
+        rec = _Recorder(
+            [
+                _wf(
+                    trigger_now=True,
+                    steps=[_step(0, "transformation", "t1", "marts", retries=1)],
+                )
+            ]
+        )
+        rec.cancel_when = lambda r: (
+            r.step_runs[0].attempt == 2 and (r.step_runs[0].status == "running")
+        )
+        runs: list[str] = []
+
+        def t_run(
+            cfg: TransformationConfig, cancel: threading.Event | None = None
+        ) -> Any:
+            runs.append(cfg.pending_run_id)
+            if len(runs) == 1:
+                return _t_report(cfg, "failed")
+            assert cancel is not None and cancel.wait(10)
+            report = _t_report(cfg, "failed")
+            report.status = "cancelled"
+            return report
+
+        self.t_run.side_effect = t_run
+        pending = str(uuid.uuid4())
+
+        self._tick(
+            rec,
+            transformations=[_make_tconfig(trigger_now=True, pending_run_id=pending)],
+        )
+
+        assert runs == [pending, ""]
+        sent = [c[0][0] for c in rec.client.report_transformation_run.call_args_list]
+        assert [(r.run_id == pending, r.status) for r in sent] == [
+            (True, "failed"),
+            (False, "cancelled"),
+        ]
+        assert rec.sent[-1].status == "cancelled"
+
     def test_a_run_now_the_cancelled_step_took_is_spent(self) -> None:
         """The step ran the queued Run-now under its id and the cancel ended
         it: the transformation phase neither runs nor re-reports that id."""
