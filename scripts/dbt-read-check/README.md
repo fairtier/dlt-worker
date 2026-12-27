@@ -31,10 +31,15 @@ source says each model holds.
 4. Deletes one row with PyIceberg and reads again. This is the failure that
    matters: when PyIceberg misses some of dbt's deletes, its rewrite brings
    the deleted rows back, for every reader.
-5. Runs iceberg-maintenance and reads again. Maintenance skips compaction on
-   tables with delete files, so for dbt's models this only checks that expiry
-   and the dry-run orphan sweep leave them readable, and `run.sh` fails if a
-   later maintenance version stops skipping them.
+5. Runs iceberg-maintenance with `MIN_DELETE_FILES=1`, so every model with
+   a delete file is due, and reads again. Maintenance (0.15.0 and later)
+   applies dbt's deletes in its rewrite and drops the delete files; `run.sh`
+   fails unless both models log `compacted ..., applying and dropping`. Then
+   `readers.py compacted` checks the swap: each model's head is a `replace`
+   snapshot marked as maintenance's whose parent is the head from before
+   maintenance ran (so the swap is one snapshot), its manifests hold no delete
+   file, its parent holds the same rows, and no snapshot of the table holds
+   none.
 
 6. Memory: writes `raw.yellow_trips` like dlt does (PyIceberg appends of
    pyarrow batches, NYC-taxi columns, 20M rows by default, about 1 GB as
@@ -52,7 +57,8 @@ source says each model holds.
 scan. Without `parquet_can_have_nan` (DuckDB 2.0) the counts are 0.
 
 The readers' versions are settings: `RILL_DUCKDB`, `DUCKFLIGHT_DUCKDB`,
-`PYICEBERG`, `DUCKFLIGHT_VERSION`, `MAINTENANCE`. `FIRST_SPEC` and
+`PYICEBERG`, `DUCKFLIGHT_VERSION`, `MAINTENANCE` (an image, so a local
+build of iceberg-maintenance can stand in for a release). `FIRST_SPEC` and
 `SECOND_SPEC` set the partitioning before the 2nd and 3rd run; an empty value
 skips that change.
 
@@ -76,3 +82,14 @@ The memory stage, 20M rows, pod 576Mi, DuckDB 192MB, 2 threads:
 | 0.22.1 (DuckDB 1.5.6), stg_trips alone | succeeds | 397 MiB |
 | 0.23.0 (DuckDB 2.0.1) | both fail: `Out of Memory Error ... (179.6 MiB/183.1 MiB used)` | 576 MiB |
 | 0.23.1 (DuckDB 2.0.1, row-group-size 122880) | both succeed, both tables carry the property | 301–325 MiB (two runs) |
+
+## Results when maintenance began compacting dbt's deletes (iceberg-maintenance 0.15.1)
+
+`MEMORY_ROWS=0`, the other settings at their defaults; the four readers are
+DuckDB 2.0.1, DuckDB 1.5.5, PyIceberg 0.12.0 and DuckFlight 0.5.1.
+
+| Image | Maintenance | Compaction of both models | Four readers, after | The swap |
+|---|---|---|---|---|
+| 0.42.0 | 0.15.1 | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | one `replace`, parent holds the same rows, no empty snapshot |
+| 0.43.0 | 0.15.1 | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | one `replace`, parent holds the same rows, no empty snapshot |
+| 0.43.0 | 0.15.0 (control) | 40 files into 24, 17 delete files applied and dropped | agree, 899 rows | an `append` on top of a `delete` snapshot with no rows: FAILED |
