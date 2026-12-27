@@ -1105,19 +1105,9 @@ class TestCancel(_TickHarness):
             " pipeline cannot run: no credentials)"
         )
 
-    def test_a_schedule_due_target_runs_afresh_after_a_cancelled_step(self) -> None:
-        """A transformation a workflow's cancel stopped is not that
-        transformation's own run of the tick: its due run still goes."""
-        rec = _Recorder(
-            [
-                _wf(
-                    trigger_now=True,
-                    steps=[
-                        WorkflowStepConfig(0, "transformation", "t1", "marts", True)
-                    ],
-                )
-            ]
-        )
+    def _cancelled_t_step(self, rec: _Recorder) -> list[threading.Event | None]:
+        """t1 as the workflow's one step, cancelled while it runs; returns the
+        cancel events of every transformation run, the step's first."""
         rec.cancel_when = lambda r: r.step_runs[0].status == "running"
         runs: list[threading.Event | None] = []
 
@@ -1132,12 +1122,46 @@ class TestCancel(_TickHarness):
             return _t_report(cfg)
 
         self.t_run.side_effect = t_run
+        return runs
 
-        tick = self._tick(rec, transformations=[_make_tconfig(trigger_now=True)])
+    @staticmethod
+    def _t_wf() -> WorkflowConfig:
+        return _wf(
+            trigger_now=True,
+            steps=[WorkflowStepConfig(0, "transformation", "t1", "marts", True)],
+        )
+
+    def test_a_cron_due_target_runs_afresh_after_a_cancelled_step(self) -> None:
+        """A transformation a workflow's cancel stopped is not that
+        transformation's own run of the tick: its due run still goes."""
+        rec = _Recorder([self._t_wf()])
+        runs = self._cancelled_t_step(rec)
+
+        tick = self._tick(rec, transformations=[_make_tconfig(schedule="* * * * *")])
 
         assert rec.sent[-1].status == "cancelled"
         assert len(runs) == 2
         assert tick.transformation_runs["t1"].status == "success"
+        sent = [c[0][0] for c in rec.client.report_transformation_run.call_args_list]
+        assert [r.status for r in sent] == ["cancelled", "success"]
+        assert sent[0].run_id != sent[1].run_id
+
+    def test_a_run_now_the_cancelled_step_took_is_spent(self) -> None:
+        """The step ran the queued Run-now under its id and the cancel ended
+        it: the transformation phase neither runs nor re-reports that id."""
+        rec = _Recorder([self._t_wf()])
+        runs = self._cancelled_t_step(rec)
+        pending = str(uuid.uuid4())
+
+        tick = self._tick(
+            rec,
+            transformations=[_make_tconfig(trigger_now=True, pending_run_id=pending)],
+        )
+
+        assert len(runs) == 1
+        sent = [c[0][0] for c in rec.client.report_transformation_run.call_args_list]
+        assert [(r.run_id, r.status) for r in sent] == [(pending, "cancelled")]
+        assert tick.transformation_runs["t1"].status == "cancelled"
 
     def test_cancel_between_steps(self) -> None:
         rec = _Recorder([_wf(trigger_now=True)])

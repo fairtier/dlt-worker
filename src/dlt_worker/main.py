@@ -1474,17 +1474,25 @@ def _run_due_transformations(
     now = _utcnow()
     # A run a workflow's cancel stopped is not this config's run: it is
     # judged on its own, as another step would run it afresh (_reusable).
-    ran: set[str] = (
-        {i for i, o in tick.transformation_runs.items() if o.status != "cancelled"}
-        if tick is not None
-        else set()
-    )
+    cancelled: dict[str, str] = {}
+    ran: set[str] = set()
+    if tick is not None:
+        for i, o in tick.transformation_runs.items():
+            if o.status == "cancelled":
+                cancelled[i] = o.run_id
+            else:
+                ran.add(i)
 
     for cfg in configs:
         if _shutdown:
             break
         if cfg.id in ran:
             continue
+        if cfg.trigger_now and cfg.pending_run_id == cancelled.get(cfg.id):
+            # Its Run-now is the run the step took over and the cancel ended:
+            # that id is spent (its outcome is reported). A schedule or a
+            # chain may still be due.
+            cfg = replace(cfg, trigger_now=False, pending_run_id="")
 
         # One broken config must not abandon the rest of the tick.
         try:
@@ -1945,6 +1953,7 @@ class _WorkflowReporter:
         finally:
             stop.set()
             thread.join()
+            client.close()
 
 
 class _StepRun(enum.Enum):

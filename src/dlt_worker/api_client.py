@@ -422,6 +422,10 @@ class APIClient:
             self, _session=requests.Session(), _token="", _token_expires_at=0.0
         )
 
+    def close(self) -> None:
+        """Close the HTTP session (a for_thread client, once its thread ends)."""
+        self._session.close()
+
     @property
     def auth_enabled(self) -> bool:
         """Whether FairTier API calls carry a bearer token."""
