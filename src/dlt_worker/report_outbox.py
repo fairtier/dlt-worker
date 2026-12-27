@@ -189,24 +189,41 @@ class ReportOutbox:
         RAN_MAX_AGE_SECONDS), delivered since or not."""
         return f"{kind}-{run_id}" in self._ran
 
+    def mark_ran(self, kind: str, run_id: str) -> None:
+        """Record, durably, that a run of this id has started here — for a
+        run with no other record until its end (a workflow run: main's
+        _execute_workflow), so a worker killed mid-run never runs the served
+        id again."""
+        self._mark(f"{kind}-{run_id}", run_id, durable=True)
+
     def _mark_ran(self, entry: Entry) -> None:
-        if entry.key in self._ran:
+        self._mark(entry.key, entry.run_id, durable=False)
+
+    def _mark(self, key: str, run_id: str, *, durable: bool) -> None:
+        if key in self._ran:
             return
-        self._ran[entry.key] = time.time()
-        if self._dir is None or not _SAFE_ID.match(entry.run_id):
+        self._ran[key] = time.time()
+        if self._dir is None or not _SAFE_ID.match(run_id):
             return
+        ran_dir = self._dir + _RAN_SUFFIX
         try:
-            os.makedirs(self._dir + _RAN_SUFFIX, mode=0o700, exist_ok=True)
-            fd = os.open(
-                os.path.join(self._dir + _RAN_SUFFIX, entry.key),
-                os.O_WRONLY | os.O_CREAT,
-                0o600,
-            )
-            os.close(fd)
+            os.makedirs(ran_dir, mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(ran_dir, key), os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                if durable:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if durable:
+                dir_fd = os.open(ran_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
         except OSError:
             logger.warning(
                 "Could not mark run %s as run on disk — a restart forgets it",
-                entry.run_id,
+                run_id,
                 exc_info=True,
             )
 

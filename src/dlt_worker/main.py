@@ -653,9 +653,9 @@ def _finished_here(
         found = lookup(_recorder)
     if found is workspace_db.RunLookup.NOT_FINISHED:
         if _outbox.ran(kind, run_id):
-            # Its final report was kept here once and is gone (delivered,
-            # refused for good, or dropped by the outbox's bounds), and no
-            # row says how it ended: a workflow run on a box (the API serves
+            # It started here (a workflow's start mark) or its final report
+            # was kept here once and is gone (delivered, refused for good,
+            # dropped by the outbox's bounds), and no row says how it ended: a workflow run on a box (the API serves
             # only pending rows), or no database. It ran: never again.
             _give_up(kind, run_id, failure, _GONE_REASON, client)
             return True
@@ -717,8 +717,8 @@ _UNREADABLE_REASON = (
     " already run on this worker (asked %d times) — start it again"
 )
 _GONE_REASON = (
-    "not run again: it already ran on this worker, and its final report is"
-    " no longer kept (refused by workspace-api, or dropped from the outbox)"
+    "not run again: this worker already started it (or gave it up), and no"
+    " final report of it is kept any more"
 )
 _REJECTED_REASON = (
     "not run again: it had already finished on this worker, but workspace-api"
@@ -1777,6 +1777,11 @@ def _execute_workflow(
     # The pending id is the run the person queued; reporting it as running
     # is also what clears trigger_now server-side.
     run_id = wf.pending_run_id or str(uuid.uuid4())
+    if wf.pending_run_id:
+        # A workflow run has no row of its own here until its end: without
+        # this mark, a worker killed mid-run whose reports all missed would
+        # find the served id still pending and run it again.
+        _outbox.mark_ran(report_outbox.WORKFLOW, run_id)
     started = _utcnow()
     started_mono = time.monotonic()
     _workflow_started_at[wf.id] = started

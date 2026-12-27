@@ -1415,7 +1415,7 @@ class TestServedWorkflowRunsOnce:
 
         self.execute.assert_not_called()
         assert [r.status for r in rec.sent] == ["success", "failed"]
-        assert "no longer kept" in rec.sent[-1].error_message
+        assert "already started it" in rec.sent[-1].error_message
 
     def test_refused_flush_is_remembered_across_a_restart(self, tmp_path: Path) -> None:
         """The flush drops the refused report; a restarted worker (a new
@@ -1433,3 +1433,40 @@ class TestServedWorkflowRunsOnce:
 
         self.execute.assert_not_called()
         assert [r.status for r in rec.sent] == ["failed"]
+
+    def test_killed_mid_run_with_every_report_missed_is_never_rerun(
+        self, tmp_path: Path
+    ) -> None:
+        """The start mark is the only record of a workflow killed mid-run
+        whose reports all missed (the row stays pending on a box): a
+        restarted worker gives the served id up instead of loading its
+        steps again."""
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        main._outbox.mark_ran(report_outbox.WORKFLOW, self.RUN)
+
+        main._outbox = report_outbox.ReportOutbox(str(tmp_path / "outbox"))
+        rec = _Recorder([self._served()])
+        self._run(rec)
+
+        self.execute.assert_not_called()
+        assert [r.status for r in rec.sent] == ["failed"]
+
+
+def test_a_served_workflow_run_is_marked_before_its_first_step() -> None:
+    main._shutdown = False
+    seen: list[bool] = []
+    with patch(
+        "dlt_worker.main._run_workflow_step",
+        side_effect=lambda *a: seen.append(
+            main._outbox.ran(report_outbox.WORKFLOW, "pend-1")
+        ),
+    ):
+        rec = _Recorder([])
+        main._execute_workflow(
+            _wf(trigger_now=True, pending_run_id="pend-1"),
+            "manual",
+            main._Tick(),
+            {},
+            rec.client,
+        )
+    assert seen and seen[0] is True
