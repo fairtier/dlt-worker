@@ -38,6 +38,7 @@ from dlt_worker import config, telemetry
 from dlt_worker.api_client import (
     PipelineRunReport,
     ReportResult,
+    RunWarning,
     TransformationRunReport,
     WorkflowRunReport,
     WorkflowStepRunReport,
@@ -84,6 +85,21 @@ class StartResult(enum.Enum):
     FINISHED = "finished"
     # A database error (logged and swallowed, like every write).
     FAILED = "failed"
+
+
+class RunLookup(enum.Enum):
+    """A finished-run read that found no report."""
+
+    # No row with that id, or a pending one: the run has not started here.
+    NOT_FINISHED = "not_finished"
+    # A running row: this worker started the run and never recorded its end
+    # (a crash, or a final report that never landed and was dropped from the
+    # outbox). Runs execute synchronously inside a tick, one worker per
+    # database, so no live run is behind it: an orphan for the startup claim
+    # or the stale-run sweep, which fail it and report that. Never run again.
+    STARTED = "started"
+    # A database error (logged): whether it finished is not known.
+    UNREADABLE = "unreadable"
 
 
 def _start_result(rowcount: int | None) -> StartResult:
@@ -431,6 +447,101 @@ class WorkspaceRecorder:
             operation="transformation_run_end",
         )
 
+    def finished_pipeline_run(
+        self, run_id: str, dlt_name: str = ""
+    ) -> PipelineRunReport | RunLookup:
+        """The final report of a pipeline run whose row has finished
+        (``_FINISHED``), rebuilt from that row; STARTED for a running row,
+        NOT_FINISHED for none (or a pending one), UNREADABLE on a database
+        error (logged).
+
+        For a served run id the outbox holds no report of: when it has
+        finished here, the worker sends this to workspace-api instead of
+        running the run a second time (``main._finished_here``).
+        ``dlt_name`` is not stored in the row; the caller passes the
+        definition's. ``warnings`` is read through
+        ``to_jsonb`` so a database without that column (a workspace-api
+        migration behind) reads as no warnings.
+        """
+        row = self._read_one(
+            """
+            SELECT r.pipeline_id::text, r.status, r.started_at, r.completed_at,
+                   r.rows_loaded, r.error_message,
+                   COALESCE(to_jsonb(r) -> 'warnings', '[]'::jsonb)
+              FROM pipeline_runs r
+             WHERE r.id = %s AND (r.status = 'running' OR r."""
+            + _FINISHED
+            + ")",
+            (run_id,),
+            f"pipeline run {run_id}",
+        )
+        if not isinstance(row, tuple):
+            return row
+        pipeline_id, status, started_at, completed_at, rows, error, warnings = row
+        if status == "running":
+            return RunLookup.STARTED
+        return PipelineRunReport(
+            pipeline_id=pipeline_id,
+            status=status,
+            started_at=_iso(started_at),
+            completed_at=_iso(completed_at),
+            rows_loaded=rows,
+            error_message=error,
+            run_id=run_id,
+            warnings=_run_warnings(warnings),
+            dlt_name=dlt_name,
+        )
+
+    def finished_transformation_run(
+        self, run_id: str
+    ) -> TransformationRunReport | RunLookup:
+        """As ``finished_pipeline_run``, for a transformation run."""
+        row = self._read_one(
+            """
+            SELECT transformation_id::text, status, started_at, completed_at,
+                   commit_sha, models_total, models_failed, tests_total,
+                   tests_failed, model_results::text, error_message
+              FROM transformation_runs
+             WHERE id = %s AND (status = 'running' OR transformation_runs."""
+            + _FINISHED
+            + ")",
+            (run_id,),
+            f"transformation run {run_id}",
+        )
+        if not isinstance(row, tuple):
+            return row
+        if row[1] == "running":
+            return RunLookup.STARTED
+        return TransformationRunReport(
+            transformation_id=row[0],
+            status=row[1],
+            started_at=_iso(row[2]),
+            completed_at=_iso(row[3]),
+            commit_sha=row[4],
+            models_total=row[5],
+            models_failed=row[6],
+            tests_total=row[7],
+            tests_failed=row[8],
+            model_results=row[9],
+            error_message=row[10],
+            run_id=run_id,
+        )
+
+    def _read_one(
+        self, query: LiteralString, params: tuple[Any, ...], desc: str
+    ) -> tuple[Any, ...] | RunLookup:
+        """The one row, NOT_FINISHED when there is none, UNREADABLE
+        when the read fails (logged)."""
+        try:
+            with self._connect() as conn:
+                row = conn.execute(query, params).fetchone()
+        except Exception:
+            logger.warning(
+                "Workspace DB: could not read the finished %s", desc, exc_info=True
+            )
+            return RunLookup.UNREADABLE
+        return tuple(row) if row is not None else RunLookup.NOT_FINISHED
+
     def finalize_stale_runs(
         self, exclude: Collection[str] = ()
     ) -> tuple[list[PipelineRunReport], list[TransformationRunReport]]:
@@ -710,6 +821,30 @@ _ORPHANED = "worker restarted mid-run"
 
 def _iso(value: datetime | None) -> str:
     return value.astimezone(UTC).isoformat() if value is not None else ""
+
+
+def _run_warnings(raw: Any) -> list[RunWarning]:
+    """Stored warnings (``run_warnings_json``'s shape) back as RunWarnings;
+    anything else in the column reads as none."""
+    if not isinstance(raw, list):
+        return []
+    warnings: list[RunWarning] = []
+    for w in raw:
+        if not isinstance(w, dict):
+            continue
+        params = w.get("params")
+        warnings.append(
+            RunWarning(
+                code=str(w.get("code", "")),
+                message=str(w.get("message", "")),
+                params=(
+                    {str(k): str(v) for k, v in params.items()}
+                    if isinstance(params, dict)
+                    else {}
+                ),
+            )
+        )
+    return warnings
 
 
 def _orphan_failure(

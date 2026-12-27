@@ -582,6 +582,137 @@ class TestWrites:
         ):
             assert self.recorder._workflow_tables_present() is False
 
+    def _reading(self, row: tuple[Any, ...] | None) -> MagicMock:
+        cur = MagicMock()
+        cur.fetchone.return_value = row
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.return_value = cur
+        return conn
+
+    def test_finished_pipeline_run_is_rebuilt_from_its_row(self) -> None:
+        """The report a run already finished here is sent again with: the
+        row's own columns, warnings included, under the run's id."""
+        started = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+        done = datetime(2026, 1, 1, 10, 4, tzinfo=UTC)
+        conn = self._reading(
+            (
+                "p1",
+                "success",
+                started,
+                done,
+                42,
+                "",
+                [
+                    {
+                        "code": "paginator_fallback",
+                        "message": "one page",
+                        "params": {"resource": "orders"},
+                    },
+                    "not a warning",
+                ],
+            )
+        )
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            report = self.recorder.finished_pipeline_run("run-1", "orders_dlt")
+
+        assert report == PipelineRunReport(
+            pipeline_id="p1",
+            status="success",
+            started_at=started.isoformat(),
+            completed_at=done.isoformat(),
+            rows_loaded=42,
+            error_message="",
+            run_id="run-1",
+            warnings=[
+                RunWarning(
+                    code="paginator_fallback",
+                    message="one page",
+                    params={"resource": "orders"},
+                )
+            ],
+            dlt_name="orders_dlt",
+        )
+        query, params = conn.execute.call_args[0]
+        assert params == ("run-1",)
+        flat = " ".join(query.split())
+        # Only a finished row, and warnings read so that a database without
+        # the column reads as none instead of failing the statement.
+        assert "r.status IN ('success', 'failed')" in flat
+        assert "to_jsonb(r) -> 'warnings'" in flat
+
+    def test_finished_transformation_run_is_rebuilt_from_its_row(self) -> None:
+        started = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+        done = datetime(2026, 1, 1, 10, 4, tzinfo=UTC)
+        conn = self._reading(
+            ("t1", "failed", started, done, "abc", 3, 1, 2, 0, '[{"n": 1}]', "boom")
+        )
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+            report = self.recorder.finished_transformation_run("run-7")
+
+        assert report == TransformationRunReport(
+            transformation_id="t1",
+            status="failed",
+            started_at=started.isoformat(),
+            completed_at=done.isoformat(),
+            commit_sha="abc",
+            models_total=3,
+            models_failed=1,
+            tests_total=2,
+            tests_failed=0,
+            model_results='[{"n": 1}]',
+            error_message="boom",
+            run_id="run-7",
+        )
+        query, _ = conn.execute.call_args[0]
+        assert "transformation_runs.status IN ('success', 'failed')" in " ".join(
+            query.split()
+        )
+
+    def test_finished_run_missing_or_unreadable(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No finished row and a failed read are told apart: the caller runs
+        a run that has not finished, and waits on one it cannot check."""
+        not_finished = workspace_db.RunLookup.NOT_FINISHED
+        unreadable = workspace_db.RunLookup.UNREADABLE
+        with patch(
+            "dlt_worker.workspace_db.psycopg.connect", return_value=self._reading(None)
+        ):
+            assert self.recorder.finished_pipeline_run("run-1") is not_finished
+            assert self.recorder.finished_transformation_run("run-1") is not_finished
+        with (
+            caplog.at_level(logging.WARNING),
+            patch(
+                "dlt_worker.workspace_db.psycopg.connect",
+                side_effect=psycopg.OperationalError("down"),
+            ),
+        ):
+            assert self.recorder.finished_pipeline_run("run-1") is unreadable
+            assert self.recorder.finished_transformation_run("run-1") is unreadable
+        assert "could not read the finished pipeline run run-1" in caplog.text
+
+    def test_running_row_reads_as_started(self) -> None:
+        started = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+        with patch(
+            "dlt_worker.workspace_db.psycopg.connect",
+            return_value=self._reading(("p1", "running", started, None, 0, "", [])),
+        ):
+            assert (
+                self.recorder.finished_pipeline_run("run-1")
+                is workspace_db.RunLookup.STARTED
+            )
+        row = ("t1", "running", started, None, "", 0, 0, 0, 0, "[]", "")
+        with patch(
+            "dlt_worker.workspace_db.psycopg.connect", return_value=self._reading(row)
+        ) as connect:
+            assert (
+                self.recorder.finished_transformation_run("run-1")
+                is workspace_db.RunLookup.STARTED
+            )
+        query = " ".join(connect.return_value.execute.call_args[0][0].split())
+        assert "status = 'running' OR transformation_runs.status IN" in query
+
 
 # --- PG* fallback (config.load() removed the variables from the env) ---
 

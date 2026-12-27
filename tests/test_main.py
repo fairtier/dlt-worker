@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main, report_outbox, workspace_db
+from dlt_worker import config, main, report_outbox, telemetry, workspace_db
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -47,6 +48,17 @@ def _make_config(**overrides: Any) -> PipelineConfig:
     }
     defaults.update(overrides)
     return PipelineConfig(**defaults)
+
+
+def mock_recorder() -> MagicMock:
+    """A workspace recorder whose every run is new: no finished row to send
+    again (main._finished_here)."""
+    recorder = MagicMock()
+    recorder.finished_pipeline_run.return_value = workspace_db.RunLookup.NOT_FINISHED
+    recorder.finished_transformation_run.return_value = (
+        workspace_db.RunLookup.NOT_FINISHED
+    )
+    return recorder
 
 
 # --- _should_run tests ---
@@ -1729,7 +1741,7 @@ class TestLocalFirstRecording:
     def setup_method(self) -> None:
         config.PIPELINE_MAX_RETRIES = 0
         main._shutdown = False
-        self.recorder = MagicMock()
+        self.recorder = mock_recorder()
         main._recorder = self.recorder
 
     def teardown_method(self) -> None:
@@ -1836,35 +1848,6 @@ class TestLocalFirstRecording:
         assert report.status == "success"
 
     @patch("dlt_worker.main.run_pipeline_isolated")
-    def test_pipeline_start_over_a_finished_row_is_logged_and_runs(
-        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A start the database refuses because the row has finished (a
-        retried or late start) is not an error: logged, and the run goes
-        ahead to its final report, as workspace-api treats a late running
-        report."""
-        cfg = _make_config(trigger_now=True, pending_run_id="run-42")
-        mock_run.return_value = _success_report(cfg)
-        self.recorder.record_pipeline_run_start.return_value = (
-            workspace_db.StartResult.FINISHED
-        )
-        client = MagicMock()
-        client.report_pipeline_run.return_value = True
-
-        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
-            report, run_id = main._execute_pipeline(cfg, datetime.now(UTC), client)
-
-        assert run_id == "run-42"
-        assert report is not None and report.status == "success"
-        mock_run.assert_called_once()
-        self.recorder.record_pipeline_run_end.assert_called_once()
-        assert "run-42 has already finished" in caplog.text
-        # No central "running" mark over the finished row; the final report
-        # still goes out.
-        statuses = [c.args[0].status for c in client.report_pipeline_run.call_args_list]
-        assert statuses == ["success"]
-
-    @patch("dlt_worker.main.run_pipeline_isolated")
     def test_recorded_start_logs_nothing(
         self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1877,8 +1860,14 @@ class TestLocalFirstRecording:
         client.report_pipeline_run.return_value = True
 
         with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
-            main._execute_pipeline(cfg, datetime.now(UTC), client)
+            run = main._execute_pipeline(cfg, datetime.now(UTC), client)
 
+        # A box: the database is workspace-api's own, which serves only
+        # pending rows, so the start write lands and the run goes ahead as
+        # it always did — the finished-run path is never taken.
+        assert run.executed and run.run_id == "run-42"
+        mock_run.assert_called_once()
+        self.recorder.finished_pipeline_run.assert_not_called()
         assert "already finished" not in caplog.text
         statuses = [c.args[0].status for c in client.report_pipeline_run.call_args_list]
         assert statuses == ["running", "success"]
@@ -1900,27 +1889,369 @@ class TestLocalFirstRecording:
 
         assert "already finished" not in caplog.text
 
-    @patch("dlt_worker.main.run_transformation_isolated")
-    def test_transformation_start_over_a_finished_row_is_logged_and_runs(
-        self, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
+
+class TestServedRunRunsOnce:
+    """A run id executes at most once per worker database. A served Run-now
+    id that already finished here (a standalone database: the run finished,
+    its final report never reached the API) is not run a second time, where
+    an append pipeline would load its rows twice. Its report goes to the API
+    again instead; any other reason to run gets a fresh run."""
+
+    RUN = "run-42"
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path: Path) -> Iterator[None]:
+        config.PIPELINE_MAX_RETRIES = 0
+        main._shutdown = False
+        main._last_failure_at.clear()
+        main._redelivery_logged.clear()
+        self.recorder = mock_recorder()
+        main._recorder = self.recorder
+        self.client = MagicMock()
+        self.client.report_pipeline_run.return_value = True
+        self.client.report_transformation_run.return_value = True
+        self.state_dir = tmp_path
+        self.run = patch("dlt_worker.main.run_pipeline_isolated").start()
+        self.run.side_effect = _success_report
+        self.t_run = patch("dlt_worker.main.run_transformation_isolated").start()
+        self.t_run.return_value = _transformation_report()
+        self.snapshot = patch("dlt_worker.main.trigger_snapshot").start()
+        patch("dlt_worker.main.time.sleep").start()
+        yield
+        patch.stopall()
+        main._recorder = None
+        main._last_failure_at.clear()
+        main._redelivery_logged.clear()
+        main._creds_cache.clear()
+
+    # --- pipelines ---
+
+    def _stored(self, cfg: PipelineConfig) -> PipelineRunReport:
+        stored = _success_report(cfg)
+        stored.run_id = self.RUN
+        stored.dlt_name = cfg.dlt_name
+        return stored
+
+    def _process(self, cfg: PipelineConfig, **trigger: Any) -> main._Tick:
+        polled = PipelineTrigger(
+            id=cfg.id,
+            name=cfg.name,
+            trigger_now=True,
+            pending_run_id=self.RUN,
+            **trigger,
+        )
+        main._creds_cache[cfg.name] = {}  # cached by an earlier poll
+        tick = main._Tick()
+        tick.polled = [polled]
+        tick.state = SchedulerState.load(str(self.state_dir))
+        main._process_file_pipeline(cfg, {cfg.name: polled}, tick, self.client)
+        return tick
+
+    def test_finished_row_is_not_run_again_but_reported_again(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
-        client = MagicMock()
-        client.report_transformation_run.return_value = True
-        mock_run.return_value = _transformation_report()
-        self.recorder.record_transformation_run_start.return_value = (
-            workspace_db.StartResult.FINISHED
+        cfg = _make_config(name="orders", dlt_name="o_dlt")
+        stored = self._stored(cfg)
+        self.recorder.finished_pipeline_run.return_value = stored
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dlt_worker.main"),
+            patch("dlt_worker.main.telemetry.add_event") as event,
+        ):
+            tick = self._process(cfg)
+            assert event.call_args_list[-1].args == (
+                "run.already_finished",
+                {
+                    telemetry.ATTR_RUN_ID: self.RUN,
+                    "dlt_worker.redelivered_from": "workspace_db",
+                },
+            )
+            # The API missed it again: next tick, the same — logged once.
+            self.client.report_pipeline_run.return_value = ReportResult.REJECTED
+            self._process(cfg)
+            self._process(cfg)
+
+        self.run.assert_not_called()
+        self.recorder.record_pipeline_run_start.assert_not_called()
+        self.recorder.finished_pipeline_run.assert_called_with(self.RUN, "o_dlt")
+        # The row is the record already: no local write over it, no running
+        # mark; the report goes out once per tick, never retried in a tick.
+        self.recorder.record_pipeline_run_end.assert_not_called()
+        sent = [c.args[0] for c in self.client.report_pipeline_run.call_args_list]
+        assert sent == [stored, stored, stored]
+        assert caplog.text.count("run-42 has already finished") == 1
+        # Its own tick booked it: no baseline, no success to chain on.
+        assert tick.succeeded == set() and tick.pipeline_runs == {}
+        assert tick.state is not None and main._state_key(cfg) not in tick.state
+        self.snapshot.assert_not_called()
+
+    def test_finished_row_reported_again_is_kept_while_the_api_is_down(self) -> None:
+        cfg = _make_config(name="orders")
+        self.recorder.finished_pipeline_run.return_value = self._stored(cfg)
+        self.client.report_pipeline_run.return_value = False
+
+        self._process(cfg)
+
+        self.run.assert_not_called()
+        self.client.report_pipeline_run.assert_called_once()  # one attempt
+        entry = main._outbox.get(report_outbox.PIPELINE, self.RUN)
+        assert entry is not None and entry.central and not entry.local
+
+    def test_also_due_by_cron_runs_fresh_after_the_resend(self) -> None:
+        """The stale id is satisfied by its report; the cron slot that is due
+        as well is a run of its own, under a new id, booked as usual."""
+        cfg = _make_config(name="orders", schedule="0 * * * *")
+        stored = self._stored(cfg)
+        self.recorder.finished_pipeline_run.return_value = stored
+
+        tick = self._process(cfg)
+
+        self.run.assert_called_once()
+        ran = self.run.call_args.args[0]
+        assert ran.pending_run_id == "" and not ran.trigger_now
+        sent = [c.args[0] for c in self.client.report_pipeline_run.call_args_list]
+        assert sent[0] is stored
+        assert sent[1].run_id not in ("", self.RUN) and sent[1].status == "success"
+        assert tick.pipeline_runs[cfg.id].run_id == sent[1].run_id
+        assert cfg.id in tick.succeeded
+
+    @pytest.mark.parametrize("owes_central", [True, False])
+    def test_kept_final_report_is_sent_again_instead_of_running(
+        self, owes_central: bool
+    ) -> None:
+        """The outbox still holds the run's final report: no start write, no
+        run; the report goes out — to the API even when the entry no longer
+        owed it, since the API serving the id as pending says it lacks it."""
+        cfg = _make_config(name="orders")
+        kept = self._stored(cfg)
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.PIPELINE, kept, local=True, central=owes_central
+            )
+        )
+        self.recorder.record_pipeline_run_end.return_value = ReportResult.DELIVERED
+
+        self._process(cfg)
+
+        self.run.assert_not_called()
+        self.recorder.record_pipeline_run_start.assert_not_called()
+        self.recorder.finished_pipeline_run.assert_not_called()
+        self.recorder.record_pipeline_run_end.assert_called_once_with(self.RUN, kept)
+        self.client.report_pipeline_run.assert_called_once_with(kept)
+        assert len(main._outbox) == 0
+
+    def test_kept_final_report_stops_a_rerun_without_a_database(self) -> None:
+        main._recorder = None
+        cfg = _make_config(name="orders")
+        kept = _failure_report(cfg)
+        kept.run_id = self.RUN
+        main._outbox.put(
+            report_outbox.Entry(report_outbox.PIPELINE, kept, local=False, central=True)
+        )
+
+        self._process(cfg)
+
+        self.run.assert_not_called()
+        self.client.report_pipeline_run.assert_called_once_with(kept)
+
+    def test_database_that_cannot_be_asked_holds_the_run_back(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Whether it ran is unknown: it is not run (it may have), nothing is
+        sent, and the id comes round next tick."""
+        cfg = _make_config(name="orders")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
         )
 
         with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
-            report = main._execute_transformation(
-                cfg, datetime.now(UTC), client, "manual"
+            self._process(cfg)
+
+        self.run.assert_not_called()
+        self.recorder.record_pipeline_run_start.assert_not_called()
+        self.client.report_pipeline_run.assert_not_called()
+        assert "not running it this tick" in caplog.text
+
+    def test_unfinished_row_runs_as_always(self) -> None:
+        """A box: the database is workspace-api's own and the API serves only
+        pending rows, so the id has not finished and the run goes ahead
+        under it, with its running mark, exactly as before."""
+        cfg = _make_config(name="orders")
+        self.recorder.record_pipeline_run_start.return_value = (
+            workspace_db.StartResult.RECORDED
+        )
+
+        tick = self._process(cfg)
+
+        self.run.assert_called_once()
+        assert self.run.call_args.args[0].pending_run_id == self.RUN
+        self.recorder.finished_pipeline_run.assert_called_once_with(self.RUN, "")
+        statuses = [
+            c.args[0].status for c in self.client.report_pipeline_run.call_args_list
+        ]
+        assert statuses == ["running", "success"]
+        assert tick.pipeline_runs[cfg.id].run_id == self.RUN
+
+    def test_start_write_over_a_row_finished_since_does_not_run(self) -> None:
+        """The race left: something else finished the row between the check
+        and the start write (workspace-api archives a deleted pipeline by
+        failing its pending runs). Nothing runs, nothing is sent; the next
+        tick's check deals with the id if it is served again."""
+        cfg = _make_config(trigger_now=True, pending_run_id=self.RUN)
+        self.recorder.record_pipeline_run_start.return_value = (
+            workspace_db.StartResult.FINISHED
+        )
+        on_start = MagicMock()
+
+        with patch("dlt_worker.main.telemetry.add_event") as event:
+            run = main._execute_pipeline(
+                cfg, datetime.now(UTC), self.client, on_start=on_start
             )
 
-        assert report.status == "success"
-        mock_run.assert_called_once()
-        self.recorder.record_transformation_run_end.assert_called_once()
+        assert run == main._PipelineRun(None, self.RUN, executed=False)
+        self.run.assert_not_called()
+        on_start.assert_not_called()
+        self.client.report_pipeline_run.assert_not_called()
+        self.recorder.record_pipeline_run_end.assert_not_called()
+        assert "run.finished_meanwhile" in [c.args[0] for c in event.call_args_list]
+
+    def test_running_row_is_held_back_never_run_twice(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A running row for a served id: this worker started it and its end
+        never landed (the report dropped from the outbox, say). No live run
+        is behind it, so it is the sweep's to fail and report — never run
+        again. A cron slot due as well runs fresh."""
+        cfg = _make_config(name="orders")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.STARTED
+        )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dlt_worker.main"),
+            patch("dlt_worker.main.telemetry.add_event") as event,
+        ):
+            self._process(cfg)
+            self._process(cfg)
+
+        self.run.assert_not_called()
+        self.recorder.record_pipeline_run_start.assert_not_called()
+        self.client.report_pipeline_run.assert_not_called()
+        assert caplog.text.count("never recorded its end") == 1
+        assert "run.already_started" in [c.args[0] for c in event.call_args_list]
+
+        cron = _make_config(name="orders", schedule="0 * * * *")
+        self._process(cron)
+        self.run.assert_called_once()
+        assert self.run.call_args.args[0].pending_run_id == ""
+
+    def test_unreadable_database_and_also_due_runs_fresh(self) -> None:
+        """Whether the Run-now ran is unknown, so it waits; the cron slot is
+        a run of its own under a new id, and the Run-now stays served."""
+        cfg = _make_config(name="orders", schedule="0 * * * *")
+        self.recorder.finished_pipeline_run.return_value = (
+            workspace_db.RunLookup.UNREADABLE
+        )
+
+        with patch("dlt_worker.main.telemetry.add_event") as event:
+            tick = self._process(cfg)
+
+        self.run.assert_called_once()
+        ran = self.run.call_args.args[0]
+        assert ran.pending_run_id == "" and not ran.trigger_now
+        run_id = tick.pipeline_runs[cfg.id].run_id
+        assert run_id != self.RUN
+        assert self.recorder.record_pipeline_run_start.call_args.args[0] == run_id
+        assert "run.finished_check_failed" in [c.args[0] for c in event.call_args_list]
+
+    # --- transformations ---
+
+    def _t_stored(self) -> TransformationRunReport:
+        stored = _transformation_report("failed")
+        stored.run_id = "run-7"
+        return stored
+
+    def test_finished_transformation_is_not_run_again_but_reported_again(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        stored = self._t_stored()
+        self.recorder.finished_transformation_run.return_value = stored
+        self.client.get_transformation_configs.return_value = [cfg]
+        tick = main._Tick()
+
+        with caplog.at_level(logging.WARNING, logger="dlt_worker.main"):
+            main._run_due_transformations(self.client, set(), tick=tick)
+
+        self.t_run.assert_not_called()
+        self.recorder.record_transformation_run_start.assert_not_called()
+        self.client.report_transformation_run.assert_called_once_with(stored)
+        assert tick.transformation_runs == {}
         assert "Transformation run run-7 has already finished" in caplog.text
+
+    def test_finished_transformation_also_chained_runs_fresh(self) -> None:
+        """Its pipeline succeeded this tick: the chain is a run of its own,
+        not the stale Run-now's outcome."""
+        cfg = _make_tconfig(
+            trigger_now=True, pending_run_id="run-7", trigger_after_pipeline_id=P1
+        )
+        stored = self._t_stored()
+        self.recorder.finished_transformation_run.return_value = stored
+        self.client.get_transformation_configs.return_value = [cfg]
+
+        with patch.object(
+            main, "_execute_transformation", wraps=main._execute_transformation
+        ) as execute:
+            main._run_due_transformations(self.client, {P1})
+
+        execute.assert_called_once()
+        assert execute.call_args.args[3] == "chained"
+        self.t_run.assert_called_once()
+        assert self.t_run.call_args.args[0].pending_run_id == ""
+        sent = [c.args[0] for c in self.client.report_transformation_run.call_args_list]
+        assert sent[0] is stored
+        assert sent[1].run_id not in ("", "run-7") and sent[1].status == "success"
+
+    def test_kept_transformation_report_is_sent_again_instead_of_running(
+        self,
+    ) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        kept = self._t_stored()
+        main._outbox.put(
+            report_outbox.Entry(
+                report_outbox.TRANSFORMATION, kept, local=False, central=True
+            )
+        )
+        self.client.get_transformation_configs.return_value = [cfg]
+
+        main._run_due_transformations(self.client, set())
+
+        self.t_run.assert_not_called()
+        self.recorder.record_transformation_run_start.assert_not_called()
+        self.client.report_transformation_run.assert_called_once_with(kept)
+
+    def test_transformation_start_over_a_row_finished_since(self) -> None:
+        cfg = _make_tconfig(trigger_now=True, pending_run_id="run-7")
+        self.recorder.record_transformation_run_start.return_value = (
+            workspace_db.StartResult.FINISHED
+        )
+        self.client.get_transformation_configs.return_value = [cfg]
+        on_start = MagicMock()
+
+        report = main._execute_transformation(
+            cfg, datetime.now(UTC), self.client, "manual", on_start=on_start
+        )
+
+        assert report is None
+        self.t_run.assert_not_called()
+        on_start.assert_not_called()
+        self.client.report_transformation_run.assert_not_called()
+
+        # And through the phase: nothing is booked into the tick.
+        tick = main._Tick()
+        main._run_due_transformations(self.client, set(), tick=tick)
+        assert tick.transformation_runs == {}
+        self.t_run.assert_not_called()
 
 
 class _Clock:
@@ -1967,7 +2298,7 @@ class TestRunStartedAt:
         main._creds_cache.clear()
         main._uid_cache.clear()
         main._last_failure_at.clear()
-        self.recorder = MagicMock()
+        self.recorder = mock_recorder()
         main._recorder = self.recorder
         self.clock = _Clock(datetime(2026, 1, 1, 10, 0, 5, tzinfo=UTC))
         with patch("dlt_worker.main._utcnow", self.clock):
@@ -2182,7 +2513,7 @@ class TestStaleSweepNeverOverlapsARun:
     def test_sweep_only_between_ticks_on_the_loop_thread(self) -> None:
         loop_thread = threading.get_ident()
         events: list[str] = []
-        recorder = MagicMock()
+        recorder = mock_recorder()
 
         def sweep(_exclude: Any) -> tuple[list[Any], list[Any]]:
             assert threading.get_ident() == loop_thread
@@ -2260,7 +2591,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         )
 
     def test_claimed_runs_are_reported_once_each(self) -> None:
-        main._recorder = MagicMock()
+        main._recorder = mock_recorder()
         pipelines, transformations = self._claimed()
         main._recorder.claim_orphaned_runs.return_value = (pipelines, transformations)
         client = MagicMock()
@@ -2279,7 +2610,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         the API's database, that IS the API's row) — a miss costs the
         notification, or, with a standalone store, the central row's
         freshness. Retrying with sleeps would delay the first tick."""
-        main._recorder = MagicMock()
+        main._recorder = mock_recorder()
         main._recorder.claim_orphaned_runs.return_value = self._claimed()
         client = MagicMock()
         client.report_pipeline_run.return_value = False
@@ -2307,7 +2638,7 @@ class TestFinalizeOrphanedRunsAtStartup:
         notification lands the step's linked run already reads `failed`
         — never a failed step pointing at a run still `running`."""
         events: list[str] = []
-        recorder = MagicMock()
+        recorder = mock_recorder()
         recorder.claim_orphaned_runs.side_effect = lambda _exclude: (
             events.append("claim") or self._claimed()
         )
@@ -2451,7 +2782,7 @@ class TestUndeliveredFinalReports:
         self.state = tmp_path / "dlt-state"
         config.DLT_STATE_DIR = str(self.state)
         main._outbox = report_outbox.ReportOutbox.in_state_dir(str(self.state))
-        self.recorder = MagicMock()
+        self.recorder = mock_recorder()
         self.recorder.record_transformation_run_end.return_value = (
             ReportResult.TRANSIENT
         )
@@ -2482,6 +2813,7 @@ class TestUndeliveredFinalReports:
         assert client.report_transformation_run.call_count == (
             main._CENTRAL_REPORT_ATTEMPTS
         )
+        assert report is not None
         return report
 
     def test_the_outcome_survives_a_restart_and_closes_the_run(self) -> None:

@@ -71,7 +71,7 @@ src/dlt_worker/       # Application source
   dbt_results.py      # Reads target/run_results.json into the per-node report
   snapshot.py         # State-snapshot webhook — parent-side, so it can't drag dlt in
   report_outbox.py    # Final run reports not delivered yet, on the worker's volume ($DLT_STATE_DIR/..run-reports), sent again at startup and every tick (README "Undelivered final reports")
-  workspace_db.py     # Local-first run recording into the workspace Postgres database; a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
+  workspace_db.py     # Local-first run recording into the workspace Postgres database; reads a finished run back as its report (main._redeliver: a run id executes at most once, README local-first section); a column a newer migration adds (pipeline_runs.warnings) is written when present, left out when not
   api_client.py  # FairTier API HTTP client; proto3 JSON omits zero values, so read every scalar through _str/_bool/_int
 tests/                # pytest test suite
   _patching.py        # What iceberg_stream.apply() does to dlt, undone after a test; every test that loads Iceberg uses it

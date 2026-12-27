@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dlt_worker import config, main, report_outbox
+from dlt_worker import config, main, report_outbox, workspace_db
 from dlt_worker.api_client import (
     PipelineConfig,
     PipelineRunReport,
@@ -39,6 +39,7 @@ from tests.test_main import (
     _Clock,
     _make_tconfig,
     _write_pipeline_yaml,
+    mock_recorder,
 )
 
 
@@ -305,7 +306,7 @@ class TestRunWorkflows:
         when a later report leaves it empty)."""
         _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
         order: list[str] = []
-        recorder = MagicMock()
+        recorder = mock_recorder()
         recorder.record_pipeline_run_start.side_effect = lambda run_id, *_: (
             order.append(f"local {run_id}")
         )
@@ -734,6 +735,66 @@ class TestRunWorkflows:
         self.t_run.assert_called_once()
         assert rec.sent[-1].step_runs[1].transformation_run_id == "t-pend"
 
+    def test_step_on_a_finished_pending_run_runs_fresh(self) -> None:
+        """The transformation's served Run-now id already ran here (its final
+        report still in the outbox: the tick's flush missed the API). Its
+        report is sent again, which satisfies the Run-now; the step is a run
+        of its own on this tick's data, under a fresh id, not the old run's
+        outcome. The transformation phase then runs nothing more."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        t1 = _make_tconfig(trigger_now=True, pending_run_id="t-pend")
+        kept = _t_report(t1, "failed")
+        kept.run_id = "t-pend"
+        main._outbox.put(
+            Entry(report_outbox.TRANSFORMATION, kept, local=False, central=True)
+        )
+        rec = _Recorder([_wf(trigger_now=True)])
+        # The flush at the tick's start misses, the resend and the step land.
+        rec.client.report_transformation_run.side_effect = [False, True, True]
+
+        self._tick(rec, transformations=[t1])
+
+        self.t_run.assert_called_once()
+        assert self.t_run.call_args.args[0].pending_run_id == ""
+        sent = [c.args[0] for c in rec.client.report_transformation_run.call_args_list]
+        assert sent[0] is kept and sent[1] is kept
+        fresh = sent[2]
+        assert fresh.run_id not in ("", "t-pend") and fresh.status == "success"
+        assert len(main._outbox) == 0
+        final = rec.sent[-1]
+        assert final.status == "success"
+        assert final.step_runs[1].transformation_run_id == fresh.run_id
+
+    def test_step_whose_run_finished_in_between_runs_fresh(self) -> None:
+        """The start write finds the transformation's row finished after the
+        check found it not (another writer in between): the step does not
+        take that outcome; it runs under a fresh id."""
+        _write_pipeline_yaml(self.checkout, "orders.yaml", P1, schedule=None)
+        recorder = mock_recorder()
+        recorder.record_transformation_run_start.side_effect = [
+            workspace_db.StartResult.FINISHED,
+            workspace_db.StartResult.RECORDED,
+        ]
+        main._recorder = recorder
+        try:
+            rec = _Recorder([_wf(trigger_now=True)])
+            self._tick(
+                rec,
+                transformations=[
+                    _make_tconfig(trigger_now=True, pending_run_id="t-pend")
+                ],
+            )
+        finally:
+            main._recorder = None
+
+        self.t_run.assert_called_once()
+        assert self.t_run.call_args.args[0].pending_run_id == ""
+        starts = recorder.record_transformation_run_start.call_args_list
+        assert starts[0].args[0] == "t-pend" and starts[1].args[0] != "t-pend"
+        final = rec.sent[-1]
+        assert final.status == "success"
+        assert final.step_runs[1].transformation_run_id == starts[1].args[0]
+
     def test_workflow_pipeline_success_chains_its_transformations(self) -> None:
         """trigger_after_pipeline still fires for a pipeline a workflow ran
         (when the chained transformation is not itself a step)."""
@@ -947,7 +1008,7 @@ class TestWorkflowTimes:
         main._uid_cache.clear()
         main._last_failure_at.clear()
         main._workflow_started_at.clear()
-        self.recorder = MagicMock()
+        self.recorder = mock_recorder()
         main._recorder = self.recorder
         self.clock = _Clock(self.TICK)
 
@@ -1099,7 +1160,7 @@ class TestFinalizeOrphanedWorkflowRuns:
         )
 
     def test_orphans_are_reported_failed(self) -> None:
-        main._recorder = MagicMock()
+        main._recorder = mock_recorder()
         main._recorder.orphaned_workflow_runs.return_value = [
             self._orphan(),
             self._orphan("r2", "w2"),
@@ -1121,7 +1182,7 @@ class TestFinalizeOrphanedWorkflowRuns:
         notification. The report waits in the outbox (which also holds
         the workflow back) and, should it never land, the API's own stuck-run
         sweep fails the run and notifies."""
-        main._recorder = MagicMock()
+        main._recorder = mock_recorder()
         orphan = self._orphan()
         main._recorder.orphaned_workflow_runs.return_value = [orphan]
         client = MagicMock()
@@ -1134,7 +1195,7 @@ class TestFinalizeOrphanedWorkflowRuns:
         assert (entry.report, entry.attempts) == (orphan, 1)
 
     def test_a_rejected_orphan_is_dropped(self) -> None:
-        main._recorder = MagicMock()
+        main._recorder = mock_recorder()
         main._recorder.orphaned_workflow_runs.return_value = [self._orphan()]
         client = MagicMock()
         client.report_workflow_run.return_value = ReportResult.REJECTED

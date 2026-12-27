@@ -15,10 +15,9 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from croniter import croniter
-from opentelemetry.trace import Span
 
 from dlt_worker import config, iceberg_stream, report_outbox, telemetry, workspace_db
 from dlt_worker.api_client import (
@@ -464,29 +463,160 @@ def _poll_and_run(client: APIClient) -> None:
     _run_due_transformations(client, tick.succeeded, transformations, tick)
 
 
-def _note_finished_start(
-    result: workspace_db.StartResult, kind: str, run_id: str, span: Span
-) -> bool:
-    """Log a start write the workspace database refused because the run's row
-    has already finished (workspace_db._FINISHED); True when it was.
+class _PipelineRun(NamedTuple):
+    """What ``_execute_pipeline`` did with one run id."""
 
-    Not an error: the row keeps its outcome, as workspace-api keeps it for a
-    late "running" report, and the run goes ahead. Its final report lands as
-    any final report does, over the finished row. The caller then sends no
-    central "running" mark either: a workspace-api older than 0.86.0 would
-    write it over the same row (on a box the database is shared).
+    report: PipelineRunReport | None
+    run_id: str
+    # False: the start write found the row finished after _served_run had
+    # found it not (another writer in between: workspace-api's archive of a
+    # deleted pipeline fails its pending runs) and nothing was run; the next
+    # tick's _served_run deals with the id.
+    executed: bool = True
+
+
+# Run ids already logged as not run again (_finished_here): a report the API
+# keeps refusing, or an orphan waiting for the sweep, comes round every tick
+# and says so once.
+_redelivery_logged: set[str] = set()
+
+
+def _first_notice(kind: str, run_id: str) -> bool:
+    key = f"{kind}-{run_id}"
+    first = key not in _redelivery_logged
+    if len(_redelivery_logged) >= 10_000:
+        _redelivery_logged.clear()
+    _redelivery_logged.add(key)
+    return first
+
+
+def _served_run[C: (PipelineConfig, TransformationConfig)](
+    kind: str, cfg: C, client: APIClient, *, also_due: bool
+) -> C | None:
+    """The config to run a due pipeline or transformation with, or None when
+    nothing runs this tick.
+
+    A run id executes at most once per worker database. A served Run-now id
+    that has already finished here (_finished_here) is not run: its report is
+    sent again, and that satisfies the Run-now. When the config was due for
+    another reason as well (``also_due``: its cron, a chain, a workflow
+    step), that reason gets a run of its own under a fresh id: the old run's
+    outcome is not this tick's. An id the workspace database cannot be asked
+    about is handled the same way and comes round next tick, so a database
+    outage cannot run it twice either.
     """
-    if result is not workspace_db.StartResult.FINISHED:
+    if not cfg.pending_run_id:
+        return cfg
+    if _finished_here(kind, cfg.pending_run_id, cfg, client) is False:
+        return cfg
+    if not also_due:
+        return None
+    return replace(cfg, trigger_now=False, pending_run_id="")
+
+
+def _finished_here(
+    kind: str,
+    run_id: str,
+    cfg: PipelineConfig | TransformationConfig,
+    client: APIClient,
+) -> bool | None:
+    """Whether a served run id has already run in this worker's stores: True
+    when it finished (its final report is then sent again), False when it
+    has not started here, None when it must wait (logged): its row is
+    ``running`` (an orphan the startup claim or the stale-run sweep fails and
+    reports — never run twice), or the workspace database cannot be read."""
+    kept = _outbox.get(kind, run_id)
+    if kept is not None:
+        _redeliver(kind, run_id, kept.report, "outbox", client)
+        return True
+    if _recorder is None:
         return False
-    span.add_event("workspace_db.run_already_finished")
+    if isinstance(cfg, PipelineConfig):
+        found = _recorder.finished_pipeline_run(run_id, cfg.dlt_name)
+    else:
+        found = _recorder.finished_transformation_run(run_id)
+    if found is workspace_db.RunLookup.NOT_FINISHED:
+        return False
+    if found is workspace_db.RunLookup.STARTED:
+        telemetry.add_event("run.already_started", {telemetry.ATTR_RUN_ID: run_id})
+        logger.log(
+            logging.WARNING if _first_notice(kind, run_id) else logging.DEBUG,
+            "%s run %s was started here and never recorded its end — not"
+            " running it again; the stale-run sweep fails and reports it",
+            kind.capitalize(),
+            run_id,
+        )
+        return None
+    if found is workspace_db.RunLookup.UNREADABLE:
+        telemetry.add_event(
+            "run.finished_check_failed", {telemetry.ATTR_RUN_ID: run_id}
+        )
+        logger.log(
+            logging.WARNING if _first_notice(kind, run_id) else logging.DEBUG,
+            "%s run %s: could not ask the workspace database whether it has"
+            " already run — not running it this tick",
+            kind.capitalize(),
+            run_id,
+        )
+        return None
+    _redeliver(kind, run_id, found, "workspace_db", client)
+    return True
+
+
+def _finished_meanwhile(kind: str, run_id: str) -> None:
+    """The start write found the row finished although _served_run had just
+    found it not: something else wrote it in between (workspace-api's
+    archive of a deleted pipeline fails its pending runs). Nothing runs and
+    nothing is sent or booked; the next tick's _served_run deals with the id
+    if it is served again."""
+    telemetry.add_event("run.finished_meanwhile", {telemetry.ATTR_RUN_ID: run_id})
     logger.warning(
-        "%s run %s has already finished in the workspace database; its"
-        " running mark is not written over it (the run goes ahead, and its"
-        " final report replaces the recorded outcome)",
+        "%s run %s finished in the workspace database just before it was to"
+        " start — not running it",
         kind.capitalize(),
         run_id,
     )
-    return True
+
+
+def _redeliver(
+    kind: str,
+    run_id: str,
+    report: report_outbox.Report,
+    source: str,
+    client: APIClient,
+) -> None:
+    """Send the final report of a run that has already finished, instead of
+    running it again.
+
+    workspace-api can serve an id as pending that this worker has already
+    run: with a standalone database, the run finished here but its final
+    report never reached the API (still in the outbox, or dropped from it),
+    and the API's row still reads pending. Running it again would load an
+    append pipeline's rows twice. What the API is missing is the outcome, so
+    that is what goes out: the outbox's entry when it still holds one
+    (``source`` "outbox", with whatever local write it still owes), else the
+    report rebuilt from the finished row ("workspace_db"). The API takes a
+    final report over its pending row and announces the outcome once, so the
+    id stops being served. One attempt here, besides the tick's flush of an
+    outbox entry: a miss stays in the outbox for the next flush.
+    """
+    telemetry.add_event(
+        "run.already_finished",
+        {telemetry.ATTR_RUN_ID: run_id, "dlt_worker.redelivered_from": source},
+    )
+    logger.log(
+        logging.WARNING if _first_notice(kind, run_id) else logging.DEBUG,
+        "%s run %s has already finished (%s, per the %s) — not running it"
+        " again; sending its final report again",
+        kind.capitalize(),
+        run_id,
+        report.status,
+        "kept final report" if source == "outbox" else "workspace database",
+    )
+    entry = _outbox.get(kind, run_id) or Entry(kind, report, local=False, central=True)
+    # Owed or not: the API serving the id as pending says it lacks it.
+    entry.central = True
+    _deliver_final(entry, client, attempts=1)
 
 
 def _execute_pipeline(
@@ -495,8 +625,13 @@ def _execute_pipeline(
     client: APIClient,
     trigger: str | None = None,
     on_start: Callable[[str], None] | None = None,
-) -> tuple[PipelineRunReport | None, str]:
+) -> _PipelineRun:
     """Run one due pipeline; returns its final report and run id.
+
+    Callers ask _served_run first, so a served id that has finished here
+    never gets this far; the start write still refuses one that finished
+    in between (_finished_meanwhile), which is then not run either
+    (``executed=False``).
 
     ``on_start`` is called with the run id once the run is recorded (the
     local row, when local-first) and before it executes — a workflow step
@@ -535,12 +670,13 @@ def _execute_pipeline(
             telemetry.ATTR_RUN_ID: local_run_id,
         },
     ) as span:
-        finished = False
         if _recorder:
             started_row = _recorder.record_pipeline_run_start(
                 local_run_id, cfg.id, run_started_at
             )
-            finished = _note_finished_start(started_row, "pipeline", local_run_id, span)
+            if started_row is workspace_db.StartResult.FINISHED:
+                _finished_meanwhile("pipeline", local_run_id)
+                return _PipelineRun(None, local_run_id, False)
         if on_start is not None:
             on_start(local_run_id)
 
@@ -548,9 +684,8 @@ def _execute_pipeline(
         # stops showing it as queued. Only triggered runs: a scheduled run has
         # no row on the API side yet, and the final report creates it.
         # A failure here needs no fallback — the final report carries the same
-        # id and is an upsert, so the row converges either way. Not over a
-        # finished row (_note_finished_start).
-        if cfg.pending_run_id and not finished:
+        # id and is an upsert, so the row converges either way.
+        if cfg.pending_run_id:
             ok = client.report_pipeline_run(
                 PipelineRunReport(
                     pipeline_id=cfg.id,
@@ -584,7 +719,7 @@ def _execute_pipeline(
             telemetry.record_pipeline_run(
                 cfg, report, time.monotonic() - started, trigger
             )
-    return report, local_run_id
+    return _PipelineRun(report, local_run_id)
 
 
 def _run_due_pipelines(client: APIClient, tick: _Tick | None = None) -> set[str]:
@@ -954,8 +1089,19 @@ def _process_file_pipeline(
         )
         return
 
-    report, run_id = _execute_pipeline(cfg, now, client)
-    _record_pipeline_outcome(cfg, report, run_id, tick)
+    served = _served_run(
+        report_outbox.PIPELINE,
+        cfg,
+        client,
+        also_due=_should_run(replace(cfg, trigger_now=False), now),
+    )
+    if served is None:
+        # A Run-now that already ran (its report sent again; its own tick
+        # booked it), or one that cannot be checked yet (the next tick).
+        return
+    run = _execute_pipeline(served, now, client)
+    if run.executed:
+        _record_pipeline_outcome(served, run.report, run.run_id, tick)
 
 
 _CREDENTIAL_SKIP_REASONS = {
@@ -1063,9 +1209,20 @@ def _run_due_transformations(
             if not (due or chained):
                 continue
             ran.add(cfg.id)
-            trigger = "manual" if cfg.trigger_now else "schedule" if due else "chained"
-            report = _execute_transformation(cfg, now, client, trigger)
-            if tick is not None:
+            served = _served_run(
+                report_outbox.TRANSFORMATION,
+                cfg,
+                client,
+                also_due=chained or _should_run(replace(cfg, trigger_now=False), now),
+            )
+            if served is None:
+                continue
+            due = _should_run(served, now)
+            trigger = (
+                "manual" if served.trigger_now else "schedule" if due else "chained"
+            )
+            report = _execute_transformation(served, now, client, trigger)
+            if tick is not None and report is not None:
                 tick.transformation_runs[cfg.id] = _transformation_outcome(report)
         except Exception as exc:
             _tick_error(cfg.name, exc)
@@ -1091,11 +1248,13 @@ def _execute_transformation(
     client: APIClient,
     trigger: str,
     on_start: Callable[[str], None] | None = None,
-) -> TransformationRunReport:
+) -> TransformationRunReport | None:
     """Run one transformation, record it locally first, report it centrally.
 
     The one code path for a standalone run and a workflow step alike.
-    ``on_start`` as for ``_execute_pipeline``.
+    ``on_start`` as for ``_execute_pipeline``, and as there callers ask
+    _served_run first; a run the start write finds finished all the same
+    (_finished_meanwhile) is not run, and None is returned.
 
     ``now`` is the schedule baseline (it backs ``_last_failure_at``), as for
     ``_execute_pipeline``; the run stamps its own start, because
@@ -1124,7 +1283,9 @@ def _execute_transformation(
             started_row = _recorder.record_transformation_run_start(
                 local_run_id, cfg.id, run_started_at
             )
-            _note_finished_start(started_row, "transformation", local_run_id, span)
+            if started_row is workspace_db.StartResult.FINISHED:
+                _finished_meanwhile("transformation", local_run_id)
+                return None
         if on_start is not None:
             on_start(local_run_id)
 
@@ -1628,10 +1789,11 @@ def _run_pipeline_step(
         step_run.pipeline_run_id = run_id
         announce()
 
-    report, run_id = _execute_pipeline(
+    report, run_id, executed = _execute_pipeline(
         cfg, tick.now, client, trigger="workflow", on_start=started
     )
-    _record_pipeline_outcome(cfg, report, run_id, tick)
+    if executed:
+        _record_pipeline_outcome(cfg, report, run_id, tick)
     step_run.pipeline_run_id = run_id
     if report is not None and report.status == "success":
         step_run.status = "success"
@@ -1673,9 +1835,24 @@ def _run_transformation_step(
         step_run.transformation_run_id = run_id
         announce()
 
+    # A queued Run-now that already ran here is satisfied by sending its
+    # report again; the step is still a run of its own, under a fresh id.
+    served = _served_run(report_outbox.TRANSFORMATION, cfg, client, also_due=True)
+    assert served is not None  # never None with also_due
     report = _execute_transformation(
-        cfg, tick.now, client, "workflow", on_start=started
+        served, tick.now, client, "workflow", on_start=started
     )
+    if report is None:
+        # Its served id finished between the check and the start write
+        # (_finished_meanwhile): the step is still a run of its own.
+        report = _execute_transformation(
+            replace(served, trigger_now=False, pending_run_id=""),
+            tick.now,
+            client,
+            "workflow",
+            on_start=started,
+        )
+        assert report is not None  # a fresh id: never finished
     tick.transformation_runs[cfg.id] = _transformation_outcome(report)
     step_run.transformation_run_id = report.run_id
     if report.status == "success":
