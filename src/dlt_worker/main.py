@@ -142,11 +142,17 @@ _workflow_started_at: dict[str, datetime] = {}
 # memory until run() opens the one on the worker's volume.
 _outbox = ReportOutbox()
 # A workflow whose last run's final report is still undelivered is held back
-# — the server may still show that run pending, and running now could run
-# one Run-now twice — but only for this many failed attempts: a report the
-# API keeps failing must not stop the workflow for good. The report itself
-# is still sent until it lands.
+# — the server may still show that run pending — but only for this many
+# failed attempts: a report the API keeps failing must not stop the workflow
+# for good. The report itself is still sent until it lands, and the served
+# id of that run is never run again however long it takes (_served_workflow).
 _WORKFLOW_REPORT_MAX_ATTEMPTS = 10
+# How long a served Run-now id may wait on its own record, as the outbox
+# holds a workflow back: this many ticks whose workspace database could not
+# say whether the id has run, or this many resends of its final report the
+# API refused for good. Then the id is given up (_give_up): reported failed
+# once, with the reason, and never run.
+_SERVED_RUN_MAX_ATTEMPTS = _WORKFLOW_REPORT_MAX_ATTEMPTS
 
 
 @dataclass
@@ -507,50 +513,175 @@ def _served_run[C: (PipelineConfig, TransformationConfig)](
     """
     if not cfg.pending_run_id:
         return cfg
-    if _finished_here(kind, cfg.pending_run_id, cfg, client) is False:
+    run_id = cfg.pending_run_id
+    if isinstance(cfg, PipelineConfig):
+        pipeline = cfg
+
+        def lookup(r: workspace_db.WorkspaceRecorder) -> _Lookup:
+            return r.finished_pipeline_run(run_id, pipeline.dlt_name)
+
+        def failure(reason: str) -> report_outbox.Report:
+            return PipelineRunReport(
+                pipeline_id=pipeline.id,
+                status="failed",
+                started_at="",
+                completed_at=_iso_now(),
+                error_message=reason,
+                run_id=run_id,
+                dlt_name=pipeline.dlt_name,
+            )
+    else:
+        transformation = cfg
+
+        def lookup(r: workspace_db.WorkspaceRecorder) -> _Lookup:
+            return r.finished_transformation_run(run_id)
+
+        def failure(reason: str) -> report_outbox.Report:
+            return TransformationRunReport(
+                transformation_id=transformation.id,
+                status="failed",
+                started_at="",
+                completed_at=_iso_now(),
+                error_message=reason,
+                run_id=run_id,
+            )
+
+    if _finished_here(kind, run_id, lookup, failure, client) is False:
         return cfg
     if not also_due:
         return None
     return replace(cfg, trigger_now=False, pending_run_id="")
 
 
+def _served_workflow(wf: WorkflowConfig, client: APIClient) -> WorkflowConfig:
+    """The workflow config to judge due and run, under the same rule as
+    _served_run: a served Run-now id that has already finished here is not
+    run again — its final report is sent again — and one still ``running``
+    or unknown waits. The config comes back without that Run-now then, so
+    only its cron can make it due this tick, under a fresh id."""
+    if not wf.pending_run_id:
+        return wf
+    run_id = wf.pending_run_id
+
+    def lookup(r: workspace_db.WorkspaceRecorder) -> _Lookup:
+        return r.finished_workflow_run(run_id)
+
+    def failure(reason: str) -> report_outbox.Report:
+        return WorkflowRunReport(
+            run_id=run_id,
+            workflow_id=wf.id,
+            status="failed",
+            trigger="manual",
+            started_at="",
+            completed_at=_iso_now(),
+            error_message=reason,
+            step_runs=[
+                WorkflowStepRunReport(
+                    position=s.position,
+                    kind=s.kind,
+                    ref_id=s.ref_id,
+                    name=s.name,
+                    status="skipped",
+                )
+                for s in wf.steps
+            ],
+        )
+
+    if _finished_here(report_outbox.WORKFLOW, run_id, lookup, failure, client) is False:
+        return wf
+    return replace(wf, trigger_now=False, pending_run_id="")
+
+
+type _Lookup = report_outbox.Report | workspace_db.RunLookup
+
+
+@dataclass
+class _ServedWait:
+    """How long a served id has waited on its own record (_finished_here)."""
+
+    # Ticks whose workspace database could not say whether it has run.
+    unreadable: int = 0
+    # Resends of its final report the API refused for good.
+    rejected: int = 0
+    # Reported failed once (_give_up): not run, not sent again.
+    given_up: bool = False
+
+
+# By "<kind>-<run id>"; in memory, so a restart starts the count again (the
+# id still never runs: the outbox or the database still answers for it).
+_served_waits: dict[str, _ServedWait] = {}
+
+
+def _served_wait(kind: str, run_id: str) -> _ServedWait:
+    key = f"{kind}-{run_id}"
+    wait = _served_waits.get(key)
+    if wait is None:
+        if len(_served_waits) >= 10_000:
+            _served_waits.clear()
+        wait = _served_waits[key] = _ServedWait()
+    return wait
+
+
 def _finished_here(
     kind: str,
     run_id: str,
-    cfg: PipelineConfig | TransformationConfig,
+    lookup: Callable[[workspace_db.WorkspaceRecorder], _Lookup],
+    failure: Callable[[str], report_outbox.Report],
     client: APIClient,
 ) -> bool | None:
     """Whether a served run id has already run in this worker's stores: True
-    when it finished (its final report is then sent again), False when it
-    has not started here, None when it must wait (logged): its row is
-    ``running`` (an orphan the startup claim or the stale-run sweep fails and
-    reports — never run twice), or the workspace database cannot be read."""
+    when it finished (its final report is then sent again) or was given up,
+    False when it has not started here, None when it must wait (logged): its
+    row is ``running`` (an orphan the startup claim or a sweep fails and
+    reports — never run twice), or the workspace database cannot be read.
+
+    ``lookup`` reads the id's row; ``failure`` builds the report that fails
+    the id with a reason, for when its wait is over (_give_up).
+    """
+    wait = _served_waits.get(f"{kind}-{run_id}")
+    if wait is not None and wait.given_up:
+        # Its failure report, if still kept, goes out with the tick's flush.
+        logger.debug("%s run %s was given up — not running it", kind, run_id)
+        return True
     kept = _outbox.get(kind, run_id)
     if kept is not None:
-        _redeliver(kind, run_id, kept.report, "outbox", client)
+        _redeliver(kind, run_id, kept.report, "outbox", client, failure)
         return True
     if _recorder is None:
+        if wait is not None and wait.rejected:
+            # Its report was sent again and refused, and dropped from the
+            # outbox: nothing left to rebuild it from, and it has run.
+            _give_up(kind, run_id, failure, _REJECTED_REASON % wait.rejected, client)
+            return True
         return False
-    if isinstance(cfg, PipelineConfig):
-        found = _recorder.finished_pipeline_run(run_id, cfg.dlt_name)
-    else:
-        found = _recorder.finished_transformation_run(run_id)
+    found = lookup(_recorder)
     if found is workspace_db.RunLookup.NOT_FINISHED:
+        _served_waits.pop(f"{kind}-{run_id}", None)
         return False
     if found is workspace_db.RunLookup.STARTED:
         telemetry.add_event("run.already_started", {telemetry.ATTR_RUN_ID: run_id})
         logger.log(
             logging.WARNING if _first_notice(kind, run_id) else logging.DEBUG,
             "%s run %s was started here and never recorded its end — not"
-            " running it again; the stale-run sweep fails and reports it",
+            " running it again; %s",
             kind.capitalize(),
             run_id,
+            "the startup claim or workspace-api's stuck-run sweep fails it"
+            if kind == report_outbox.WORKFLOW
+            else "the stale-run sweep fails and reports it",
         )
         return None
     if found is workspace_db.RunLookup.UNREADABLE:
+        wait = _served_wait(kind, run_id)
+        wait.unreadable += 1
         telemetry.add_event(
             "run.finished_check_failed", {telemetry.ATTR_RUN_ID: run_id}
         )
+        if wait.unreadable >= _SERVED_RUN_MAX_ATTEMPTS:
+            _give_up(
+                kind, run_id, failure, _UNREADABLE_REASON % wait.unreadable, client
+            )
+            return True
         logger.log(
             logging.WARNING if _first_notice(kind, run_id) else logging.DEBUG,
             "%s run %s: could not ask the workspace database whether it has"
@@ -559,7 +690,7 @@ def _finished_here(
             run_id,
         )
         return None
-    _redeliver(kind, run_id, found, "workspace_db", client)
+    _redeliver(kind, run_id, found, "workspace_db", client, failure)
     return True
 
 
@@ -578,12 +709,23 @@ def _finished_meanwhile(kind: str, run_id: str) -> None:
     )
 
 
+_UNREADABLE_REASON = (
+    "not run: the workspace database could not say whether this run had"
+    " already run on this worker (asked %d times) — start it again"
+)
+_REJECTED_REASON = (
+    "not run again: it had already finished on this worker, but workspace-api"
+    " refused its final report %d times"
+)
+
+
 def _redeliver(
     kind: str,
     run_id: str,
     report: report_outbox.Report,
     source: str,
     client: APIClient,
+    failure: Callable[[str], report_outbox.Report],
 ) -> None:
     """Send the final report of a run that has already finished, instead of
     running it again.
@@ -598,7 +740,9 @@ def _redeliver(
     report rebuilt from the finished row ("workspace_db"). The API takes a
     final report over its pending row and announces the outcome once, so the
     id stops being served. One attempt here, besides the tick's flush of an
-    outbox entry: a miss stays in the outbox for the next flush.
+    outbox entry: a miss stays in the outbox for the next flush. A report
+    the API refuses for good comes back rebuilt every tick it is served, so
+    after _SERVED_RUN_MAX_ATTEMPTS refusals the id is given up (_give_up).
     """
     telemetry.add_event(
         "run.already_finished",
@@ -616,7 +760,58 @@ def _redeliver(
     entry = _outbox.get(kind, run_id) or Entry(kind, report, local=False, central=True)
     # Owed or not: the API serving the id as pending says it lacks it.
     entry.central = True
-    _deliver_final(entry, client, attempts=1)
+    _, central = _deliver_final(entry, client, attempts=1)
+    if central is ReportResult.DELIVERED:
+        _served_waits.pop(f"{kind}-{run_id}", None)
+    elif central is ReportResult.REJECTED:
+        wait = _served_wait(kind, run_id)
+        if wait.given_up:
+            return
+        wait.rejected += 1
+        if wait.rejected >= _SERVED_RUN_MAX_ATTEMPTS:
+            _give_up(kind, run_id, failure, _REJECTED_REASON % wait.rejected, client)
+
+
+def _give_up(
+    kind: str,
+    run_id: str,
+    failure: Callable[[str], report_outbox.Report],
+    reason: str,
+    client: APIClient,
+) -> None:
+    """End a served id's wait: report it failed with ``reason``, once, and
+    never run it.
+
+    Central only: the workspace database's row (if any) is left as it is —
+    it may hold the run's real outcome, which a "failed" end write would
+    overwrite. The report goes through the outbox like any final report, so
+    a miss is sent again until it lands or is refused; the API takes it over
+    its pending row and stops serving the id. Refused too, the id is not
+    sent again or run in this process (``given_up``).
+    """
+    _served_wait(kind, run_id).given_up = True
+    telemetry.add_event(
+        "run.given_up",
+        {telemetry.ATTR_RUN_ID: run_id, "dlt_worker.reason": reason},
+    )
+    logger.error(
+        "%s run %s: giving up on it — %s; reporting it failed, never running it",
+        kind.capitalize(),
+        run_id,
+        reason,
+    )
+    report = failure(reason)
+    kept = _outbox.get(kind, run_id)
+    if kept is not None and kept.local:
+        # The refused report still owes its local write, and keeps it: the
+        # failure, under the same key, is tried once and not kept.
+        kept.central = False
+        _outbox.save(kept)
+        _report_run_central(
+            lambda: _send_report(client, report), f"{kind} run {run_id}", 1
+        )
+        return
+    _deliver_final(Entry(kind, report, local=False, central=True), client, attempts=1)
 
 
 def _execute_pipeline(
@@ -1498,7 +1693,14 @@ def _run_due_workflows(
                     wf.name,
                 )
                 continue
-            trigger = _workflow_due(wf, _utcnow())
+            now = _utcnow()
+            trigger = _workflow_due(wf, now)
+            if trigger == "manual" and wf.pending_run_id:
+                # A served id runs at most once here, however long its
+                # report takes to land (_served_workflow).
+                served = _served_workflow(wf, client)
+                if served is not wf:
+                    wf, trigger = served, _workflow_due(served, now)
             if trigger is None:
                 continue
             _execute_workflow(wf, trigger, tick, transformations_by_id, client)
@@ -1559,7 +1761,12 @@ def _execute_workflow(
     transformations_by_id: dict[str, TransformationConfig],
     client: APIClient,
 ) -> WorkflowRunReport:
-    """Run one due workflow to its end and report it."""
+    """Run one due workflow to its end and report it.
+
+    Callers ask _served_workflow first, so a served id that has already run
+    here (its final report in the outbox, or its row finished in the
+    workspace database) never gets this far.
+    """
     # The pending id is the run the person queued; reporting it as running
     # is also what clears trigger_now server-side.
     run_id = wf.pending_run_id or str(uuid.uuid4())
