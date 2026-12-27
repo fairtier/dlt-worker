@@ -141,6 +141,82 @@ class TestWrites:
         assert "INSERT INTO pipeline_runs" in query
         assert params == ("run-1", "p1", started)
 
+    def test_run_starts_never_reopen_a_finished_row(self) -> None:
+        """Every start upsert (pipeline, its old-schema form, transformation)
+        updates only a row that has not finished: workspace-api's terminal
+        set, success and failed."""
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        old = OldSchemaConnection()
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=old):
+            self.recorder.record_pipeline_run_start("run-1", "p1", started)
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_transformation_run_start("run-2", "t1", started)
+        queries = [q for q, _ in old.executed] + [q for q, _ in self.conn.executed]
+        assert len(queries) == 3
+        guards = [
+            "WHERE NOT pipeline_runs.status IN ('success', 'failed')",
+            "WHERE NOT pipeline_runs.status IN ('success', 'failed')",
+            "WHERE NOT transformation_runs.status IN ('success', 'failed')",
+        ]
+        for query, guard in zip(queries, guards, strict=True):
+            assert " ".join(query.split()).endswith(guard)
+
+    def test_end_writes_carry_the_reports_start(self) -> None:
+        """A start refused over a finished row left the last attempt's
+        started_at; the end write puts this run's there (the row's own when
+        the report has none)."""
+        old = OldSchemaConnection()
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=old):
+            self.recorder.record_pipeline_run_end("run-1", _pipeline_report())
+        with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
+            self.recorder.record_transformation_run_end(
+                "run-2", _transformation_report()
+            )
+        queries = ["".join(q.split()) for q, _ in old.executed + self.conn.executed]
+        assert len(queries) == 3
+        for query, table in zip(
+            queries,
+            ["pipeline_runs", "pipeline_runs", "transformation_runs"],
+            strict=True,
+        ):
+            assert (
+                f"started_at=COALESCE(EXCLUDED.started_at,{table}.started_at)" in query
+            )
+
+    @pytest.mark.parametrize(
+        ("rowcount", "expected"),
+        [
+            (1, workspace_db.StartResult.RECORDED),
+            (0, workspace_db.StartResult.FINISHED),
+        ],
+    )
+    def test_run_start_says_whether_the_row_had_finished(
+        self, rowcount: int, expected: workspace_db.StartResult
+    ) -> None:
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        for record in (
+            self.recorder.record_pipeline_run_start,
+            self.recorder.record_transformation_run_start,
+        ):
+            conn = FakeConnection(rowcount=rowcount)
+            with patch("dlt_worker.workspace_db.psycopg.connect", return_value=conn):
+                assert record("run-1", "x1", started) is expected
+
+    def test_run_start_on_a_db_error_is_failed(self) -> None:
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch(
+            "dlt_worker.workspace_db.psycopg.connect",
+            side_effect=psycopg.OperationalError("down"),
+        ):
+            assert (
+                self.recorder.record_pipeline_run_start("run-1", "p1", started)
+                is workspace_db.StartResult.FAILED
+            )
+            assert (
+                self.recorder.record_transformation_run_start("run-1", "t1", started)
+                is workspace_db.StartResult.FAILED
+            )
+
     def test_pipeline_run_end_upserts_full_row(self) -> None:
         report = _pipeline_report("failed")
         with patch("dlt_worker.workspace_db.psycopg.connect", return_value=self.conn):
