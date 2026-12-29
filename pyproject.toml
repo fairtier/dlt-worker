@@ -15,7 +15,11 @@ dependencies = [
     # Exactly: the merge (iceberg_merge.py) is built on PyIceberg's private
     # reader, writer and projection helpers. A bump re-runs the merge tests and
     # scripts/pg-merge-bench before it ships.
-    "pyiceberg[pyarrow]==0.12.0",
+    # pyiceberg-core (PyIceberg's partition transforms) comes in through dlt's
+    # pyiceberg extra with no upper bound; the extra here adds PyIceberg's own
+    # bound, the releases it was built against (0.12.0: >=0.10.1,<0.11.0).
+    # It moves with the pyiceberg pin, so there is nothing to lift by hand.
+    "pyiceberg[pyarrow,pyiceberg-core]==0.12.0",
     "requests>=2.32",
     "croniter>=6.0",
     # 2.x only: _stream_batches streams through a relation (con.sql()), which
