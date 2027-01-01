@@ -195,24 +195,40 @@ workspace-api's schema requires: a file without it, or with another value
 schedule. A blank `schedule` is none.
 
 **A schedule is held to workspace-api's cron rule, not croniter's** (0.40.0,
-`cron_schedule.py`): five fields of `*`, values, ranges, lists and steps, month
-and weekday names in any case. croniter also reads `@daily`, a seconds or year
-field, `L`, `#` and `?`, all of which workspace-api refuses, so a file it
-refused for its schedule used to run here anyway. The rule is the `schedule`
-pattern of the vendored pipeline schema, plus the one check a pattern cannot
-state (a range that runs backwards, `6-2`); a value workspace-api reads and
-croniter does not (`+5`) reaches croniter as the plain number, a range whose ends are one value (`3-3`, `nov-11`), which croniter reads as `*`, as that value, and a field of `*/1` as `*`. Two restricted day fields match on either. Since
-croniter 8 that includes a day field written to cover every value: `0 0 */5 * 0-6`
-fires every day, as the Console's preview shows it (standard cron, and croniter 7,
-fire it on days 1, 6, 11, ...). A field of `*/1` stays `*`, so `0 0 */3 * */1` is
-every third day. One form still runs differently from the preview: a day field
-that is a list holding a bare `*` (`*,5`) is read as `*` here, as cron reads it,
-and as restricted by the Console (`0 0 */3 * *,1` runs every third day; the
-preview shows every day). A pipeline file
-with another schedule is skipped as broken; a transformation's or workflow's
-from the API is not due, with a warning (the API stores only what the rule
-takes since workspace-api 0.78.0; a row saved before that with a croniter-only
-schedule stops firing until it is saved again).
+`cron_schedule.py`): five fields, each a bare `*` or a list of `*/N`, values and
+ranges with an optional `/N`, month and weekday names in any case
+(workspace-api's README, "One schedule rule"). croniter also reads `@daily`, a
+seconds or year field, `L`, `#` and `?`, all of which workspace-api refuses, so a
+file it refused for its schedule used to run here anyway. The rule is the
+`schedule` pattern of the vendored pipeline schema, plus the one check a pattern
+cannot state (a range that runs backwards, `6-2`). The worker refuses what the
+rule refuses and never reads a refused form its own way; what croniter reads
+otherwise than the rule means reaches it in the rule's meaning: a number with
+leading zeros as the plain number, a range whose ends are one value (`3-3`,
+`nov-11`), which croniter reads as `*`, as that value, and a field of `*/1` as
+`*`.
+
+The rule exists so that this worker and the Console's preview fire and show the
+same times. Two restricted day fields match on either (`*/N` counts as
+restricted; Vixie cron requires both when one starts with `*`). Since croniter 8
+that includes a day field written to cover every value: `0 0 */5 * 0-6` fires
+every day, as the preview shows it. A field of `*/1` stays `*`, so
+`0 0 */3 * */1` is every third day. The forms the two read differently are
+refused by workspace-api from 0.108.0 and by this worker from 0.44.0, which
+vendors that rule: a `*` inside a list (`0 0 */3 * *,1` fired every third day
+here and previewed as every day), a step after a single value (`3/1`: croniter
+ends it at Saturday, the preview at Sunday; `7/2` fired on four weekdays here and
+previewed as Sundays) and a signed number (`+5`, which the
+Console never took and this worker read as `5`). `tests/test_cron_schedule.py`
+holds a table of next runs that the Console's `src/lib/cron.test.ts` holds too;
+a croniter upgrade that reads one of them otherwise fails there.
+
+A pipeline file with a refused schedule is skipped as broken; a
+transformation's or workflow's from the API is not due, with a warning naming
+the rule. workspace-api keeps a row saved before its form was refused (reading
+is not saving), lists it in MCP `workspace_status` under `attention`, and
+refuses its next save until the schedule is fixed; until then it does not fire
+here.
 
 ### Where a credential may go
 

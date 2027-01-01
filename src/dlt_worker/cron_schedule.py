@@ -3,10 +3,14 @@
 workspace-api takes a five-field cron expression of ``*``, values, ranges,
 lists and steps, month and weekday names in any case, and nothing else: no
 ``@daily`` shortcuts, no seconds or year field, no ``L``, ``#``, ``?`` or
-``W`` (``ValidateCronSchedule``, the rule the Console's cron editor keeps).
-croniter parses all of those, so a pipeline file workspace-api refuses for
-its schedule would still run here. This module is the one check the worker
-makes instead, before croniter sees a schedule:
+``W``, and none of the forms croniter and the Console's preview read
+differently (a ``*`` inside a list, a step after a single value, a signed
+number: ``ValidateCronSchedule``, workspace-api's README "One schedule
+rule", which the Console's cron editor keeps). croniter parses all of
+those, so a pipeline file workspace-api refuses for its schedule would
+still run here. This module is the one check the worker makes instead,
+before croniter sees a schedule; it refuses, it never reads a refused form
+some other way:
 
 * the pattern is the one workspace-api publishes for ``schedule`` in its
   pipeline file schema (``properties.schedule.pattern`` of the vendored
@@ -15,9 +19,9 @@ makes instead, before croniter sees a schedule:
 * a range that runs backwards (``6-2``) is the one rule the pattern cannot
   state (workspace-api's ``definitionSchemaGaps``), checked as its validator
   does;
-* a value written as workspace-api reads it but croniter does not (``+5``,
-  a step ``/+5``) is handed to croniter as the plain number, so a schedule
-  the workspace takes is never one the worker skips.
+* what croniter reads otherwise than the rule means is handed to it in the
+  rule's meaning (:func:`for_croniter`): a number with leading zeros, a
+  range whose ends are one value, a ``*/1`` day field.
 
 Nothing here imports dlt.
 """
@@ -53,7 +57,7 @@ _NAMES: dict[int, tuple[int, tuple[str, ...]]] = {
     4: (0, ("sun", "mon", "tue", "wed", "thu", "fri", "sat")),
 }
 
-_NUMBER = re.compile(r"\+?\d+")
+_NUMBER = re.compile(r"\d+")
 
 
 @cache
@@ -75,7 +79,11 @@ def problem(schedule: str) -> str | None:
     # fullmatch: Python's $ also matches before a final newline, ECMA's and
     # RE2's do not.
     if not _pattern().fullmatch(schedule):
-        return "not a five-field cron expression of *, values, ranges, lists and steps"
+        return (
+            "not a five-field cron expression workspace-api takes: each field a"
+            " bare * or a list of */N, values and ranges with an optional /N"
+            " (no * inside a list, no step after a single value, no sign)"
+        )
     for i, part in enumerate(schedule.split()):
         for item in part.split(","):
             base = item.split("/", 1)[0]
@@ -87,7 +95,7 @@ def problem(schedule: str) -> str | None:
 
 def for_croniter(schedule: str) -> str:
     """``schedule`` (one :func:`problem` takes) as croniter reads it: every
-    number as a plain one, which a leading ``+`` is not to croniter; a range
+    number without its leading zeros; a range
     whose ends are the same value (``3-3``, ``nov-11``, with or without a
     step) as that value, which croniter (7 and 8) reads as ``*``; and a field
     that is ``*/1`` as ``*``.

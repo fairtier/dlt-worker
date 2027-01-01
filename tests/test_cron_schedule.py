@@ -17,12 +17,26 @@ VALID = [
     "5 4 * * sun",
     "0 6 * * MON-FRI",
     "0 0 1 Jan,Jul *",
-    "+5 007 * * *",
-    "*/+5 * * * *",
+    "05 007 * * *",
+    "*/05 * * * *",
+    # Both day fields restricted: a day matching either runs.
+    "0 0 1,15 * mon",
+    "0 0 */10 * 1-7/2",
+    "*/20,5 0 1 * *",
     "1-5/2 * * * *",
     "0\t6 * * *",
 ]
 INVALID = [
+    # The forms croniter and the Console's preview read differently, which
+    # workspace-api refuses since 0.108.0 (README "One schedule rule").
+    "0 0 */3 * *,1",
+    "* * *,1 * *",
+    "0 0 * * 7/2",
+    "5/10 * * * *",
+    "0 0 * jan/2 *",
+    "+5 * * * *",
+    "*/+5 * * * *",
+    "0 0 1-+3 * *",
     "daily",
     "* * * *",
     "* * * * * *",
@@ -67,8 +81,12 @@ def test_says_why() -> None:
     )
 
 
+def test_says_what_the_rule_is() -> None:
+    assert "no * inside a list" in (cron_schedule.problem("0 0 */3 * *,1") or "")
+
+
 def test_for_croniter_writes_numbers_plainly() -> None:
-    assert cron_schedule.for_croniter("+5 007 */+10 jan *") == "5 7 */10 jan *"
+    assert cron_schedule.for_croniter("05 007 */010 jan *") == "5 7 */10 jan *"
 
 
 @pytest.mark.parametrize(
@@ -97,8 +115,8 @@ def test_for_croniter_writes_a_one_value_range_as_the_value(
     ("schedule", "want"),
     [
         ("0 0 */3 * */1", "0 0 */3 * *"),
-        ("0 0 */+1 * */3", "0 0 * * */3"),
-        ("0 0 */01 * 1", "0 0 * * 1"),
+        ("0 0 */01 * */3", "0 0 * * */3"),
+        ("0 0 */001 * 1", "0 0 * * 1"),
         ("*/1 * * * *", "* * * * *"),
         ("0 0 */1,5 * *", "0 0 */1,5 * *"),
     ],
@@ -129,3 +147,31 @@ def test_day_fields_are_ored_when_both_restrict() -> None:
     # fired on days 6, 11, 16, ...; the Console's preview says every day).
     assert _days("0 0 */5 * 0-6") == [2, 3, 4, 5]
     assert _days("0 0 1-31 * */2") == [2, 3, 4, 5]
+
+
+# The Console's preview (console src/lib/cron.test.ts holds the same table)
+# from the same moment: a difference is a schedule it shows wrong, the
+# disagreement workspace-api's one schedule rule exists to rule out. Also a
+# croniter upgrade that reads one of these otherwise fails here.
+@pytest.mark.parametrize(
+    ("schedule", "want"),
+    [
+        ("0 0 */10 * 1", ["08-03", "08-10", "08-11", "08-17"]),
+        ("0 0 1,15 * mon", ["08-03", "08-10", "08-15", "08-17"]),
+        ("0 0 1-31 * 1", ["08-03", "08-04", "08-05", "08-06"]),
+        ("0 0 */1 * 1", ["08-03", "08-10", "08-17", "08-24"]),
+        ("0 0 * * 5-7", ["08-07", "08-08", "08-09", "08-14"]),
+        ("0 0 * * 1-7/2", ["08-03", "08-05", "08-07", "08-09"]),
+        ("0 0 * * */3", ["08-05", "08-08", "08-09", "08-12"]),
+        ("0 0 3-3 * *", ["08-03", "09-03", "10-03", "11-03"]),
+    ],
+)
+def test_runs_when_the_console_previews(schedule: str, want: list[str]) -> None:
+    assert cron_schedule.problem(schedule) is None
+    it = croniter(
+        cron_schedule.for_croniter(schedule),
+        datetime(2026, 8, 2, 10, 17, 30, tzinfo=UTC),
+    )
+    runs = [it.get_next(datetime) for _ in range(4)]
+    assert [r.strftime("%m-%d") for r in runs] == want
+    assert all(r.year == 2026 and r.hour == 0 and r.minute == 0 for r in runs)
