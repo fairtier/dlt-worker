@@ -224,6 +224,7 @@ _WRITE_FUNCTIONS = frozenset(
         "pdf_sign",
         "pdf_split",
         "pdf_stamp",
+        "pdf_fill_form",
         # webbed
         "xml_oom_selftest",
         # core: SQL from a string, engine state, secrets
@@ -269,6 +270,7 @@ _EXTENSION_READ_FUNCTIONS = frozenset(
         "pdf_info",
         "pdf_objects",
         "pdf_text",
+        "pdf_check",
         "pdf_to_text",
         "poppler_version",
         "ocr_image",
