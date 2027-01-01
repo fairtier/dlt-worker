@@ -563,6 +563,10 @@ class TestReadQuery:
             "SELECT * FROM pdf_split('in.pdf', '/tmp/out')",
             "may not call pdf_split()",
         ),
+        "pdf_fill_form": (
+            "SELECT pdf_fill_form('in.pdf', '/tmp/out.pdf', {'name': 'x'})",
+            "may not call pdf_fill_form()",
+        ),
         "enable_logging": (
             "FROM enable_logging(storage := 'file', storage_path := '/tmp/l')",
             "may not call enable_logging()",
