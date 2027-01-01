@@ -3308,11 +3308,12 @@ def test_should_run_refuses_a_schedule_only_croniter_takes() -> None:
     assert _should_run(cfg, datetime.now(UTC)) is False
 
 
-def test_should_run_takes_a_plus_sign_croniter_does_not() -> None:
-    """workspace-api takes "+5"; croniter does not, so it gets "5"."""
+def test_should_run_refuses_a_plus_sign() -> None:
+    """workspace-api refuses "+5" since 0.108.0 (the Console never took it):
+    a row stored with it earlier is not due, never read as "5"."""
     now = datetime(2025, 6, 1, 12, 6, 0, tzinfo=UTC)
     cfg = _make_config(
         schedule="+5 * * * *",
         last_run_at=datetime(2025, 6, 1, 11, 0, 0, tzinfo=UTC),
     )
-    assert _should_run(cfg, now) is True
+    assert _should_run(cfg, now) is False
