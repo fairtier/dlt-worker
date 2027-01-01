@@ -201,7 +201,14 @@ field, `L`, `#` and `?`, all of which workspace-api refuses, so a file it
 refused for its schedule used to run here anyway. The rule is the `schedule`
 pattern of the vendored pipeline schema, plus the one check a pattern cannot
 state (a range that runs backwards, `6-2`); a value workspace-api reads and
-croniter does not (`+5`) reaches croniter as the plain number, and a range whose ends are one value (`3-3`, `nov-11`), which croniter 7 reads as `*`, as that value. A pipeline file
+croniter does not (`+5`) reaches croniter as the plain number, a range whose ends are one value (`3-3`, `nov-11`), which croniter reads as `*`, as that value, and a field of `*/1` as `*`. Two restricted day fields match on either. Since
+croniter 8 that includes a day field written to cover every value: `0 0 */5 * 0-6`
+fires every day, as the Console's preview shows it (standard cron, and croniter 7,
+fire it on days 1, 6, 11, ...). A field of `*/1` stays `*`, so `0 0 */3 * */1` is
+every third day. One form still runs differently from the preview: a day field
+that is a list holding a bare `*` (`*,5`) is read as `*` here, as cron reads it,
+and as restricted by the Console (`0 0 */3 * *,1` runs every third day; the
+preview shows every day). A pipeline file
 with another schedule is skipped as broken; a transformation's or workflow's
 from the API is not due, with a warning (the API stores only what the rule
 takes since workspace-api 0.78.0; a row saved before that with a croniter-only
