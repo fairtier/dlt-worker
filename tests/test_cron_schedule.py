@@ -85,9 +85,47 @@ def test_for_croniter_writes_numbers_plainly() -> None:
 def test_for_croniter_writes_a_one_value_range_as_the_value(
     schedule: str, want: str
 ) -> None:
-    """croniter 7 reads a range whose ends are equal as ``*``."""
+    """croniter (7 and 8) reads a range whose ends are equal as ``*``."""
     assert cron_schedule.problem(schedule) is None
     assert cron_schedule.for_croniter(schedule) == want
     start = datetime(2026, 1, 1, tzinfo=UTC)
     nxt = croniter(cron_schedule.for_croniter("0 3-3 * * *"), start).get_next(datetime)
     assert (nxt.hour, nxt.minute) == (3, 0)
+
+
+@pytest.mark.parametrize(
+    ("schedule", "want"),
+    [
+        ("0 0 */3 * */1", "0 0 */3 * *"),
+        ("0 0 */+1 * */3", "0 0 * * */3"),
+        ("0 0 */01 * 1", "0 0 * * 1"),
+        ("*/1 * * * *", "* * * * *"),
+        ("0 0 */1,5 * *", "0 0 */1,5 * *"),
+    ],
+)
+def test_for_croniter_writes_a_step_of_one_as_a_star(schedule: str, want: str) -> None:
+    assert cron_schedule.problem(schedule) is None
+    assert cron_schedule.for_croniter(schedule) == want
+
+
+def _days(schedule: str, n: int = 4) -> list[int]:
+    it = croniter(
+        cron_schedule.for_croniter(schedule), datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    return [it.get_next(datetime).day for _ in range(n)]
+
+
+def test_day_fields_are_ored_when_both_restrict() -> None:
+    """The day rule the Console's preview shows (cron.ts dayMatches): with
+    both day fields restricted a day matches on either, with one restricted
+    on that one. croniter 8 changed what a ``*/N`` day field paired with one
+    that covers every value does; these pin the rule on it."""
+    # 1st of the month or a Monday (2026-01-05 is one).
+    assert _days("0 0 1 * 1") == [5, 12, 19, 26]
+    # Every third day from the 1st; the weekday field says nothing.
+    assert _days("0 0 */3 * *") == [4, 7, 10, 13]
+    assert _days("0 0 */3 * */1") == [4, 7, 10, 13]
+    # Both restricted, one of them to every weekday: every day (croniter 7
+    # fired on days 6, 11, 16, ...; the Console's preview says every day).
+    assert _days("0 0 */5 * 0-6") == [2, 3, 4, 5]
+    assert _days("0 0 1-31 * */2") == [2, 3, 4, 5]

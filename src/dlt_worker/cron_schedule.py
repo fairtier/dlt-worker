@@ -87,9 +87,15 @@ def problem(schedule: str) -> str | None:
 
 def for_croniter(schedule: str) -> str:
     """``schedule`` (one :func:`problem` takes) as croniter reads it: every
-    number as a plain one, which a leading ``+`` is not to croniter, and a
-    range whose ends are the same value (``3-3``, ``nov-11``, with or without
-    a step) as that value, which croniter 7 reads as ``*``."""
+    number as a plain one, which a leading ``+`` is not to croniter; a range
+    whose ends are the same value (``3-3``, ``nov-11``, with or without a
+    step) as that value, which croniter (7 and 8) reads as ``*``; and a field
+    that is ``*/1`` as ``*``.
+
+    The last is for the day fields. Since croniter 8 a day field that covers
+    every value is a restriction, so it is ORed with the other day field:
+    ``0 0 */3 * */1`` would fire every day. ``*/1`` is ``*`` to cron, to the
+    Console's preview and to croniter 7: every third day."""
     fields = []
     for i, part in enumerate(schedule.split()):
         items = []
@@ -98,9 +104,10 @@ def for_croniter(schedule: str) -> str:
             lo, sep, hi = base.partition("-")
             if sep and _value(i, lo) == _value(i, hi):
                 item = str(_value(i, lo))
-            items.append(item)
-        fields.append(",".join(items))
-    return _NUMBER.sub(lambda m: str(int(m.group())), " ".join(fields))
+            items.append(_NUMBER.sub(lambda m: str(int(m.group())), item))
+        field = ",".join(items)
+        fields.append("*" if field == "*/1" else field)
+    return " ".join(fields)
 
 
 def _value(field: int, token: str) -> int:
